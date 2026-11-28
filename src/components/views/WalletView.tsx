@@ -51,7 +51,7 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
     setError(null);
     try {
       const [walletRes, payoutRes] = await Promise.all([
-        fetchVendorWallet({ vendorId: vendorRef, storeSlug }),
+        fetchVendorWallet({ vendorId: vendorRef, storeSlug, email: merchant?.email }),
         fetchPayoutRequests({ vendorId: vendorRef, storeSlug, status: 'pending' }),
       ]);
       if (walletRes.ok) setWallet(walletRes.wallet ?? null);
@@ -155,10 +155,19 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
       )}
 
       {/* Why a zero balance is zero — server-reported, non-secret counts. */}
+      {showDiagnostics && wallet?.note && (
+        <div className="bg-rose-500/10 border border-rose-500/30 text-rose-200 px-4 py-3 rounded-xl text-xs leading-relaxed">
+          <span className="font-bold">Why the balance is ৳0: </span>
+          {wallet.note}
+        </div>
+      )}
       {showDiagnostics && (
         <div className="bg-slate-500/10 border border-slate-500/30 text-slate-300 px-4 py-3 rounded-xl text-xs space-y-1 font-mono">
           <div className="font-sans font-bold text-slate-200 mb-1">Wallet diagnostics</div>
           <div>reason: {diagnostics!.reason}</div>
+          {diagnostics!.reconcileError && (
+            <div className="text-rose-300">reconcile error: {diagnostics!.reconcileError}</div>
+          )}
           <div>databases: {diagnostics!.dbNamesChecked.length ? diagnostics!.dbNamesChecked.join(', ') : 'none reachable'}</div>
           {diagnostics!.dbErrors.length > 0 && (
             <div className="text-rose-300">
@@ -166,6 +175,10 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
             </div>
           )}
           <div>paid orders matched: {diagnostics!.paidMatchedOrders} (scanned {diagnostics!.scannedOrders})</div>
+          <div>store orders found: {diagnostics!.matchedStoreOrders}</div>
+          {diagnostics!.dbOrderCounts.length > 0 && (
+            <div>per database: {diagnostics!.dbOrderCounts.map((d) => `${d.db}=${d.orders}`).join(', ')}</div>
+          )}
           <div>credited now: ৳{diagnostics!.creditedTotal} across {diagnostics!.creditedOrders} order(s)</div>
           <div>wallets found: {diagnostics!.walletsFound}</div>
           {Object.keys(diagnostics!.skippedOrders).length > 0 && (

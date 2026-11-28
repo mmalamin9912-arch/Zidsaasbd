@@ -261,6 +261,8 @@ export interface VendorWallet {
   cod_orders_count?: number;
   last_credit_at?: string;
   last_credit_order?: string;
+  /** Why an empty wallet is empty (server-explained, non-secret). */
+  note?: string;
 }
 
 export interface PayoutRules {
@@ -280,12 +282,15 @@ export interface WalletDiagnostics {
   identities: { ids: string[]; slugs: string[] };
   scannedOrders: number;
   paidMatchedOrders: number;
+  matchedStoreOrders: number;
+  dbOrderCounts: { db: string; orders: number }[];
   skippedOrders: Record<string, number>;
   creditedOrders: number;
   creditedTotal: number;
   walletsFound: number;
   walletBalances: { available_bdt: number; lifetime_credit_bdt: number; lifetime_paid_bdt: number; pending_payout_bdt: number } | null;
   reason: string;
+  reconcileError?: string;
 }
 
 export interface PayoutRequest {
@@ -356,10 +361,12 @@ export async function fetchCodLedger(params: {
 export async function fetchVendorWallet(params: {
   vendorId?: string;
   storeSlug?: string;
+  email?: string;
 }): Promise<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }> {
   const qs = new URLSearchParams();
   if (params.vendorId) qs.set('vendor_id', params.vendorId);
   if (params.storeSlug) qs.set('store_slug', params.storeSlug);
+  if (params.email) qs.set('email', params.email);
   const result = await safeFetch<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }>(
     `/api/marketplace/vendor-wallet${qs.toString() ? `?${qs}` : ''}`,
     { cache: 'no-store' },

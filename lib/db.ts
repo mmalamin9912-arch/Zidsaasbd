@@ -834,9 +834,23 @@ export function resetConnection(): void {
  * 5-second server-selection timeout each time.
  */
 const clusterRejectedUntil = new Map<string, number>();
-const CLUSTER_REJECT_RETRY_MS = 5 * 60 * 1000;
+/*
+ * A REJECTED CREDENTIAL IS RETRIED SOON, NOT SAT ON.
+ *
+ * This used to be five minutes. That sounds harmless until the credential was
+ * corrected: the wallet kept reporting `bad auth` (and ৳0) for minutes after the
+ * fix, which looks exactly like the fix not working. The primary cluster holds
+ * every `Paid` order, so it gets a short, single retry window — long enough to
+ * stop a wrong password from costing a 5s handshake on every poll, short enough
+ * that a corrected `MONGODB_URI` takes effect on the next reload.
+ */
+const CLUSTER_REJECT_RETRY_MS = 45 * 1000;
+/** When `true`, a rejection is not remembered and EVERY read tries again. */
+const ALWAYS_RETRY_REJECTED =
+  /^(1|true|yes)$/i.test(String(process.env.MONGODB_RETRY_REJECTED ?? '').trim());
 
 function isClusterRejected(key: string): boolean {
+  if (ALWAYS_RETRY_REJECTED) return false;
   const until = clusterRejectedUntil.get(key);
   if (!until) return false;
   if (Date.now() < until) return true;
@@ -844,10 +858,22 @@ function isClusterRejected(key: string): boolean {
   return false;
 }
 
+/**
+ * Remember WHY a cluster was rejected, not just that it was.
+ *
+ * The wallet diagnostic used to report `skipped: credentials were rejected
+ * recently`, which hides the only actionable fact — the real driver error
+ * (`bad auth`, `IP not whitelisted`, `server selection timed out`). The reason
+ * is kept (redacted) and reported alongside the rejection.
+ */
+const clusterRejectionReason = new Map<string, string>();
+
 function markClusterRejected(key: string, message: string): void {
-  if (/bad auth|authentication failed|invalid credentials/i.test(message)) {
+  if (/bad auth|authentication failed|invalid credentials|not whitelisted|timed out|ECONNREFUSED/i.test(message)) {
     clusterRejectedUntil.set(key, Date.now() + CLUSTER_REJECT_RETRY_MS);
+    clusterRejectionReason.set(key, safeDbError(message));
   }
+  // Any other failure is transient — never remembered here.
 }
 
 /**
@@ -922,7 +948,12 @@ export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
       console.warn('[MongoDB] getTenantDbs primary warning:', safeDbError(err));
     }
   } else {
-    tenantDbErrors.set('primary(MONGODB_URI)', 'skipped: credentials were rejected recently (retrying in a few minutes)');
+    tenantDbErrors.set(
+      'primary(MONGODB_URI)',
+      `skipped: credentials rejected recently — ${
+        clusterRejectionReason.get('primary') || 'reason unavailable'
+      } (retried automatically every 45s)`,
+    );
   }
 
   // 2. The shared pool (may be pinned to either cluster).
@@ -980,19 +1011,39 @@ export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
   const live: any[] = [];
   const seenClusters = new Set<string>();
   for (const db of handles) {
+    const label = describeDbHandle(db);
     try {
       await db.command({ ping: 1 });
-      const key = describeDbHandle(db);
-      if (seenClusters.has(key)) continue;
-      seenClusters.add(key);
+      if (seenClusters.has(label)) continue;
+      seenClusters.add(label);
       live.push(db);
     } catch (err: any) {
-      tenantDbErrors.set(
-        `unusable:${describeDbHandle(db)}`,
-        safeDbError(err) || 'client is not connected',
-      );
-      console.warn('[MongoDB] getTenantDbs dropping unusable handle:', describeDbHandle(db), safeDbError(err));
+      // A ping failure means this handle cannot answer. Two very different
+      // causes must not look the same to the operator:
+      //   • a genuinely dead client, and
+      //   • the wrong cluster (reachable, but holding no merchant data).
+      let summary = safeDbError(err) || 'client is not connected';
+      try {
+        const stores = await db.collection('stores').countDocuments({});
+        summary += ` (that cluster holds ${stores} store(s) and no merchant data)`;
+      } catch {
+        // Unreadable — say what it is rather than repeating the driver message.
+        summary += ' (this cluster is reachable but not connected for queries; it is not the data-bearing cluster)';
+      }
+      tenantDbErrors.set(`unusable:${label}`, summary);
+      console.warn('[MongoDB] getTenantDbs dropping unusable handle:', label, summary);
     }
   }
-  return live.length ? live : handles;
+  /*
+   * DEAD HANDLES ARE NEVER HANDED BACK.
+   *
+   * This used to `return live.length ? live : handles`, so when NO cluster could
+   * be opened the caller received the disconnected handles and queried them
+   * anyway. Each query then threw `Client must be connected before running
+   * operations`, which the wallet reported as "the wallet could not be read" —
+   * hiding the real cause (the primary URI is rejected, and the only other
+   * cluster holds no merchant data). An empty list is the honest answer: "no
+   * database answered", with the reason in `tenantDbErrors`.
+   */
+  return live;
 }

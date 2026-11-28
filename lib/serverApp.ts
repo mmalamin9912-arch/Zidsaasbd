@@ -25521,7 +25521,10 @@ app.get('/api/marketplace/vendor-wallet', async (req, res) => {
     if (!vendorRef) {
       return res.status(200).json({ ok: false, wallet: null, error: 'A vendor_id or store_slug is required.' });
     }
-    const result = await getVendorWallet(vendorRef);
+    const result = await getVendorWallet(vendorRef, {
+      storeSlug: strParam(req.query.store_slug ?? req.query.storeSlug),
+      email: strParam(req.query.email ?? req.query.merchant_email ?? req.query.merchantEmail),
+    });
     /*
      * `diagnostics` explains a ৳0 answer without needing server logs: which
      * databases were reachable, how many of this store's orders were seen, how
