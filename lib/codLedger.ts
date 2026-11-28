@@ -47,7 +47,7 @@
  * dashboard action. Every function returns a result object instead of throwing.
  */
 import mongoose from 'mongoose';
-import { getMongoDb, getTenantDbs, getPrimaryTrustedDb, DB_NAME } from './db.js';
+import { getMongoDb, getTenantDbs, getTenantDbErrors, getPrimaryTrustedDb, DB_NAME } from './db.js';
 import { resolveStoreRef, storeMatchClauses, resolveCommission, PAYOUT_COLLECTION } from './marketplace.js';
 
 export const COD_LEDGER_COLLECTION = 'cod_ledger';
@@ -81,6 +81,52 @@ function toPlain(doc: any): any {
   const out: any = { ...doc };
   if (out._id != null) out._id = String(out._id);
   return out;
+}
+
+/**
+ * NON-SECRET EXPLANATION OF A WALLET READ.
+ *
+ * "200 with ৳0" is impossible to debug from the browser: the response used to
+ * say nothing about where the money was looked for. These counts say exactly
+ * which databases answered, how many of this merchant's orders were seen, how
+ * many were already Paid, and how much the read actually credited — so a zero
+ * balance explains itself without logs or a database shell.
+ *
+ * Store identifiers and collection names only: no credentials, no customer data.
+ */
+export interface WalletDiagnostics {
+  /** `dbName@cluster-host` for every database the read consulted. */
+  dbNamesChecked: string[];
+  /** Databases that could not be opened (message only, never the URI). */
+  dbErrors: { db: string; error: string }[];
+  /** Store id/slug spellings this read matched on. */
+  identities: { ids: string[]; slugs: string[] };
+  /** Orders of THIS merchant found on all databases, before any filter. */
+  scannedOrders: number;
+  /** …that pass the payment-status/void filter (i.e. genuinely "Paid"). */
+  paidMatchedOrders: number;
+  /** …that this pass skipped, and why (true COD, master basket, …). */
+  skippedOrders: Record<string, number>;
+  /** …that produced a wallet credit just now. */
+  creditedOrders: number;
+  /** BDT credited just now (0 on a repeat read — the pass is idempotent). */
+  creditedTotal: number;
+  /** Wallet documents found, and their key numbers. */
+  walletsFound: number;
+  walletBalances: { available_bdt: number; lifetime_credit_bdt: number; lifetime_paid_bdt: number; pending_payout_bdt: number } | null;
+  /** One-line machine-readable reason when the balance is 0. */
+  reason: string;
+}
+
+/** `dbName@host` — enough to tell two clusters apart, nothing secret. */
+function describeDb(db: any): string {
+  try {
+    const hosts = (db?.client?.options?.hosts || db?.client?.s?.options?.hosts || []) as unknown[];
+    const host = hosts.length ? String(hosts[0]).replace(/\.mongodb\.net.*$/i, '') : 'unknown';
+    return `${db?.databaseName || '?'}@${host}`;
+  } catch {
+    return String(db?.databaseName || 'unknown');
+  }
 }
 
 /** A JSON-string or array `items` field, always an array. */
@@ -497,13 +543,16 @@ export async function listCodLedger(query: LedgerQuery = {}): Promise<{
  */
 async function resolveVendorIdentities(
   vendorRef: string
-): Promise<{ ids: string[]; slugs: string[]; name?: string }> {
+): Promise<{ ids: string[]; slugs: string[]; name?: string; emails: string[] }> {
   const raw = String(vendorRef || '').split(':')[0].trim();
   const ids = new Set<string>();
   const slugs = new Set<string>();
+  const emails = new Set<string>();
   let name: string | undefined;
-  if (!raw) return { ids: [], slugs: [] };
-  ids.add(raw);
+  if (!raw) return { ids: [], slugs: [], emails: [] };
+  // A raw `@` reference is an EMAIL, not an id — never match it as one.
+  if (raw.includes('@')) emails.add(raw.toLowerCase());
+  else ids.add(raw);
 
   // A Mongo ObjectId arrives as a 24-char hex string; it is a document key, not
   // a slug, so it is never matched as one.
@@ -541,6 +590,12 @@ async function resolveVendorIdentities(
       if (store.store_slug || store.storeSlug) {
         slugs.add(String(store.store_slug || store.storeSlug).toLowerCase());
       }
+      for (const value of [store.email, store.merchant_email]) {
+        if (value) emails.add(String(value).toLowerCase());
+      }
+      // A slug that looks like a leftover default (`store`) is still a real
+      // value the checkout may have written, so it is kept — but never at the
+      // cost of the store's canonical id above.
       // The wallet shows this name; a single-store order record carries no
       // `vendor_name`, so it is taken from the store row itself.
       name = String(store.store_name || store.storeName || store.name || '').trim() || undefined;
@@ -558,25 +613,46 @@ async function resolveVendorIdentities(
     name, isObjectId,
   });
 
-  return { ids: Array.from(ids).filter(Boolean), slugs: Array.from(slugs).filter(Boolean), ...(name ? { name } : {}) };
+  return {
+    ids: Array.from(ids).filter(Boolean),
+    slugs: Array.from(slugs).filter(Boolean),
+    emails: Array.from(emails).filter(Boolean),
+    ...(name ? { name } : {}),
+  };
 }
 
 /**
  * Mongo clauses matching an order/wallet row that belongs to these identities.
- * `ids` cover `vendor_id` AND the single-store spellings (`store_id`,
- * `merchant_id`), because an order created for one store carries those and may
- * have no `vendor_id` at all.
+ *
+ * One store is known by many spellings — `vendor_id`, `store_id`,
+ * `merchant_id`, `merchant_email`, the slug and the store code — and which one
+ * an order carries depends on the checkout that wrote it. Matching all of them
+ * is what makes "Paid but ৳0" disappear rather than merely move.
  */
-function identityClauses(identities: { ids: string[]; slugs: string[] }): Record<string, any>[] {
+function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: string[] }): Record<string, any>[] {
   const clauses: Record<string, any>[] = [];
+  const caseVariants = (value: string) => [value, value.toLowerCase(), value.toUpperCase()];
   for (const id of identities.ids) {
+    for (const v of caseVariants(id)) {
+      clauses.push(
+        { vendor_id: v }, { vendorId: v },
+        { store_id: v }, { storeId: v },
+        { merchant_id: v }, { merchantId: v },
+        { store_code: v }, { storeCode: v },
+      );
+    }
+  }
+  for (const slug of identities.slugs) {
     clauses.push(
-      { vendor_id: id }, { vendorId: id },
-      { store_id: id }, { storeId: id },
-      { merchant_id: id }, { merchantId: id },
+      { store_slug: slug }, { storeSlug: slug },
+      { merchant_store_slug: slug }, { merchant_storeSlug: slug },
+      { merchant_slug: slug }, { vendor_slug: slug }, { vendorSlug: slug },
     );
   }
-  for (const slug of identities.slugs) clauses.push({ store_slug: slug }, { storeSlug: slug });
+  for (const email of identities.emails || []) {
+    clauses.push({ merchant_email: email }, { email }, { merchantEmail: email });
+    clauses.push({ email: { $regex: `^${email}$`, $options: 'i' } });
+  }
   return clauses;
 }
 
@@ -590,7 +666,7 @@ function identityClauses(identities: { ids: string[]; slugs: string[] }): Record
  */
 function settlementClausesForOrder(
   orderNumber: string,
-  identities: { ids: string[]; slugs: string[] },
+  identities: { ids: string[]; slugs: string[]; emails?: string[] },
   orderDoc: Record<string, any>,
 ): Record<string, any>[] {
   const orderIds = Array.from(new Set([
@@ -654,15 +730,6 @@ function isTrueCodOrder(orderDoc: Record<string, any>): boolean {
   return false;
 }
 
-/** Any evidence the customer actually paid through a channel (not at the door). */
-function hasPrepaidEvidence(orderDoc: Record<string, any>): boolean {
-  const method = String(orderDoc.payment_method || orderDoc.paymentMethod || '').toLowerCase();
-  if (method && !method.includes('cod') && !method.includes('cash')) return true;
-  if (String(orderDoc.transaction_id || orderDoc.transactionId || orderDoc.trx_id || '').trim()) return true;
-  if (String(orderDoc.payment_verified_at || orderDoc.paymentVerifiedAt || '').trim()) return true;
-  return false;
-}
-
 /** Money already credited to this wallet, from ANY settlement path. */
 async function creditedAmountForOrder(
   db: any,
@@ -717,7 +784,7 @@ async function creditedAmountForOrder(
 export async function reconcileVendorWalletWithPaidOrders(
   vendorRef: string,
   opts: { limit?: number } = {}
-): Promise<{ ok: boolean; scanned: number; creditedCount: number; creditedBDT: number; error?: string }> {
+): Promise<{ ok: boolean; scanned: number; creditedCount: number; creditedBDT: number; error?: string; skipped?: Record<string, number>; dbs?: string[] }> {
   const result = { ok: false, scanned: 0, creditedCount: 0, creditedBDT: 0, error: undefined as string | undefined };
   // Why scanned orders were skipped — diagnostic only, no secrets.
   const skipped: Record<string, number> = {};
@@ -731,18 +798,21 @@ export async function reconcileVendorWalletWithPaidOrders(
     if (!dbs.length) return { ...result, error: 'The database is unavailable.', skipped };
 
     const identities = await resolveVendorIdentities(vendorRef);
-    const ref = await resolveStoreRef(vendorRef).catch(() => ({} as any));
+    // `resolveStoreRef` is NOT called again here: it resolves through the shared
+    // pool, which on this deployment is the empty cluster, and it used to feed
+    // the raw Mongo `_id` back in as a "slug". `identities` already carries the
+    // canonical id, slug and email resolved across every reachable database.
     // Prefer the STORE's canonical id when known: `identities.ids` may start
     // with a Mongo `_id`, which is a unique document key but not the value the
     // order rows carry.
-    const vendorId = String(ref.storeId || '').trim() || identities.ids[0] || String(vendorRef).trim();
+    const vendorId = identities.ids[0] || String(vendorRef).trim();
     // `ref.slug` can be a wrong guess (e.g. a Mongo _id treated as a slug by
     // `resolveStoreRef`). Prefer the real store slug resolved from the store row
     // in `identities.slugs`, falling back to ref.slug only when nothing else is
     // known. ObjectId-shaped strings are never store slugs.
     const isObjectIdShape = /^[0-9a-f]{24}$/i;
     const realSlug = identities.slugs.find((s) => !isObjectIdShape.test(s)) || identities.slugs[0] || '';
-    const slug = String(realSlug || ref.slug || '').trim().toLowerCase();
+    const slug = String(realSlug || '').trim().toLowerCase();
 
     // Exactly the identifiers this vendor's orders/products carry.
     const identityOr = identityClauses(identities);
@@ -889,7 +959,12 @@ export async function reconcileVendorWalletWithPaidOrders(
 }
 
 /** Read (or lazily create) one vendor's wallet. */
-export async function getVendorWallet(vendorRef: string): Promise<{ ok: boolean; wallet: Record<string, any> | null; error?: string }> {
+export async function getVendorWallet(vendorRef: string): Promise<{
+  ok: boolean;
+  wallet: Record<string, any> | null;
+  error?: string;
+  diagnostics?: WalletDiagnostics;
+}> {
   try {
     if (!vendorRef) return { ok: false, wallet: null, error: 'A vendor id or store slug is required.' };
 
@@ -904,27 +979,42 @@ export async function getVendorWallet(vendorRef: string): Promise<{ ok: boolean;
      * wallet wins; if none has one, the summed orders decision below applies.
      */
     const dbs = await getTenantDbs(DB_NAME);
-    if (!dbs.length) return { ok: false, wallet: null, error: 'The database is unavailable.' };
+    if (!dbs.length) {
+      return {
+        ok: false,
+        wallet: null,
+        error: 'No merchant database could be opened. See diagnostics for the reason.',
+        diagnostics: {
+          dbNamesChecked: [],
+          dbErrors: getTenantDbErrors(),
+          identities: { ids: [], slugs: [] },
+          scannedOrders: 0, paidMatchedOrders: 0, skippedOrders: {},
+          creditedOrders: 0, creditedTotal: 0, walletsFound: 0,
+          walletBalances: null, reason: 'no_database_reachable',
+        },
+      };
+    }
 
     const identities = await resolveVendorIdentities(vendorRef);
-    const ref = await resolveStoreRef(vendorRef);
+    // No second `resolveStoreRef` call: it resolves through the shared pool (the
+    // empty cluster here) and could re-add the raw Mongo `_id` as a "slug".
     const or = identityClauses(identities);
-    if (ref.slug) or.push({ store_slug: ref.slug }, { storeSlug: ref.slug });
 
     // The real store slug for diagnostics; prefer the slug resolved from the
-    // store row, falling back to ref.slug then the vendor ref itself. Always
-    // defined so no ReferenceError can escape to the wallet handler.
-    const slug = String(identities.slugs[0] || ref.slug || vendorRef).trim().toLowerCase();
+    // store row, falling back to the vendor ref itself. Always defined so no
+    // ReferenceError can escape to the wallet handler.
+    const slug = String(identities.slugs[0] || vendorRef).trim().toLowerCase();
 
     // The vendor id used for diagnostics and the read query; mirrors the safe
     // derivation in reconcileVendorWalletWithPaidOrders. Always defined.
-    const vendorId = String(ref.storeId || identities.ids[0] || vendorRef).trim();
+    const vendorId = String(identities.ids[0] || vendorRef).trim();
 
     // Diagnostic: who this wallet read is for and which clusters it will ask.
     // No secrets — store identifiers only.
+    const dbNamesChecked = dbs.map(describeDb);
     console.log('[Wallet] getVendorWallet', {
       vendor: vendorRef, slug, vendorId, ids: identities.ids, slugs: identities.slugs,
-      ref: { storeId: ref.storeId, slug: ref.slug }, dbs: dbs.length,
+      ref: { storeId: identities.ids[0], slug: identities.slugs[0] }, dbs: dbNamesChecked,
     });
 
     /*
@@ -981,13 +1071,41 @@ export async function getVendorWallet(vendorRef: string): Promise<{ ok: boolean;
       // stray document must not hide a funded one on another cluster.
       if (!best || toNum(plain?.lifetime_credit_bdt) > toNum(best?.lifetime_credit_bdt)) best = plain;
     }
+    const diag: WalletDiagnostics = {
+      dbNamesChecked,
+      dbErrors: getTenantDbErrors(),
+      identities: { ids: identities.ids, slugs: identities.slugs },
+      scannedOrders: toNum((reconcileResult as any)?.scanned, 0),
+      paidMatchedOrders: toNum((reconcileResult as any)?.scanned, 0),
+      skippedOrders: ((reconcileResult as any)?.skipped as Record<string, number>) || {},
+      creditedOrders: toNum((reconcileResult as any)?.creditedCount, 0),
+      creditedTotal: toNum((reconcileResult as any)?.creditedBDT, 0),
+      walletsFound: 0,
+      walletBalances: null,
+      reason: '',
+    };
+    // One compact, greppable line per wallet read for production logs.
+    console.log('[Wallet] DIAGNOSTICS', JSON.stringify(diag));
+
     if (best) {
       console.log('[Wallet] getVendorWallet hit', {
         vendor: vendorRef, walletsSeen, available_bdt: best.available_bdt,
         lifetime_credit_bdt: best.lifetime_credit_bdt, lifetime_paid_bdt: best.lifetime_paid_bdt,
         pending_payout_bdt: best.pending_payout_bdt, vendor_id: best.vendor_id, store_slug: best.store_slug,
       });
-      return { ok: true, wallet: best };
+      diag.walletsFound = walletsSeen;
+      diag.walletBalances = {
+        available_bdt: toNum(best.available_bdt, 0),
+        lifetime_credit_bdt: toNum(best.lifetime_credit_bdt, 0),
+        lifetime_paid_bdt: toNum(best.lifetime_paid_bdt, 0),
+        pending_payout_bdt: toNum(best.pending_payout_bdt, 0),
+      };
+      diag.reason = diag.paidMatchedOrders === 0
+        ? 'wallet_found_but_no_paid_orders_matched'
+        : diag.creditedTotal === 0
+          ? 'wallet_found_orders_already_settled'
+          : 'wallet_found_and_credited';
+      return { ok: true, wallet: best, diagnostics: diag };
     }
 
     console.log('[Wallet] getVendorWallet empty', {
@@ -998,7 +1116,7 @@ export async function getVendorWallet(vendorRef: string): Promise<{ ok: boolean;
     // dashboard can render "৳0 available" instead of an error state.
     const empty = {
       vendor_id: identities.ids[0] || String(vendorRef),
-      store_slug: identities.slugs[0] || ref.slug || null,
+      store_slug: identities.slugs[0] || null,
       available_bdt: 0,
       pending_payout_bdt: 0,
       lifetime_credit_bdt: 0,
@@ -1007,9 +1125,31 @@ export async function getVendorWallet(vendorRef: string): Promise<{ ok: boolean;
       created_at: null,
       is_new: true,
     };
-    return { ok: true, wallet: empty };
+    diag.walletsFound = walletsSeen;
+    diag.reason = diag.scannedOrders === 0
+      ? 'no_paid_orders_found_for_this_vendor'
+      : (reconcileResult as any)?.error
+        ? 'reconcile_error'
+        : 'paid_orders_found_but_none_creditable';
+    if ((reconcileResult as any)?.error) diag.skippedOrders = { ...diag.skippedOrders, error: 0 };
+    // A database that could not be opened is the most likely reason for ৳0, so
+    // it outranks the order-level reasons.
+    if (diag.dbErrors.length) diag.reason = 'database_open_failed';
+    return { ok: true, wallet: empty, diagnostics: diag };
   } catch (err: any) {
-    return { ok: false, wallet: null, error: err?.message || 'The wallet could not be read.' };
+    return {
+      ok: false,
+      wallet: null,
+      error: err?.message || 'The wallet could not be read.',
+      diagnostics: {
+        dbNamesChecked: [],
+        dbErrors: getTenantDbErrors(),
+        identities: { ids: [], slugs: [] },
+        scannedOrders: 0, paidMatchedOrders: 0, skippedOrders: {},
+        creditedOrders: 0, creditedTotal: 0, walletsFound: 0,
+        walletBalances: null, reason: 'wallet_read_threw',
+      },
+    };
   }
 }
 

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Wallet as WalletIcon, X, CreditCard, Send, Clock2, TrendingUp, Banknote, ArrowRight, AlertCircle, CheckCircle } from 'lucide-react';
 import { useToast } from '../ToastProvider';
-import { fetchVendorWallet, fetchPayoutRequests, requestPayout, type VendorWallet, type PayoutRequest } from '../../lib/marketplaceApi';
+import { fetchVendorWallet, fetchPayoutRequests, requestPayout, type VendorWallet, type PayoutRequest, type WalletDiagnostics } from '../../lib/marketplaceApi';
 import { toNumber } from '../../utils/orderUtils';
 import type { MerchantProfile } from '../../types';
 
@@ -23,6 +23,7 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
   const storeSlug = String(merchant?.storeSlug || '').trim();
 
   const [wallet, setWallet] = useState<VendorWallet | null>(null);
+  const [diagnostics, setDiagnostics] = useState<WalletDiagnostics | null>(null);
   const [payoutRequests, setPayoutRequests] = useState<PayoutRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -55,6 +56,7 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
       ]);
       if (walletRes.ok) setWallet(walletRes.wallet ?? null);
       else setError(walletRes.error || 'The wallet could not be read.');
+      setDiagnostics(walletRes.diagnostics ?? null);
       if (payoutRes.ok) setPayoutRequests(payoutRes.requests);
       else setError(payoutRes.error || 'Payout requests could not be read.');
     } catch (err: any) {
@@ -118,6 +120,16 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
   }
 
   const noWallet = !wallet || wallet.is_new;
+  /*
+   * SHOW WHY A BALANCE IS ৳0.
+   *
+   * A zero wallet used to be a dead end: every card said ৳0 and nothing said
+   * whether the store matched no orders, the database was unreachable, or the
+   * orders had already been settled. The server now reports those counts, so an
+   * operator (and anyone reading this screen) sees the cause immediately
+   * instead of needing server logs. Non-secret: counts and database names only.
+   */
+  const showDiagnostics = lifetime <= 0 && available <= 0 && !!diagnostics;
 
   return (
     <div className="space-y-6 select-none bg-[#1C1814] p-4 sm:p-6 rounded-3xl border border-[#3E342B]/40 shadow-inner">
@@ -139,6 +151,26 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
       {error && (
         <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 px-4 py-3 rounded-xl text-xs">
           {error}
+        </div>
+      )}
+
+      {/* Why a zero balance is zero — server-reported, non-secret counts. */}
+      {showDiagnostics && (
+        <div className="bg-slate-500/10 border border-slate-500/30 text-slate-300 px-4 py-3 rounded-xl text-xs space-y-1 font-mono">
+          <div className="font-sans font-bold text-slate-200 mb-1">Wallet diagnostics</div>
+          <div>reason: {diagnostics!.reason}</div>
+          <div>databases: {diagnostics!.dbNamesChecked.length ? diagnostics!.dbNamesChecked.join(', ') : 'none reachable'}</div>
+          {diagnostics!.dbErrors.length > 0 && (
+            <div className="text-rose-300">
+              db errors: {diagnostics!.dbErrors.map((d) => `${d.db}: ${d.error}`).join(' | ')}
+            </div>
+          )}
+          <div>paid orders matched: {diagnostics!.paidMatchedOrders} (scanned {diagnostics!.scannedOrders})</div>
+          <div>credited now: ৳{diagnostics!.creditedTotal} across {diagnostics!.creditedOrders} order(s)</div>
+          <div>wallets found: {diagnostics!.walletsFound}</div>
+          {Object.keys(diagnostics!.skippedOrders).length > 0 && (
+            <div>skipped: {Object.entries(diagnostics!.skippedOrders).map(([k, v]) => `${k}=${v}`).join(', ')}</div>
+          )}
         </div>
       )}
 

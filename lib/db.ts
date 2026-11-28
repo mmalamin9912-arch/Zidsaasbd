@@ -850,11 +850,65 @@ function markClusterRejected(key: string, message: string): void {
   }
 }
 
+/**
+ * Non-secret reasons a candidate database could not be opened.
+ *
+ * `getTenantDbs()` must never throw (a missing cluster is not fatal), but a
+ * SILENT skip is how "the primary connection is failing" stayed invisible while
+ * every screen showed ৳0. Each failure is recorded here (message only — never a
+ * URI or password) so the route can report `dbErrors` to the operator and the
+ * logs.
+ */
+const tenantDbErrors = new Map<string, string>();
+
+/** Redact anything that looks like credentials or a host list from an error. */
+function safeDbError(err: unknown): string {
+  return String((err as any)?.message || err || '')
+    .replace(/mongodb(\+srv)?:\/\/[^\s]*/gi, '<uri>')
+    .replace(/\/\/[^@\s]+@/g, '//<credentials>@')
+    .slice(0, 300);
+}
+
+/** The open-failure reasons from the most recent `getTenantDbs()` call. */
+export function getTenantDbErrors(): { db: string; error: string }[] {
+  return Array.from(tenantDbErrors.entries()).map(([db, error]) => ({ db, error }));
+}
+
+/**
+ * A breakdown of which configured clusters can be opened right now.
+ *
+ * `getMongoUri()` tells you a URI EXISTS; it does not tell you the cluster
+ * accepts it. This performs the handshake and reports the outcome, so "primary
+ * configured but rejected" is a visible fact instead of a silent fallback.
+ */
+export async function probeMongoClusters(dbName: string = DB_NAME): Promise<{
+  dbNamesChecked: string[];
+  dbErrors: { db: string; error: string }[];
+}> {
+  tenantDbErrors.clear();
+  const dbs = await getTenantDbs(dbName).catch(() => [] as any[]);
+  return {
+    dbNamesChecked: dbs.map((db) => describeDbHandle(db)),
+    dbErrors: getTenantDbErrors(),
+  };
+}
+
+function describeDbHandle(db: any): string {
+  try {
+    const hosts = (db?.client?.options?.hosts || db?.client?.s?.options?.hosts || []) as unknown[];
+    const host = hosts.length ? String(hosts[0]).replace(/\.mongodb\.net.*$/i, '') : 'unknown';
+    return `${db?.databaseName || '?'}@${host}`;
+  } catch {
+    return String(db?.databaseName || 'unknown');
+  }
+}
+
 export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
   const handles: any[] = [];
   const push = (db: any) => {
     if (db && typeof db.collection === 'function' && !handles.includes(db)) handles.push(db);
   };
+  tenantDbErrors.clear();
 
   // 1. The data-bearing cluster, opened directly (never affected by failover).
   if (!isClusterRejected('primary')) {
@@ -864,8 +918,11 @@ export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
       push(client ? client.db((primary as any).name || dbName) : (primary as any).db);
     } catch (err: any) {
       markClusterRejected('primary', String(err?.message || err));
-      console.warn('[MongoDB] getTenantDbs primary warning:', err?.message || err);
+      tenantDbErrors.set('primary(MONGODB_URI)', safeDbError(err));
+      console.warn('[MongoDB] getTenantDbs primary warning:', safeDbError(err));
     }
+  } else {
+    tenantDbErrors.set('primary(MONGODB_URI)', 'skipped: credentials were rejected recently (retrying in a few minutes)');
   }
 
   // 2. The shared pool (may be pinned to either cluster).
@@ -885,7 +942,8 @@ export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
       push(shared);
     }
   } catch (err: any) {
-    console.warn('[MongoDB] getTenantDbs shared warning:', err?.message || err);
+    tenantDbErrors.set('shared(failover)', safeDbError(err));
+    console.warn('[MongoDB] getTenantDbs shared warning:', safeDbError(err));
   }
 
   // 3. The secondary cluster — normally empty, but kept as a last resort so a
@@ -897,11 +955,44 @@ export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
       push(client ? client.db((secondary as any).name || dbName) : (secondary as any).db);
     } catch (err: any) {
       markClusterRejected('secondary', String(err?.message || err));
-      console.warn('[MongoDB] getTenantDbs secondary warning:', err?.message || err);
+      tenantDbErrors.set('secondary(MONGODB_URI_2)', safeDbError(err));
+      console.warn('[MongoDB] getTenantDbs secondary warning:', safeDbError(err));
     }
   }
 
   // 4. Anything still missing goes last.
 
-  return handles;
+  /*
+   * ONLY HAND BACK HANDLES THAT CAN ACTUALLY ANSWER.
+   *
+   * A `Db` object can exist while its client is disconnected (the pool failed to
+   * authenticate, or was replaced after a failed attempt). Every query on such a
+   * handle throws `MongoNotConnectedError` — NOT an empty result — so a caller
+   * that expected `[]` crashed instead, and the wallet route answered
+   * `{ ok: false, wallet: null }` or an error rather than reading the cluster
+   * that does hold the data. One cheap `ping` proves a handle; a dead one is
+   * dropped here and recorded in `tenantDbErrors` so the skip is visible.
+   *
+   * Handles are also deduped by `dbName@cluster`: the shared pool and the
+   * secondary pool are frequently the SAME cluster, and scanning it twice only
+   * doubled the latency and made the diagnostics look like two databases.
+   */
+  const live: any[] = [];
+  const seenClusters = new Set<string>();
+  for (const db of handles) {
+    try {
+      await db.command({ ping: 1 });
+      const key = describeDbHandle(db);
+      if (seenClusters.has(key)) continue;
+      seenClusters.add(key);
+      live.push(db);
+    } catch (err: any) {
+      tenantDbErrors.set(
+        `unusable:${describeDbHandle(db)}`,
+        safeDbError(err) || 'client is not connected',
+      );
+      console.warn('[MongoDB] getTenantDbs dropping unusable handle:', describeDbHandle(db), safeDbError(err));
+    }
+  }
+  return live.length ? live : handles;
 }

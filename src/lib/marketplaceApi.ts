@@ -268,6 +268,26 @@ export interface PayoutRules {
   reviewThresholdBDT: number;
 }
 
+/**
+ * Why a wallet read produced the numbers it did. Server-computed, non-secret:
+ * database names, order counts and credit totals — no credentials or customer
+ * data. Shown in the wallet panel when the balance is 0 so the reason is
+ * visible without server logs.
+ */
+export interface WalletDiagnostics {
+  dbNamesChecked: string[];
+  dbErrors: { db: string; error: string }[];
+  identities: { ids: string[]; slugs: string[] };
+  scannedOrders: number;
+  paidMatchedOrders: number;
+  skippedOrders: Record<string, number>;
+  creditedOrders: number;
+  creditedTotal: number;
+  walletsFound: number;
+  walletBalances: { available_bdt: number; lifetime_credit_bdt: number; lifetime_paid_bdt: number; pending_payout_bdt: number } | null;
+  reason: string;
+}
+
 export interface PayoutRequest {
   id?: string;
   request_number: string;
@@ -336,11 +356,11 @@ export async function fetchCodLedger(params: {
 export async function fetchVendorWallet(params: {
   vendorId?: string;
   storeSlug?: string;
-}): Promise<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; error?: string }> {
+}): Promise<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }> {
   const qs = new URLSearchParams();
   if (params.vendorId) qs.set('vendor_id', params.vendorId);
   if (params.storeSlug) qs.set('store_slug', params.storeSlug);
-  const result = await safeFetch<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; error?: string }>(
+  const result = await safeFetch<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }>(
     `/api/marketplace/vendor-wallet${qs.toString() ? `?${qs}` : ''}`,
     { cache: 'no-store' },
     { ok: false, wallet: null },

@@ -25522,10 +25522,17 @@ app.get('/api/marketplace/vendor-wallet', async (req, res) => {
       return res.status(200).json({ ok: false, wallet: null, error: 'A vendor_id or store_slug is required.' });
     }
     const result = await getVendorWallet(vendorRef);
+    /*
+     * `diagnostics` explains a ৳0 answer without needing server logs: which
+     * databases were reachable, how many of this store's orders were seen, how
+     * many were Paid, and how much was credited. It contains store identifiers
+     * and counts only — never credentials or customer data.
+     */
     return res.status(200).json({
       ok: result.ok,
       wallet: result.wallet,
       payout_rules: PAYOUT_RULES,
+      diagnostics: result.diagnostics ?? null,
       error: result.error ?? null,
     });
   } catch (err: any) {

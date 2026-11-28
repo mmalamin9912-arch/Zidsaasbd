@@ -102,7 +102,12 @@ export async function resolveStoreRef(rawRef: string): Promise<StoreRef> {
   const isObjectId = /^[0-9a-f]{24}$/i.test(clean);
   if (isUuid) ref.storeId = clean;
   else if (isCode) ref.code = upper;
-  else ref.slug = clean; // placeholder; overwritten below if the store is found by _id
+  // A 24-char hex string is a Mongo `_id` — a DOCUMENT KEY, never a slug. It was
+  // stored as a placeholder slug, so when the store lookup failed (wrong cluster,
+  // rejected credentials) the raw `_id` survived as `ref.slug` and was then
+  // matched against `store_slug`, finding nothing (and, worse, "proving" the
+  // lookup had resolved when it had not).
+  else if (!isObjectId) ref.slug = clean;
 
   try {
     const db = await getMongoDb(DB_NAME);
@@ -123,6 +128,9 @@ export async function resolveStoreRef(rawRef: string): Promise<StoreRef> {
         const { ObjectId } = await import('mongodb');
         or.push({ _id: new ObjectId(clean) }, { _id: clean }, { id: clean }, { store_id: clean });
       } catch { /* ignore */ }
+      // `_id` is the document key; it IS the canonical store id when nothing else
+      // is stored, so a matched row resolves to a usable id either way.
+      ref.storeId = ref.storeId || clean;
     }
     // A merchant may hold the store under its email (e.g. the dashboard can
     // send the merchant email as the vendor ref). Harmless when stores have no
