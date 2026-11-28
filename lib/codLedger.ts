@@ -550,6 +550,14 @@ async function resolveVendorIdentities(
     console.warn('[COD] resolveVendorIdentities warning:', err?.message || err);
   }
 
+  // Diagnostic: what identities were resolved for this vendor ref. No secrets.
+  console.log('[Wallet] resolveVendorIdentities', {
+    vendor: vendorRef, raw,
+    ids: Array.from(ids).filter(Boolean),
+    slugs: Array.from(slugs).filter(Boolean),
+    name, isObjectId,
+  });
+
   return { ids: Array.from(ids).filter(Boolean), slugs: Array.from(slugs).filter(Boolean), ...(name ? { name } : {}) };
 }
 

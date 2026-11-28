@@ -870,23 +870,22 @@ export async function getTenantDbs(dbName: string = DB_NAME): Promise<any[]> {
 
   // 2. The shared pool (may be pinned to either cluster).
   //
-  //    `connectToDatabase()` fails over MONGODB_URI → MONGODB_URI_2, and each
-  //    failed attempt costs a 5s server-selection timeout. When the primary was
-  //    recently rejected, asking the shared pool would pay that timeout again on
-  //    EVERY dashboard read, so the secondary is attached directly instead.
+  //    Always try the shared pool independently of the primary rejection state.
+  //    The primary may be briefly rejected (transient auth blip) while the
+  //    shared pool still holds a usable connection, or vice versa. Skipping the
+  //    shared pool just because the primary was rejected left the wallet reader
+  //    with only the empty secondary cluster — 0 orders found, ৳0 balance.
   //
-  //    When the primary is rejected, asking the shared pool would pay that
-  //    timeout again on EVERY dashboard read, so the secondary is attached
-  //    directly instead.
-  if (!isClusterRejected('primary')) {
-    try {
-      const shared = await getMongoDb(dbName);
-      if (shared && typeof shared.collection === 'function') {
-        push(shared);
-      }
-    } catch (err: any) {
-      console.warn('[MongoDB] getTenantDbs shared warning:', err?.message || err);
+  //    `connectToDatabase()` fails over MONGODB_URI → MONGODB_URI_2, and each
+  //    failed attempt costs a 5s server-selection timeout. That cost is worth
+  //    paying to avoid returning an empty handle set.
+  try {
+    const shared = await getMongoDb(dbName);
+    if (shared && typeof shared.collection === 'function') {
+      push(shared);
     }
+  } catch (err: any) {
+    console.warn('[MongoDB] getTenantDbs shared warning:', err?.message || err);
   }
 
   // 3. The secondary cluster — normally empty, but kept as a last resort so a

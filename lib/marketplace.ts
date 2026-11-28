@@ -124,6 +124,10 @@ export async function resolveStoreRef(rawRef: string): Promise<StoreRef> {
         or.push({ _id: new ObjectId(clean) }, { _id: clean }, { id: clean }, { store_id: clean });
       } catch { /* ignore */ }
     }
+    // A merchant may hold the store under its email (e.g. the dashboard can
+    // send the merchant email as the vendor ref). Harmless when stores have no
+    // email field — those clauses simply never match.
+    if (/@/.test(clean)) or.push({ email: clean }, { store_email: clean }, { storeEmail: clean });
     const doc: any = await db.collection('stores').findOne({ $or: or });
     if (doc) {
       if (doc.id) ref.storeId = String(doc.id);
