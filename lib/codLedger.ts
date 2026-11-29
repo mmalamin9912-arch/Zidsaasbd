@@ -814,6 +814,87 @@ function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: 
 }
 
 /**
+ * THIS STORE'S SHARE OF A MULTI-VENDOR (MASTER) BASKET.
+ *
+ * A master order's `totalBDT` is the WHOLE basket — every seller's goods plus
+ * delivery. Crediting that to one merchant would over-pay them by the other
+ * sellers' money, so the share is derived from the store's OWN lines instead.
+ *
+ * Returns `null` when the share cannot be determined (no matching line and no
+ * store-level figure), so the caller can skip instead of guessing. A shared
+ * line's own commission columns win; otherwise the master's recorded commission
+ * is ratio-applied to the share.
+ */
+function storeShareOfMasterOrder(
+  orderDoc: Record<string, any>,
+  identities: { ids: string[]; slugs: string[]; emails?: string[] },
+): { gross: number; commission: number; payable: number } | null {
+  const norm = (value: unknown) => String(value ?? '').trim().toLowerCase();
+  const myIds = new Set(identities.ids.map(norm).filter(Boolean));
+  const mySlugs = new Set(identities.slugs.map(norm).filter(Boolean));
+  const isMine = (line: Record<string, any>): boolean => {
+    const refs = [
+      line.vendor_id, line.vendorId, line.store_id, line.storeId,
+      line.merchant_id, line.merchantId,
+    ].map(norm).filter(Boolean);
+    if (refs.some((ref) => myIds.has(ref))) return true;
+    const slugRefs = [line.vendor_slug, line.vendorSlug, line.store_slug, line.storeSlug].map(norm).filter(Boolean);
+    if (slugRefs.some((slug) => mySlugs.has(slug))) return true;
+    // A line that only names the seller by EMAIL still belongs to this store.
+    const lineEmail = norm(line.vendor_email || line.merchant_email || line.owner_email);
+    if (lineEmail && (identities.emails || []).map(norm).includes(lineEmail)) return true;
+    return false;
+  };
+
+  const rawItems = orderDoc.items;
+  let items: any[] = [];
+  if (Array.isArray(rawItems)) items = rawItems;
+  else if (typeof rawItems === 'string') {
+    try { const parsed = JSON.parse(rawItems); items = Array.isArray(parsed) ? parsed : []; } catch { items = []; }
+  }
+
+  const myLines = items.filter((line) => line && typeof line === 'object' && isMine(line));
+
+  // 1. A line that already carries this store's own payable is authoritative.
+  for (const line of myLines) {
+    const linePayable = toNum(
+      line.vendor_net_payable_bdt ?? line.vendorNetPayableBdt ?? line.net_payout_bdt ?? line.net_payout,
+      NaN,
+    );
+    if (Number.isFinite(linePayable) && linePayable > 0) {
+      const lineGross = toNum(line.line_total_bdt ?? line.lineTotalBDT ?? line.subtotal_bdt, linePayable);
+      return {
+        gross: round2(lineGross),
+        commission: round2(Math.max(0, toNum(line.commission_bdt, lineGross - linePayable))),
+        payable: round2(linePayable),
+      };
+    }
+  }
+
+  // 2. Otherwise: this store's goods (+ its share of delivery) and its share of
+  //    the master's recorded commission.
+  const basketTotal = round2(Math.max(0, toNum(
+    orderDoc.subtotal_bdt ?? orderDoc.subtotalBDT ?? orderDoc.totalBDT ?? orderDoc.total_price, 0,
+  )));
+  const basketDelivery = round2(Math.max(0, toNum(orderDoc.delivery_charge ?? orderDoc.deliveryCharge, 0)));
+  const myGoods = round2(myLines.reduce((sum, line) => {
+    const qty = Math.max(1, toNum(line.quantity ?? line.qty, 1));
+    const unit = toNum(line.unitPriceBDT ?? line.unit_price ?? line.priceBDT ?? line.price, 0);
+    return sum + unit * qty;
+  }, 0));
+  if (myGoods <= 0) return null;
+  const ratio = basketTotal > 0 ? Math.min(1, myGoods / basketTotal) : 1;
+  const gross = round2(myGoods + basketDelivery * ratio);
+  const masterCommission = round2(Math.max(0, toNum(
+    orderDoc.commission_bdt ?? orderDoc.commissionBdt, 0,
+  )));
+  const commission = round2(masterCommission * ratio);
+  const payable = round2(Math.max(0, gross - commission));
+  if (payable <= 0) return null;
+  return { gross, commission, payable };
+}
+
+/**
  * Settlement clauses (`vendor_payouts` / `cod_ledger` rows) for one order.
  *
  * A checkout-written payout row is keyed by `vendor_id`/`store_slug`; a
@@ -1135,23 +1216,51 @@ export async function reconcileVendorWalletWithPaidOrders(
         // Only a TRUE COD parcel is settled elsewhere (cod_ledger); skip it here.
         if (isTrueCodOrder(orderDoc)) { bump('true_cod_parcel'); continue; }
 
+        /*
+         * A MASTER BASKET IS NOT AUTOMATICALLY SOMEONE ELSE'S.
+         *
+         * The previous check skipped EVERY master outright — `bump('master_order')`
+         * — because "the payable lives on each vendor CHILD". That is only true
+         * when the split actually produced children for THIS store.
+         *
+         * It fails in the exact case the diagnostics reported: a basket split
+         * across two stores writes `<master>-1` for the first seller and
+         * `<master>-2` for the second, but `splitOrderByVendor` only emits a group
+         * for vendors it has LINES for. When the master is the only row this
+         * store was linked to (its child uses another `vendor_id` spelling, or
+         * the split never ran), skipping it left a genuinely Paid order with ৳0
+         * in the wallet — `paid orders found but none creditable`, forever.
+         *
+         * The master's total, however, is the WHOLE basket (both stores). Crediting
+         * that total here would over-pay this store by the other sellers' goods,
+         * so a master is credited only by THIS store's own share:
+         *   • the payable stamped on this store's own lines
+         *     (`vendor_net_payable_bdt` / `net_payout_bdt`), else
+         *   • this store's goods subtotal (+ its share of delivery) minus the
+         *     commission recorded for that share.
+         * When that share cannot be determined it is skipped — never guessed.
+         */
         const isMaster = orderDoc.order_type === 'master' ||
           (Array.isArray(orderDoc.child_order_ids) && orderDoc.child_order_ids.length > 0) ||
           (Array.isArray(orderDoc.childOrderIds) && orderDoc.childOrderIds.length > 0);
-        if (isMaster) { bump('master_order'); continue; }
+        const masterShare = isMaster ? storeShareOfMasterOrder(orderDoc, identities) : null;
+        if (isMaster && !masterShare) { bump('master_order'); continue; }
 
         // Settlements are keyed by vendor + order; probe every id spelling that
         // this order and this store can be known by (see settlementClausesForOrder).
         const settlementFilters = settlementClausesForOrder(orderNumber, identities, orderDoc);
 
-        const totalBDT = round2(Math.max(0, toNum(
+        const totalBDT = round2(Math.max(0, masterShare ? masterShare.gross : toNum(
           orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ??
           orderDoc.cod_amount ?? orderDoc.total, 0
         )));
-        const commissionBDT = round2(Math.max(0, toNum(orderDoc.commission_bdt ?? orderDoc.commissionBdt, 0)));
+        const commissionBDT = round2(Math.max(0, toNum(masterShare ? masterShare.commission :
+          (orderDoc.commission_bdt ?? orderDoc.commissionBdt), 0)));
         const payable = round2(Math.max(
           0,
-          toNum(orderDoc.vendor_net_payable_bdt ?? orderDoc.vendorNetPayableBdt, totalBDT - commissionBDT)
+          masterShare
+            ? masterShare.payable
+            : toNum(orderDoc.vendor_net_payable_bdt ?? orderDoc.vendorNetPayableBdt, totalBDT - commissionBDT)
         ));
         if (payable <= 0) { bump('zero_payable'); continue; }
 
@@ -1159,8 +1268,19 @@ export async function reconcileVendorWalletWithPaidOrders(
         // A COD settlement or an explicit "already released" flag is final.
         if (settlement.settled) { bump('already_settled'); continue; }
         let credited = settlement.credited;
-        if (String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true') {
-          credited = Math.max(credited, payable);
+        /*
+         * A MASTER RECORDS WHAT IT PAID THIS STORE, not just a boolean.
+         *
+         * `wallet_credited: true` on a basket means "this store's share was
+         * released", and `wallet_credited_amount_bdt` is that share. Using the
+         * boolean alone would have treated a ৳120 share as covering the whole
+         * basket and silently swallowed the rest; the recorded amount is what
+         * makes the next pass top up only a real shortfall.
+         */
+        const creditedFlag = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
+        if (creditedFlag) {
+          const recordedAmount = toNum(orderDoc.wallet_credited_amount_bdt, 0);
+          credited = Math.max(credited, recordedAmount > 0 ? recordedAmount : (isMaster ? 0 : payable));
         }
 
         const gap = round2(payable - credited);
@@ -1186,9 +1306,13 @@ export async function reconcileVendorWalletWithPaidOrders(
 
         await db.collection('orders').updateOne(
           { _id: row._id },
-          { $set: { wallet_credited: true, wallet_credited_at: new Date(), updated_at: new Date() } }
+          { $set: isMaster
+            ? { wallet_credited: true, wallet_credited_at: new Date(), wallet_credited_amount_bdt: gap, updated_at: new Date() }
+            : { wallet_credited: true, wallet_credited_at: new Date(), updated_at: new Date() } }
         ).catch(() => undefined);
-        console.log('[COD] wallet backfilled from a Paid order', { orderNumber, vendor: slug || vendorId, gap });
+        console.log('[COD] wallet backfilled from a Paid order', {
+          orderNumber, vendor: slug || vendorId, gap, masterShare: isMaster ? payable : undefined,
+        });
       }
     }
 

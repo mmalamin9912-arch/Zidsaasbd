@@ -21961,6 +21961,71 @@ async function buildOrderQuery(rawRef: string | string[]): Promise<any | null> {
 }
 
 /**
+ * COLLAPSE THE ROWS OF ONE CHECKOUT INTO ONE ROW PER SELLER'S VIEW.
+ *
+ * A multi-store checkout writes THREE documents for ONE purchase:
+ *
+ *   <master>            ← the shopper's basket (whole-basket total, order_type master)
+ *   <master>-1          ← the first seller's child  (vendor_id = Store A)
+ *   <master>-2          ← the second seller's child (vendor_id = Store B)
+ *
+ * Only the seller's OWN child belongs on that seller's Orders list. The master
+ * (and every sibling's child) used to qualify too — the master carries a
+ * `vendor_id`/`vendor_slugs` array for attribution and the query compares it
+ * with `$in` — so `/dashboard/mystore` showed one purchase as several rows
+ * (`Pending Verification ৳120`, `Paid ৳600`, `Paid ৳727`): the master plus the
+ * sibling's child plus MyStore's own child.
+ *
+ * This pass therefore drops, for a merchant's list:
+ *   • a MASTER that has split children (`child_order_ids`), because those
+ *     children ARE the merchant's rows; a master from a legacy/unsplit order is
+ *     kept, since it is then the only row for that purchase,
+ *   • a CHILD whose `vendor_id` is not one of the caller's store references.
+ *
+ * Nothing legitimate is removed: an unsplit order, a manual order and a
+ * single-store storefront order all carry no `order_type`/children and pass
+ * through untouched. When the caller sent no store reference (the admin view)
+ * the list is returned as-is.
+ */
+function collapseVendorOrderRows(rows: any[], callerRefs: string[] = []): any[] {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const refs = new Set(
+    (Array.isArray(callerRefs) ? callerRefs : [])
+      .map((value) => String(value ?? '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (refs.size === 0) return rows;
+
+  const isMaster = (row: any) =>
+    row?.order_type === 'master' ||
+    (Array.isArray(row?.child_order_ids) && row.child_order_ids.length > 0) ||
+    (Array.isArray(row?.childOrderIds) && row.childOrderIds.length > 0);
+
+  const belongsToCaller = (row: any): boolean => {
+    const owned = [
+      row?.vendor_id, row?.vendorId, row?.store_id, row?.storeId, row?.merchant_id, row?.merchantId,
+      row?.store_slug, row?.storeSlug,
+    ]
+      .map((value) => String(value ?? '').trim().toLowerCase())
+      .filter(Boolean);
+    return owned.some((value) => refs.has(value));
+  };
+
+  return rows.filter((row) => {
+    if (isMaster(row)) return false;
+    if (row?.order_type === 'child' || row?.parent_order_id || row?.parentOrderId) {
+      // A child row that names a DIFFERENT seller is that seller's business.
+      const ownerRefs = [row?.vendor_id, row?.vendorId, row?.store_id, row?.storeId, row?.store_slug, row?.storeSlug]
+        .map((value) => String(value ?? '').trim().toLowerCase())
+        .filter(Boolean);
+      if (ownerRefs.length === 0) return true;
+      return belongsToCaller(row);
+    }
+    return true;
+  });
+}
+
+/**
  * Build the NON-store clauses of the order list filter: `isManual`, `status`
  * and `search`.
  *
@@ -22992,13 +23057,16 @@ app.get('/api/orders', async (req, res) => {
     // Database truth takes precedence over cache: put cachedOrders first so fresh MongoDB orders overwrite any stale cache entries
     const combinedOrders = [...cachedOrders, ...(Array.isArray(orders) ? orders : [])];
 
-    const dedupedOrders = Array.from(
-      new Map(
-        combinedOrders.map((item: any) => [
-          String(item.id || item.order_number || item.orderNumber || item._id || '').replace(/^#/, '').trim(),
-          item,
-        ])
-      ).values()
+    const dedupedOrders = collapseVendorOrderRows(
+      Array.from(
+        new Map(
+          combinedOrders.map((item: any) => [
+            String(item.id || item.order_number || item.orderNumber || item._id || '').replace(/^#/, '').trim(),
+            item,
+          ])
+        ).values()
+      ),
+      refValues,
     )
       .sort((a, b) => new Date(b.created_at || b.createdAt || 0).getTime() - new Date(a.created_at || a.createdAt || 0).getTime())
       .slice(0, limit);
@@ -23192,13 +23260,16 @@ app.get('/api/orders/:storeRef', async (req, res) => {
     const cachedOrders = getMatchingCachedOrdersForVendor(refValues);
     const combinedOrders = [...(Array.isArray(orders) ? orders : []), ...cachedOrders];
 
-    const dedupedOrders = Array.from(
-      new Map(
-        combinedOrders.map((item: any) => [
-          String(item.id || item.order_number || item.orderNumber || item._id || '').replace(/^#/, '').trim(),
-          item,
-        ])
-      ).values()
+    const dedupedOrders = collapseVendorOrderRows(
+      Array.from(
+        new Map(
+          combinedOrders.map((item: any) => [
+            String(item.id || item.order_number || item.orderNumber || item._id || '').replace(/^#/, '').trim(),
+            item,
+          ])
+        ).values()
+      ),
+      refValues,
     )
       .sort((a, b) => new Date(b.created_at || b.createdAt || 0).getTime() - new Date(a.created_at || a.createdAt || 0).getTime())
       .slice(0, limit);
