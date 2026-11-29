@@ -959,7 +959,7 @@ async function shareFromChildOrder(
   masterDoc: Record<string, any>,
   identities: { ids: string[]; slugs: string[]; emails?: string[] },
   orderNumber: string,
-): Promise<{ gross: number; commission: number; payable: number } | null> {
+): Promise<{ share: { gross: number; commission: number; payable: number } | null; foundChild: boolean }> {
   const norm = (value: unknown) => String(value ?? '').trim().toLowerCase();
   const myIds = new Set(identities.ids.map(norm).filter(Boolean));
   const mySlugs = new Set(identities.slugs.map(norm).filter(Boolean));
@@ -1014,9 +1014,11 @@ async function shareFromChildOrder(
     .toArray()
     .catch(() => [] as any[]);
 
+  let foundChild = false;
   for (const raw of children as any[]) {
     const child = toPlain(raw);
     if (!belongsToThisStore(child)) continue;
+    foundChild = true;
     // Two spellings: `wallet_credited: true`, or the amount an older release
     // recorded. Either means this share was already money this store holds.
     if (String(child.wallet_credited ?? '').trim().toLowerCase() === 'true') continue;
@@ -1035,13 +1037,13 @@ async function shareFromChildOrder(
       child.vendor_net_payable_bdt ?? child.vendorNetPayableBdt ?? child.net_payout_bdt, childTotal - childCommission,
     )));
     if (childPayable <= 0) continue;
-    return {
+    return { share: {
       gross: round2(childTotal > 0 ? childTotal : childPayable + childCommission),
       commission: childCommission,
       payable: childPayable,
-    };
+    }, foundChild: true };
   }
-  return null;
+  return { share: null, foundChild };
 }
 
 /**
@@ -1462,8 +1464,11 @@ export async function reconcileVendorWalletWithPaidOrders(
           (Array.isArray(orderDoc.child_order_ids) && orderDoc.child_order_ids.length > 0) ||
           (Array.isArray(orderDoc.childOrderIds) && orderDoc.childOrderIds.length > 0);
         let masterShare = isMaster ? storeShareOfMasterOrder(orderDoc, identities) : null;
+        let childFound = false;
         if (isMaster && !masterShare) {
-          masterShare = await shareFromChildOrder(db, orderDoc, identities, orderNumber);
+          const childResult = await shareFromChildOrder(db, orderDoc, identities, orderNumber);
+          masterShare = childResult.share;
+          childFound = childResult.foundChild;
         }
         /*
          * A BASKET WITH NO ATTRIBUTED LINE CAN STILL BE THIS STORE'S ONLY.
@@ -1494,7 +1499,32 @@ export async function reconcileVendorWalletWithPaidOrders(
           ).trim().toLowerCase()).filter(Boolean));
           if (namesThisStore && sellerKeys.size === 0) singleStoreBasket = true;
         }
-        if (isMaster && !masterShare && !singleStoreBasket) { bump('master_order'); continue; }
+        if (isMaster && !masterShare && !singleStoreBasket) {
+          // Children belonging to this store exist but all were already credited —
+          // the money was already released via those children; do not re-credit.
+          if (childFound) { bump('master_order_children_credited'); continue; }
+          // Fallback: an imported/pre-split master may carry this store's payable
+          // on its header even when no lines match and no child rows exist.
+          const ownPayable = toNum(
+            orderDoc.vendor_net_payable_bdt ?? orderDoc.vendorNetPayableBdt ??
+            orderDoc.net_payout_bdt ?? orderDoc.netPayoutBdt, NaN,
+          );
+          if (Number.isFinite(ownPayable) && ownPayable > 0) {
+            masterShare = {
+              gross: round2(toNum(
+                orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ??
+                orderDoc.cod_amount ?? orderDoc.total, ownPayable,
+              )),
+              commission: round2(Math.max(0, toNum(
+                orderDoc.commission_bdt ?? orderDoc.commissionBdt, 0,
+              ))),
+              payable: round2(ownPayable),
+            };
+          } else {
+            bump('master_order');
+            continue;
+          }
+        }
 
         // Settlements are keyed by vendor + order; probe every id spelling that
         // this order and this store can be known by (see settlementClausesForOrder).
