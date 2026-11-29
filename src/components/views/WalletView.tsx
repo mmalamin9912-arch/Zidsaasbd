@@ -129,7 +129,7 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
    * operator (and anyone reading this screen) sees the cause immediately
    * instead of needing server logs. Non-secret: counts and database names only.
    */
-  const showDiagnostics = lifetime <= 0 && available <= 0 && !!diagnostics;
+  const showDiagnostics = !!error && !!diagnostics;
 
   return (
     <div className="space-y-6 select-none bg-[#1C1814] p-4 sm:p-6 rounded-3xl border border-[#3E342B]/40 shadow-inner">

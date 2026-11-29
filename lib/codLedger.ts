@@ -1411,7 +1411,6 @@ export async function reconcileVendorWalletWithPaidOrders(
         }
         // Already settled from another cluster's copy of this same order.
         if (handled.has(orderNumber)) { bump('duplicate_cross_cluster'); continue; }
-        handled.add(orderNumber);
 
         /*
          * SKIP WHAT THIS PASS MUST NOT TOUCH:
@@ -1481,16 +1480,17 @@ export async function reconcileVendorWalletWithPaidOrders(
          * the order is still skipped.
          */
         let singleStoreBasket = false;
+        let namesThisStore = false;
         if (isMaster && !masterShare) {
           const headerRefs = [
             orderDoc.vendor_id, orderDoc.vendorId, orderDoc.store_id, orderDoc.storeId,
             orderDoc.merchant_id, orderDoc.merchantId, orderDoc.store_slug, orderDoc.storeSlug,
-            orderDoc.merchant_email, orderDoc.vendor_email,
+            orderDoc.merchant_email, orderDoc.vendor_email, orderDoc.owner_email,
           ].map((value) => String(value ?? '').trim().toLowerCase()).filter(Boolean);
           const myRefs = new Set([
             ...identities.ids, ...identities.slugs, ...(identities.emails || []),
           ].map((value) => String(value ?? '').trim().toLowerCase()).filter(Boolean));
-          const namesThisStore = headerRefs.some((ref) => myRefs.has(ref));
+          namesThisStore = headerRefs.some((ref) => myRefs.has(ref));
           const lines = (Array.isArray(orderDoc.items) ? orderDoc.items : [])
             .filter((line: any) => line && typeof line === 'object');
           const sellerKeys = new Set(lines.map((line: any) => String(
@@ -1520,6 +1520,14 @@ export async function reconcileVendorWalletWithPaidOrders(
               ))),
               payable: round2(ownPayable),
             };
+          } else if (namesThisStore) {
+            // Header names this store but lines/children carry no attributed share.
+            // Credit the order total; commission is resolved below (default 10%).
+            const ownTotal = round2(toNum(
+              orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ??
+              orderDoc.cod_amount ?? orderDoc.total, 0,
+            ));
+            masterShare = { gross: ownTotal, commission: 0, payable: ownTotal };
           } else {
             bump('master_order');
             continue;
@@ -1528,6 +1536,7 @@ export async function reconcileVendorWalletWithPaidOrders(
 
         // Settlements are keyed by vendor + order; probe every id spelling that
         // this order and this store can be known by (see settlementClausesForOrder).
+        handled.add(orderNumber);
         const settlementFilters = settlementClausesForOrder(orderNumber, identities, orderDoc);
 
         const totalBDT = round2(Math.max(0, masterShare ? masterShare.gross : toNum(
