@@ -187,6 +187,12 @@ function mapSupabaseCategory(c: any) {
 import { BrandLogo } from './BrandLogo';
 import { useLanguage } from '../lib/i18n';
 import { findThemeById, resolveLayoutForTheme } from '../lib/themeRegistry';
+import { fetchTaxonomy, type TaxonomyNode } from '../lib/categoryTaxonomyApi';
+import {
+  mergeTaxonomyIntoVendorCategories,
+  visibleStorefrontCategories,
+  withLiveProductCounts,
+} from '../lib/categorySync';
 import { resolveThemeComponentLayout, resolveThemeComponentKey, resolveThemeStyle } from './themes';
 import { LuxuryBoutiqueHeader } from './StorefrontHeaders';
 import { LuxuryBoutique } from './themes/LuxuryBoutique';
@@ -1769,20 +1775,26 @@ The render below must not guess. A merchant may paste
     return true;
   });
 
-  // Dynamically compute category product counts based on retrieved Supabase products
-  const storefrontCategories = rawStorefrontCategories.map(cat => {
-    const catId = cat.id || cat.category_id;
-    const catNameLower = (cat.name || cat.title || '').toLowerCase().trim();
-    const count = allActiveProducts.filter(p => {
-      const pCatId = p.categoryId || p.category_id;
-      if (pCatId && catId && String(pCatId) === String(catId)) return true;
-      const pCatLower = (p.category || '').toLowerCase().trim();
-      if (pCatLower && catNameLower && pCatLower === catNameLower) return true;
-      if (catNameLower === 'home' && (!pCatLower || pCatLower === 'home' || pCatLower === 'general')) return true;
-      return false;
-    }).length;
-    return { ...cat, productCount: count };
-  });
+  // ── Super Admin category sync + On/Off ────────────────────────────────────
+  //
+  // The store menu is built from the SAME merge the dashboard's Categories tab
+  // shows: the vendor's own categories PLUS every platform category they left
+  // On. A platform category switched Off is hidden here, which is the whole
+  // point of the toggle. Counts use the shared alias-aware matcher so the
+  // storefront and the dashboard always report the same number.
+  const [platformTaxonomy, setPlatformTaxonomy] = useState<TaxonomyNode[]>([]);
+  useEffect(() => {
+    let active = true;
+    fetchTaxonomy()
+      .then((res) => { if (active) setPlatformTaxonomy(Array.isArray(res.flat) ? res.flat.filter((n) => n.isActive !== false) : []); })
+      .catch(() => { /* the vendor's own categories still render */ });
+    return () => { active = false; };
+  }, []);
+
+  const storefrontCategories = useMemo(() => {
+    const merged = mergeTaxonomyIntoVendorCategories(rawStorefrontCategories as any[], platformTaxonomy);
+    return withLiveProductCounts(visibleStorefrontCategories(merged), allActiveProducts as any[], platformTaxonomy);
+  }, [rawStorefrontCategories, platformTaxonomy, allActiveProducts]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
 

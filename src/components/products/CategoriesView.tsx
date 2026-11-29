@@ -1,6 +1,13 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Product } from '../../types';
 import { readZidStoreData, writeZidStoreData } from '../../lib/storeData';
+import { fetchTaxonomy, type TaxonomyNode } from '../../lib/categoryTaxonomyApi';
+import {
+  mergeTaxonomyIntoVendorCategories,
+  withLiveProductCounts,
+  isVendorOwnedCategory,
+  makeCategorySlug,
+} from '../../lib/categorySync';
 import { upsertCategoryToSupabase, toSafeBigIntId } from '../../utils/catalogPayload';
 import { fetchKnownColumns, mirrorWriteRefusedReason } from '../../../lib/supabaseSchema';
 import { readAndDownscaleImage } from '../../utils/imageUtils';
@@ -32,7 +39,8 @@ import {
   Layers,
   FileText,
   Loader2,
-  Save
+  Save,
+  EyeOff
 } from 'lucide-react';
 
 export interface CategoryNode {
@@ -50,6 +58,10 @@ export interface CategoryNode {
   metaDescription?: string;
   keywords?: string;
   noIndex?: boolean;
+  /** `platform` rows mirror a Super Admin category and can be toggled only. */
+  origin?: 'platform' | 'vendor';
+  taxonomyId?: string;
+  emoji?: string;
 }
 
 interface CategoriesViewProps {
@@ -64,7 +76,22 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   onOpenSubscriptionModal
 }) => {
   const toast = useToast();
-  // Master Category List with Multi-Level Hierarchy & LocalStorage persistence
+  /*
+   * WHAT LIVES IN `categories`
+   *
+   * Two kinds of row share this one list:
+   *
+   *   origin: 'vendor'   — created by this merchant in this tab. Editable and
+   *                        deletable exactly as before.
+   *   origin: 'platform' — a Super Admin (Master Categories) category mirrored
+   *                        into the merchant's list. The merchant owns only its
+   *                        On/Off (`status`); the name and placement come from
+   *                        the taxonomy, so editing/deleting it is refused and
+   *                        the action menu offers the toggle instead.
+   *
+   * Only VENDOR rows are written back to `/api/categories`, so the shared
+   * taxonomy can never be copied into a store's own rows.
+   */
   const [categories, setCategories] = useState<CategoryNode[]>(() => {
     const saved = localStorage.getItem(`zid_store_categories_v2:${storeSlug}`);
     if (saved) {
@@ -189,6 +216,25 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
     ];
   });
 
+  /*
+   * SUPER ADMIN TAXONOMY — the source of the platform categories.
+   *
+   * Kept in its own state and merged into `categories` below on every render,
+   * so a taxonomy refresh (or an admin edit) can never be flattened into the
+   * merchant's stored rows.
+   */
+  const [taxonomyNodes, setTaxonomyNodes] = useState<TaxonomyNode[]>([]);
+  const [taxonomyLoaded, setTaxonomyLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchTaxonomy()
+      .then((res) => { if (active) setTaxonomyNodes(Array.isArray(res.flat) ? res.flat : []); })
+      .catch(() => { /* the tab still works with the vendor's own rows */ })
+      .finally(() => { if (active) setTaxonomyLoaded(true); });
+    return () => { active = false; };
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     const loadCategories = async () => {
@@ -202,13 +248,39 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
         const contentType = response.headers.get('content-type') || '';
         if (!response.ok || !contentType.includes('application/json')) return;
         const payload = await response.json();
+        /*
+         * ONLY VENDOR-OWNED ROWS ARE ADOPTED.
+         *
+         * Platform rows come from the taxonomy; a platform row that reached the
+         * server (an older build mirrored it) is dropped here so the merchant
+         * still sees exactly one row per category, carrying the SERVER's saved
+         * On/Off state.
+         */
+        const adopt = (list: any[]) => {
+          const rows = Array.isArray(list) ? list.filter(isVendorOwnedCategory) : [];
+          const saved = new Map<string, any>();
+          for (const row of Array.isArray(list) ? list : []) {
+            if (isVendorOwnedCategory(row)) continue;
+            const key = String(row?.taxonomyId || row?.id || '');
+            if (key) saved.set(key, row);
+          }
+          setCategories((current) => {
+            const base = rows.length > 0 || current.length === 0 ? rows : current;
+            if (saved.size === 0) return base;
+            // Re-apply a persisted platform state onto the existing rows.
+            const known = new Map<string, CategoryNode>(base.map((row) => [String(row.id), row]));
+            for (const [key, row] of saved) {
+              const existing = known.get(key);
+              if (existing) known.set(key, { ...existing, status: row.status } as CategoryNode);
+              else known.set(key, row as CategoryNode);
+            }
+            return Array.from(known.values());
+          });
+        };
         // A fresh serverless instance legitimately returns an empty list. Keep
         // locally persisted tenant data in that case instead of erasing it.
-        if (Array.isArray(payload?.categories)) {
-          setCategories((current) => payload.categories.length > 0 || current.length === 0 ? payload.categories : current);
-        } else if (Array.isArray(payload)) {
-          setCategories((current) => payload.length > 0 || current.length === 0 ? payload : current);
-        }
+        if (Array.isArray(payload?.categories)) adopt(payload.categories);
+        else if (Array.isArray(payload)) adopt(payload);
       } catch (error) {
         if ((error as Error).name !== 'AbortError') console.warn('Category API unavailable; using local tenant data.', error);
       }
@@ -219,24 +291,34 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
 
   // Persist reordered categories sequence to localStorage and direct Supabase upsert
   useEffect(() => {
+    /*
+     * PERSISTENCE CONTRACT
+     *
+     * The list the UI edits (`categories`) is EXPECTED to already hold the
+     * merged view; see `displayCategories` below for how that merge is kept.
+     * Only vendor-owned rows are persisted: platform rows belong to the
+     * taxonomy, and copying them into a store's table is what made the two
+     * lists disagree in the first place.
+     */
+    const persistent = (Array.isArray(categories) ? categories : []).filter(isVendorOwnedCategory);
     try {
-      localStorage.setItem(`zid_store_categories_v2:${storeSlug}`, JSON.stringify(categories));
+      localStorage.setItem(`zid_store_categories_v2:${storeSlug}`, JSON.stringify(persistent));
     } catch (error) {
       if (!(error instanceof DOMException && (error.name === 'QuotaExceededError' || error.code === 22))) {
         console.warn('Category local cache could not be written:', error);
       }
     }
-    writeZidStoreData({ categories }, storeSlug);
+    writeZidStoreData({ categories: persistent }, storeSlug);
     fetch(`/api/storefront?store_slug=${encodeURIComponent(storeSlug)}`, {
-      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }, body: JSON.stringify({ patch: { categories } }),
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }, body: JSON.stringify({ patch: { categories: persistent } }),
     }).catch(() => undefined);
     fetch(`/api/categories?store_slug=${encodeURIComponent(storeSlug)}`, {
-      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }, body: JSON.stringify({ categories }),
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }, body: JSON.stringify({ categories: persistent }),
     }).catch(() => undefined);
 
-    // Upsert each category directly to Supabase table (best-effort background mirror)
-    if (Array.isArray(categories)) {
-      for (const cat of categories) {
+    // Upsert each vendor category directly to Supabase (best-effort background mirror)
+    if (persistent.length > 0) {
+      for (const cat of persistent) {
         try {
           void upsertCategoryToSupabase(cat, storeSlug).catch((err) => {
             console.warn('Background category Supabase upsert non-blocking warning:', err);
@@ -247,6 +329,45 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
       }
     }
   }, [categories]);
+
+  /*
+   * THE DISPLAYED LIST = SUPERVISED MERGE + LIVE COUNTS.
+   *
+   * `categories` holds only what this merchant owns; the Super Admin categories
+   * (active ones, plus any that already exist as rows above) are merged in here,
+   * then each row's Product Count is computed from THIS store's catalogue.
+   * Deriving it instead of storing it is what makes the count impossible to
+   * leave stuck: any product edit re-renders, and the number follows immediately.
+   */
+  const activeTaxonomy = useMemo(
+    () => taxonomyNodes.filter((node) => node.isActive !== false),
+    [taxonomyNodes],
+  );
+
+  const displayCategories = useMemo<CategoryNode[]>(() => {
+    /*
+     * `includeHiddenTaxonomy` keeps a category the SUPER ADMIN hid in the list
+     * too, so neither the Product Count nor a vendor's own sub-category is
+     * orphaned. It only erases the platform badge. The storefront never sees
+     * those nodes (it passes the active list), so nothing leaks publicly.
+     */
+    const merged = mergeTaxonomyIntoVendorCategories(categories, activeTaxonomy, { includeHiddenTaxonomy: true });
+    return withLiveProductCounts(merged, products, activeTaxonomy) as CategoryNode[];
+  }, [categories, activeTaxonomy, products]);
+
+  /**
+   * The table rows: vendor rows plus every platform row, INCLUDING the ones
+   * switched Off — hiding those would leave the merchant no way to switch a
+   * category back On. The On/Off filter tabs separate them.
+   */
+  const visibleCategories = displayCategories;
+
+  /** Every row (vendor + platform), used by the hierarchy picker. */
+  const allCategories = displayCategories;
+
+  const platformCount = displayCategories.filter((row) => row.origin === 'platform').length;
+  const activeCategoryCount = displayCategories.filter((row) => row.status === 'published').length;
+  const hiddenCategoryCount = displayCategories.filter((row) => row.status === 'hidden').length;
 
   // Tree View State & Navigation Controls
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({
@@ -390,10 +511,39 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
     setExpandedIds(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
-  // Status Switch Toggle
+  // Status Switch Toggle (On = published/active, Off = hidden)
   const handleToggleStatus = (id: string, currentStatus: 'published' | 'hidden') => {
     const nextStatus = currentStatus === 'published' ? 'hidden' : 'published';
-    setCategories(prev => prev.map(cat => cat.id === id ? { ...cat, status: nextStatus } : cat));
+    setCategories(prev => {
+      if (prev.some(cat => cat.id === id)) {
+        return prev.map(cat => cat.id === id ? { ...cat, status: nextStatus } : cat);
+      }
+      /*
+       * NOT YET IN THE VENDOR'S LIST → THIS IS A PLATFORM (Super Admin) ROW.
+       * The merge created it virtually; toggling it writes the merchant's
+       * choice as their OWN row carrying `taxonomyId`, so the state survives a
+       * reload without ever duplicating the taxonomy row itself.
+       */
+      const node = displayCategories.find(cat => cat.id === id);
+      if (!node) return prev;
+      const stored: CategoryNode = {
+        id: `platform-${node.taxonomyId || node.id}`,
+        parentId: null,
+        name: node.name,
+        imageAltText: node.name,
+        image: node.image,
+        description: node.description,
+        status: nextStatus,
+        productCount: node.productCount,
+        slug: node.slug || makeCategorySlug(node.name),
+        metaTitle: node.name,
+        metaDescription: node.description || '',
+        origin: 'platform',
+        taxonomyId: node.taxonomyId || node.id,
+        emoji: node.emoji,
+      };
+      return [...prev, stored];
+    });
   };
 
   // Open Create Form
@@ -417,6 +567,12 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
 
   // Open Edit Form
   const handleOpenEditForm = (category: CategoryNode) => {
+    if (category.origin === 'platform') {
+      toast.info('This category is managed by the platform', {
+        description: 'Super Admin owns its name and placement. Use the On/Off switch to show or hide it in your store.',
+      });
+      return;
+    }
     setEditingCategory(category);
     setFormNameEn(category.name);
     setFormAltText(category.imageAltText || '');
@@ -437,6 +593,14 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   // Delete Category Handler
   const handleDeleteCategoryConfirm = async () => {
     if (!deletingCategory) return;
+    if (deletingCategory.origin === 'platform') {
+      // A platform category cannot be deleted from a store — only switched Off.
+      setDeletingCategory(null);
+      toast.info('Platform categories cannot be deleted', {
+        description: 'Switch it Off instead: it stays in the platform taxonomy but disappears from your store.',
+      });
+      return;
+    }
     const catId = deletingCategory.id;
     const cleanSlug = (storeSlug || 'bd').split(':')[0];
 
@@ -592,9 +756,16 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
   };
 
   // Get Children for a Parent
+  //
+  // Walks the VISIBLE rows (vendor + On platform categories) so the table shows
+  // exactly the categories this store sells under. `allCategories` is used for
+  // the hierarchy picker and the parent lookup of a child.
   const getChildren = (parentId: string | null) => {
-    return categories.filter(c => c.parentId === parentId && matchesStatus(c) && matchesSearch(c));
+    return visibleCategories.filter(c => c.parentId === parentId && matchesStatus(c) && matchesSearch(c));
   };
+
+  const platformChildren = (parentId: string) =>
+    activeTaxonomy.filter((node) => node.parent_id === parentId && node.isActive !== false);
 
   // Recursive Tree Row Renderer
   const renderTreeRows = (parentId: string | null = null, depth: number = 0): React.ReactNode => {
@@ -602,10 +773,13 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
     if (nodes.length === 0) return null;
 
     return nodes.map((cat, index) => {
-      const children = categories.filter(c => c.parentId === cat.id);
-      const hasChildren = children.length > 0;
+      const isPlatform = cat.origin === 'platform';
+      const children = visibleCategories.filter(c => c.parentId === cat.id);
+      const taxonomySubs = isPlatform ? platformChildren(cat.taxonomyId || cat.id) : [];
+      const hasChildren = children.length > 0 || taxonomySubs.length > 0;
       const isExpanded = !!expandedIds[cat.id];
       const isLastChild = index === nodes.length - 1;
+      const subCount = isPlatform ? taxonomySubs.length : children.length;
 
       return (
         <React.Fragment key={cat.id}>
@@ -622,22 +796,33 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             
             {/* 6-Dot Drag Handle on Far Left */}
             <td className="p-3.5 pl-4 w-10 text-center shrink-0">
-              <div
-                draggable
-                onDragStart={(e) => handleCategoryDragStart(e, cat.id)}
-                onDragEnd={handleCategoryDragEnd}
-                onTouchStart={(e) => handleTouchStart(e, cat.id)}
-                onTouchMove={handleTouchMove}
-                onTouchEnd={handleTouchEnd}
-                onPointerDown={(e) => handleTouchStart(e, cat.id)}
-                onPointerMove={handleTouchMove}
-                onPointerUp={handleTouchEnd}
-                style={{ touchAction: 'none' }}
-                className="p-1.5 rounded hover:bg-[#2E3548] text-slate-500 hover:text-slate-200 cursor-grab active:cursor-grabbing transition inline-flex items-center justify-center select-none"
-                title="Drag handle to reorder category"
-              >
-                <GripVertical className="w-4 h-4" />
-              </div>
+              {isPlatform ? (
+                /* A platform category's position comes from the taxonomy — the
+                   Super Admin owns the order, so it is not draggable here. */
+                <div
+                  className="p-1.5 rounded text-slate-600 inline-flex items-center justify-center"
+                  title="Order managed by the platform"
+                >
+                  <Lock className="w-4 h-4" />
+                </div>
+              ) : (
+                <div
+                  draggable
+                  onDragStart={(e) => handleCategoryDragStart(e, cat.id)}
+                  onDragEnd={handleCategoryDragEnd}
+                  onTouchStart={(e) => handleTouchStart(e, cat.id)}
+                  onTouchMove={handleTouchMove}
+                  onTouchEnd={handleTouchEnd}
+                  onPointerDown={(e) => handleTouchStart(e, cat.id)}
+                  onPointerMove={handleTouchMove}
+                  onPointerUp={handleTouchEnd}
+                  style={{ touchAction: 'none' }}
+                  className="p-1.5 rounded hover:bg-[#2E3548] text-slate-500 hover:text-slate-200 cursor-grab active:cursor-grabbing transition inline-flex items-center justify-center select-none"
+                  title="Drag handle to reorder category"
+                >
+                  <GripVertical className="w-4 h-4" />
+                </div>
+              )}
             </td>
 
             {/* Category Name & Hierarchy Tree Column with Tree-line indicators (- |) */}
@@ -674,9 +859,11 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                 )}
 
                 {/* Category Thumbnail */}
-                <div className="relative w-9 h-9 rounded-lg overflow-hidden bg-[#181B26] border border-[#2E3548] shrink-0">
+                <div className="relative w-9 h-9 rounded-lg overflow-hidden bg-[#181B26] border border-[#2E3548] shrink-0 flex items-center justify-center text-base">
                   {cat.image ? (
                     <SafeImage src={cat.image} alt={cat.name} className="w-full h-full object-cover" />
+                  ) : cat.emoji ? (
+                    <span aria-hidden>{cat.emoji}</span>
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-slate-500">
                       <FolderTree className="w-4 h-4" />
@@ -686,49 +873,52 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
 
                 {/* Category Name & Depth Tag */}
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-bold text-xs text-white truncate">{cat.name}</span>
                     {depth === 0 && (
                       <span className="text-[9px] bg-slate-800 text-slate-400 font-extrabold px-1.5 py-0.5 rounded border border-slate-700">
                         ROOT
                       </span>
                     )}
+                    {isPlatform && (
+                      <span
+                        className="text-[9px] bg-indigo-500/15 text-indigo-300 font-extrabold px-1.5 py-0.5 rounded border border-indigo-500/30 uppercase"
+                        title="Provided by the platform (Super Admin). You control On/Off for your store."
+                      >
+                        Platform
+                      </span>
+                    )}
                   </div>
                   {cat.description && (
                     <p className="text-[10px] text-slate-400 truncate max-w-xs">{cat.description}</p>
+                  )}
+                  {isPlatform && taxonomySubs.length > 0 && (
+                    <p className="text-[10px] text-slate-500">{taxonomySubs.length} sub-categories</p>
                   )}
                 </div>
               </div>
             </td>
 
-            {/* Product Count Column */}
+            {/* Product Count Column — computed from THIS store's catalogue */}
             <td className="p-3.5 font-extrabold text-xs text-slate-200">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#181B26] border border-[#2E3548] rounded-lg">
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#181B26] border border-[#2E3548] rounded-lg"
+                title={`${cat.productCount} active product(s) in your store are filed under “${cat.name}”.`}
+              >
                 <Package className="w-3.5 h-3.5 text-[#00D68F]" />
-                <span>
-                  {(() => {
-                    const catNameLower = cat.name.toLowerCase();
-                    return products.filter(p => {
-                      const status = (p.status || 'active').toLowerCase();
-                      if (status !== 'active' && status !== 'published') return false;
-                      const pCatLower = (p.category || '').toLowerCase();
-                      const pCatId = p.categoryId || p.category_id;
-                      if (pCatId && cat.id && pCatId === cat.id) return true;
-                      if (pCatLower === catNameLower) return true;
-                      if (catNameLower === 'home' && (!pCatLower || pCatLower === 'home' || pCatLower === 'general')) return true;
-                      return false;
-                    }).length;
-                  })()} Products
-                </span>
+                <span>{cat.productCount} Products</span>
               </span>
             </td>
 
-            {/* Status Switch Column - active/inactive green toggle */}
+            {/* Status Switch Column — On (active) / Off (hidden for this store) */}
             <td className="p-3.5">
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => handleToggleStatus(cat.id, cat.status)}
+                  role="switch"
+                  aria-checked={cat.status === 'published'}
+                  aria-label={`${cat.name} visibility`}
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer focus:outline-none ${
                     cat.status === 'published' ? 'bg-[#00D68F]' : 'bg-slate-700'
                   }`}
@@ -743,7 +933,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                 <span className={`text-xs font-bold ${
                   cat.status === 'published' ? 'text-[#00D68F]' : 'text-slate-400'
                 }`}>
-                  {cat.status === 'published' ? 'Active' : 'Inactive'}
+                  {cat.status === 'published' ? 'On' : 'Off'}
                 </span>
               </div>
             </td>
@@ -770,21 +960,43 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => handleOpenCreateForm(cat.id)}
-                    className="w-full px-3.5 py-2 hover:bg-[#282E3F] flex items-center gap-2 text-left cursor-pointer transition text-[#00D68F]"
-                  >
-                    <FolderPlus className="w-4 h-4" />
-                    <span>Add subcategory</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleOpenEditForm(cat)}
+                    onClick={() => {
+                      setActiveMenuId(null);
+                      handleToggleStatus(cat.id, cat.status);
+                    }}
                     className="w-full px-3.5 py-2 hover:bg-[#282E3F] flex items-center gap-2 text-left cursor-pointer transition"
                   >
-                    <Edit2 className="w-4 h-4 text-blue-400" />
-                    <span>Edit information</span>
+                    {cat.status === 'published' ? <EyeOff className="w-4 h-4 text-slate-300" /> : <Eye className="w-4 h-4 text-[#00D68F]" />}
+                    <span>{cat.status === 'published' ? 'Turn Off for my store' : 'Turn On for my store'}</span>
                   </button>
+
+                  {isPlatform && (
+                    <p className="px-3.5 py-2 text-[10px] leading-relaxed text-slate-500">
+                      Platform category — name and order are set by Super Admin. Use the switch to show or hide it.
+                    </p>
+                  )}
+
+                  {!isPlatform && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenCreateForm(cat.id)}
+                      className="w-full px-3.5 py-2 hover:bg-[#282E3F] flex items-center gap-2 text-left cursor-pointer transition text-[#00D68F]"
+                    >
+                      <FolderPlus className="w-4 h-4" />
+                      <span>Add subcategory</span>
+                    </button>
+                  )}
+
+                  {!isPlatform && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenEditForm(cat)}
+                      className="w-full px-3.5 py-2 hover:bg-[#282E3F] flex items-center gap-2 text-left cursor-pointer transition"
+                    >
+                      <Edit2 className="w-4 h-4 text-blue-400" />
+                      <span>Edit information</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -811,17 +1023,19 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
 
                   <div className="h-px bg-[#2E3548] my-1" />
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveMenuId(null);
-                      setDeletingCategory(cat);
-                    }}
-                    className="w-full px-3.5 py-2 hover:bg-[#282E3F] flex items-center gap-2 text-left cursor-pointer transition text-red-400 hover:text-red-300"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Delete category</span>
-                  </button>
+                  {!isPlatform && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveMenuId(null);
+                        setDeletingCategory(cat);
+                      }}
+                      className="w-full px-3.5 py-2 hover:bg-[#282E3F] flex items-center gap-2 text-left cursor-pointer transition text-red-400 hover:text-red-300"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete category</span>
+                    </button>
+                  )}
                 </div>
               )}
             </td>
@@ -857,6 +1071,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
               Organize your catalog with structured nested hierarchy, image covers, and custom store permalinks.
+              Platform categories are supplied by Super Admin — switch each one On or Off for your store.
             </p>
           </div>
 
@@ -869,6 +1084,18 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
             <span>+ Create</span>
           </button>
         </div>
+
+        {/* Platform sync banner — explains where the extra rows come from */}
+        {(platformCount > 0 || !taxonomyLoaded) && (
+          <div className="bg-[#181B26] border border-indigo-500/30 rounded-2xl px-4 py-3 flex items-start gap-3">
+            <Sparkles className="w-4 h-4 text-indigo-300 shrink-0 mt-0.5" />
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              {taxonomyLoaded
+                ? `${platformCount} platform ${platformCount === 1 ? 'category is' : 'categories are'} synced from Super Admin. Turn one Off to hide it from your store — it stays available in the “Select a category” list when you create a product, and its task is to keep your storefront menu clean.`
+                : 'Syncing platform categories from Super Admin…'}
+            </p>
+          </div>
+        )}
 
         {/* Filters & Search Toolbar */}
         <div className="bg-[#202533] border border-[#2E3548] p-4 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-lg">
@@ -884,7 +1111,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              All ({categories.length})
+              All ({visibleCategories.length})
             </button>
 
             <button
@@ -896,7 +1123,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Published ({categories.filter(c => c.status === 'published').length})
+              On ({activeCategoryCount})
             </button>
 
             <button
@@ -908,7 +1135,7 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Hidden ({categories.filter(c => c.status === 'hidden').length})
+              Off ({hiddenCategoryCount})
             </button>
           </div>
 
@@ -1207,7 +1434,9 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
                 className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl px-3.5 py-2.5 text-xs font-bold text-white focus:outline-none focus:border-[#00D68F] cursor-pointer"
               >
                 <option value="">None (Top Level Root Category)</option>
-                {categories
+                {/* Platform categories are listed too, so a vendor sub-category can
+                    sit under a Super Admin category and stay grouped on the store. */}
+                {allCategories
                   .filter(c => !editingCategory || c.id !== editingCategory.id)
                   .map(c => (
                     <option key={c.id} value={c.id}>

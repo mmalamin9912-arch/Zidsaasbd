@@ -27,6 +27,7 @@
 import mongoose from 'mongoose';
 import { getMongoDb } from './db.js';
 import { DB_NAME } from './db.js';
+import { loadTaxonomyLookup } from './categoryTaxonomy.js';
 
 export const COMMISSION_COLLECTION = 'commission_rates';
 export const PAYOUT_COLLECTION = 'vendor_payouts';
@@ -271,7 +272,7 @@ export async function searchMarketplaceProducts(query: MarketplaceQuery = {}): P
         const key = String(p?.id ?? p?._id ?? '');
         if (key) byId.set(key, p);
       }
-      return buildMarketplaceResult([...byId.values()], localStores, query, page, limit, 'local');
+      return await buildMarketplaceResult([...byId.values()], localStores, query, page, limit, 'local');
     } catch (err: any) {
       console.warn('[Marketplace] local fallback warning:', err?.message || err);
       return { ...empty, ok: false, error: 'The marketplace database is unavailable.' };
@@ -407,7 +408,7 @@ export async function searchMarketplaceProducts(query: MarketplaceQuery = {}): P
       .catch(() => []);
 
     // ── 3. Annotate with vendor identity, drop non-public / inactive. ──────
-    return buildMarketplaceResult(rows, storeDocs, query, page, limit, 'mongo');
+    return await buildMarketplaceResult(rows, storeDocs, query, page, limit, 'mongo');
   } catch (err: any) {
     console.warn('[Marketplace] search warning:', err?.message || err);
     return { ...empty, ok: false, error: 'The marketplace could not be searched right now.' };
@@ -423,14 +424,14 @@ export async function searchMarketplaceProducts(query: MarketplaceQuery = {}): P
  * shown. Keeping one implementation is what guarantees the card looks identical
  * whether the data came from Atlas or from the local file fallback.
  */
-function buildMarketplaceResult(
+async function buildMarketplaceResult(
   rows: any[],
   storeDocs: any[],
   query: MarketplaceQuery,
   page: number,
   limit: number,
   source: 'mongo' | 'local',
-): MarketplaceResult {
+): Promise<MarketplaceResult> {
   const activeStores = storeDocs.filter(isActiveStore);
   const storeByKey = new Map<string, any>();
   for (const s of activeStores) {
@@ -450,6 +451,32 @@ function buildMarketplaceResult(
   const catNeedle = String(query.category || '').trim().toLowerCase();
   const subNeedle = String(query.subCategory || '').trim().toLowerCase();
   const excluded = new Set((query.excludeIds || []).map(String));
+
+  /**
+   * Resolve a product's TRUE primary category name from the taxonomy.
+   *
+   * The lookup is fetched ONCE (bounded to 2s) before the product loop, so a
+   * facet-count correction never costs a round-trip per product. When the
+   * taxonomy is unavailable the raw name is simply used, which is the previous
+   * behaviour.
+   */
+  const facetLookup = await Promise.race([
+    loadTaxonomyLookup().catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+  ]);
+  const facetPrimaryCache = new Map<string, string | null>();
+  const resolveFacetPrimaryName = (categoryId: string, categoryName: string, subName: string): string | undefined => {
+    const key = `${categoryId}|${categoryName}|${subName}`.toLowerCase();
+    if (facetPrimaryCache.has(key)) return facetPrimaryCache.get(key) || undefined;
+    if (!facetLookup || !Array.isArray(facetLookup.nodes) || facetLookup.nodes.length === 0) {
+      facetPrimaryCache.set(key, null);
+      return undefined;
+    }
+    const node = categoryId ? facetLookup.byId.get(categoryId) : facetLookup.byName.get(categoryName.toLowerCase());
+    const resolved = node ? (facetLookup.parentsOf(node.id)[0] || node).name : undefined;
+    facetPrimaryCache.set(key, resolved || null);
+    return resolved;
+  };
 
   for (const raw of Array.isArray(rows) ? rows : []) {
     if (!isPublicProduct(raw)) continue;
@@ -482,6 +509,16 @@ function buildMarketplaceResult(
     const price = toNum(raw.priceBDT ?? raw.price ?? raw.price_bdt, 0);
     const id = raw.id != null ? String(raw.id) : (raw._id != null ? String(raw._id) : '');
     const category = String(raw.category || raw.category_name || 'Uncategorized').trim() || 'Uncategorized';
+    /*
+     * THE FACET KEY IS THE PRIMARY CATEGORY.
+     *
+     * A product saved by the form may carry a SUB-category NAME in `category`
+     * ("Sarees & Jamdani") alongside the primary id. Counting by raw text filed
+     * such a product under a one-off facet while the mega-menu counted the
+     * primary, so the two numbers disagreed. When the primary id resolves
+     * through the taxonomy below, the count follows the primary.
+     */
+    const rawCategoryId = String(raw.category_id || raw.categoryId || '').trim();
 
     // ── In-code filters (needed for the offline path; harmless in Mongo) ──
     if (needle) {
@@ -510,6 +547,13 @@ function buildMarketplaceResult(
       priceMax = Math.max(priceMax, price);
     }
     categoryCounts.set(category, (categoryCounts.get(category) || 0) + 1);
+    // Also credit the product's true primary category (id-keyed) when the name
+    // it carries is a sub-category, so no primary facet under-reports.
+    const subCategoryName = String(raw.sub_category || raw.subCategory || '').trim();
+    const primaryNameForFacet = resolveFacetPrimaryName(rawCategoryId, category, subCategoryName);
+    if (primaryNameForFacet && primaryNameForFacet.toLowerCase() !== category.toLowerCase()) {
+      categoryCounts.set(primaryNameForFacet, (categoryCounts.get(primaryNameForFacet) || 0) + 1);
+    }
 
     const vKey = vendorId || vendorSlug;
     if (vKey) {

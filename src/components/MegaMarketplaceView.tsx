@@ -984,6 +984,7 @@ const MegaMenuPanel: React.FC<{
             <div className="grid grid-cols-2 gap-x-6 gap-y-1 md:grid-cols-3 xl:grid-cols-4">
               {node.children.map((sub) => {
                 const count = counts.get(`${node.name} › ${sub.name}`.toLowerCase())
+                  ?? counts.get(`${node.name} > ${sub.name}`.toLowerCase())
                   ?? counts.get(sub.name.toLowerCase()) ?? 0;
                 return (
                   <div key={sub.id} className="min-w-0">
@@ -2031,8 +2032,25 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
   const categoryCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const facet of data?.categories || []) map.set(facet.name.toLowerCase(), facet.product_count);
+    /*
+     * SUB-CATEGORY COUNTS.
+     *
+     * The marketplace facets are flat by primary category, so the mega-menu's
+     * second column always rendered "0" next to every sub-category. They are
+     * counted here from the products actually loaded, under the two join keys
+     * the panel looks up (`Primary › Sub` and `Primary > Sub`).
+     */
+    for (const product of allProducts) {
+      const primary = String((product as any).category || '').trim();
+      const sub = String((product as any).sub_category || (product as any).subCategory || '').trim();
+      if (!primary || !sub) continue;
+      for (const key of [`${primary} › ${sub}`, `${primary} > ${sub}`]) {
+        const lower = key.toLowerCase();
+        map.set(lower, (map.get(lower) || 0) + 1);
+      }
+    }
     return map;
-  }, [data?.categories]);
+  }, [data?.categories, allProducts]);
 
   /** Only primaries with children get a mega-menu; the rest stay plain links. */
   const menuTreeByName = useMemo(() => {
