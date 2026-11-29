@@ -27856,7 +27856,11 @@ app.patch('/api/admin/courier-orders/:orderId/tracking', async (req, res) => {
     }
 
     // 4. Update memory cache
-    updateRecentOrdersCache(orderId, updateFields);
+    //    `updateRecentOrdersCache` takes the MERGED order object, not `(id,
+    //    patch)`; passing the patch alone cached an object with no id. The
+    //    updated document is preferred, with the patch merged over it so the
+    //    cache reflects what was just written.
+    if (mongoResult.order) updateRecentOrdersCache({ ...mongoResult.order, ...updateFields });
 
     return res.status(200).json({
       ok: true,
@@ -27914,7 +27918,7 @@ app.post('/api/admin/courier-orders/:orderId/notify', async (req, res) => {
         updated_at: new Date(),
       };
       await updateOrderFields(orderId, trackUpdate, { store_slug: body.store_slug || orderDoc?.store_slug || '' });
-      updateRecentOrdersCache(orderId, trackUpdate);
+      if (orderDoc) updateRecentOrdersCache({ ...orderDoc, ...trackUpdate });
     }
 
     // If status was provided, update it too

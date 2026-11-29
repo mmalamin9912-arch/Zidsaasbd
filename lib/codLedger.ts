@@ -48,7 +48,7 @@
  */
 import mongoose from 'mongoose';
 import { getMongoDb, getTenantDbs, getTenantDbErrors, getPrimaryTrustedDb, DB_NAME } from './db.js';
-import { resolveStoreRef, storeMatchClauses, resolveCommission, PAYOUT_COLLECTION } from './marketplace.js';
+import { resolveStoreRef, storeMatchClauses, resolveCommission, PAYOUT_COLLECTION, DEFAULT_COMMISSION_PERCENT } from './marketplace.js';
 
 export const COD_LEDGER_COLLECTION = 'cod_ledger';
 export const VENDOR_WALLETS_COLLECTION = 'vendor_wallets';
@@ -542,7 +542,8 @@ export async function listCodLedger(query: LedgerQuery = {}): Promise<{
 /* ─────────────── backfill: already-Paid orders → wallet ─────────────── */
 
 /**
- * RESOLVE ANY VENDOR REFERENCE TO EVERY SPELLING THIS MERCHANT'S ROWS USE.
+ * (Implementation of `resolveVendorIdentities`. Its memoised wrapper is declared
+ * above, next to `escapeLike`, which it uses.)
  *
  * The dashboard sends `vendor_id=<id>`, and that value can be the store's
  * Mongo `_id` (`6acfd031…`), its `id`/`store_id` (a UUID or `ZID-BD-…`), the
@@ -557,7 +558,7 @@ export async function listCodLedger(query: LedgerQuery = {}): Promise<{
  * A slug with no `stores` row is still a valid identity: the merchant's rows
  * are keyed on it, so it is kept and matched as a slug.
  */
-async function resolveVendorIdentities(
+async function resolveVendorIdentitiesImpl(
   vendorRef: string,
   extra: { storeSlug?: string; email?: string } = {},
 ): Promise<{ ids: string[]; slugs: string[]; name?: string; emails: string[] }> {
@@ -757,6 +758,35 @@ function escapeLike(value: string): string {
 }
 
 /**
+ * RESOLVE ANY VENDOR REFERENCE TO EVERY SPELLING THIS MERCHANT'S ROWS USE.
+ *
+ * A thin memoised wrapper: the implementation sits just below (next to the
+ * master-share helpers that also resolve a sibling store by ref), and one
+ * reconcile pass resolves both this vendor and every sibling vendor of a split
+ * basket — often several times over in a single wallet read. Nothing about
+ * those identities changes within a few minutes, so the result is reused.
+ */
+const identityCache = new Map<
+  string,
+  { at: number; value: { ids: string[]; slugs: string[]; name?: string; emails: string[] } }
+>();
+const IDENTITY_TTL_MS = 5 * 60 * 1000;
+
+async function resolveVendorIdentities(
+  vendorRef: string,
+  extra: { storeSlug?: string; email?: string } = {},
+): Promise<{ ids: string[]; slugs: string[]; name?: string; emails: string[] }> {
+  const key = `${vendorRef}\u0000${extra.storeSlug || ''}\u0000${extra.email || ''}`;
+  const hit = identityCache.get(key);
+  if (hit && Date.now() - hit.at < IDENTITY_TTL_MS) return hit.value;
+  const value = await resolveVendorIdentitiesImpl(vendorRef, extra);
+  if (value.ids.length || value.slugs.length || value.emails.length) {
+    identityCache.set(key, { at: Date.now(), value });
+  }
+  return value;
+}
+
+/**
  * Mongo clauses matching an order/wallet row that belongs to these identities.
  *
  * One store is known by many spellings — `vendor_id`, `store_id`,
@@ -901,6 +931,146 @@ function storeShareOfMasterOrder(
   const payable = round2(Math.max(0, gross - commission));
   if (payable <= 0) return null;
   return { gross, commission, payable };
+}
+
+/**
+ * THIS STORE'S SHARE OF A MASTER BASKET WHOSE LAST ROW IS THE MASTER ITSELF.
+ *
+ * `checkout/split` writes the master first and then one CHILD per vendor, each
+ * stamped with the vendor's canonical id, `vendor_net_payable_bdt` and
+ * `commission_bdt`. But when a basket never ran through the split — an imported
+ * or pre-split order, e.g. one breadcrumb-linked master with a single
+ * (unattributed) line — the master row carries NO `vendor_id` of its own and the
+ * unattributed line belongs to nobody (`storeShareOfMasterOrder` returns null).
+ *
+ * The merchant is then told `paid orders matched: 1 / skipped: master_order-1`
+ * and stays at ৳0 although the basket is theirs and Paid.
+ *
+ * So before giving up, look for a REAL child row of this master that belongs to
+ * this store — by the order-number pattern `<master>-N` as well as by the
+ * vendor keys — and credit the payable stamped on it. Only a child that
+ * positively belongs to this store is used: a sibling's child would pay this
+ * merchant with another seller's money.
+ *
+ * Returns null when no such child exists, so the caller can keep skipping.
+ */
+async function shareFromChildOrder(
+  db: any,
+  masterDoc: Record<string, any>,
+  identities: { ids: string[]; slugs: string[]; emails?: string[] },
+  orderNumber: string,
+): Promise<{ gross: number; commission: number; payable: number } | null> {
+  const norm = (value: unknown) => String(value ?? '').trim().toLowerCase();
+  const myIds = new Set(identities.ids.map(norm).filter(Boolean));
+  const mySlugs = new Set(identities.slugs.map(norm).filter(Boolean));
+  const myEmails = new Set((identities.emails || []).map(norm).filter(Boolean));
+
+  const belongsToThisStore = (child: Record<string, any>): boolean => {
+    const refs = [
+      child.vendor_id, child.vendorId, child.store_id, child.storeId,
+      child.merchant_id, child.merchantId, child.vendor_slug, child.vendorSlug,
+      child.store_slug, child.storeSlug,
+    ].map(norm).filter(Boolean);
+    if (refs.some((ref) => myIds.has(ref) || mySlugs.has(ref))) return true;
+    const childEmail = norm(child.merchant_email || child.vendor_email || child.owner_email || child.email);
+    if (childEmail && myEmails.has(childEmail)) return true;
+    // A child's own lines name the seller even when its header columns are bare.
+    const items = Array.isArray(child.items) ? child.items : [];
+    return items.some((line: any) => {
+      if (!line || typeof line !== 'object') return false;
+      const lineRefs = [
+        line.vendor_id, line.vendorId, line.store_id, line.storeId, line.merchant_id, line.merchantId,
+        line.vendor_slug, line.vendorSlug, line.store_slug, line.storeSlug,
+      ].map(norm).filter(Boolean);
+      if (lineRefs.some((ref) => myIds.has(ref) || mySlugs.has(ref))) return true;
+      const lineEmail = norm(line.vendor_email || line.merchant_email || line.owner_email);
+      return Boolean(lineEmail && myEmails.has(lineEmail));
+    });
+  };
+
+  const masterIds = Array.from(new Set([
+    masterDoc.id, masterDoc.order_id, masterDoc.orderId, masterDoc._id && String(masterDoc._id),
+  ].map((value) => String(value ?? '').trim()).filter(Boolean)));
+  const masterNumbers = Array.from(new Set([
+    orderNumber,
+    masterDoc.order_number, masterDoc.orderNumber, masterDoc.parent_order_number, masterDoc.parentOrderNumber,
+  ].map((value) => String(value ?? '').trim().replace(/^#/, '')).filter(Boolean)));
+
+  const clauses: Record<string, any>[] = [];
+  for (const id of masterIds) clauses.push({ parent_order_id: id }, { parentOrderId: id });
+  for (const number of masterNumbers) clauses.push({ parent_order_number: number }, { parentOrderNumber: number });
+  // `<master>-1`, `<master>-2`… — the numbering `checkout/split` writes.
+  for (const number of masterNumbers) {
+    if (number.length > 100) continue;
+    const rx = new RegExp(`^${escapeLike(number)}-\\d+$`, 'i');
+    clauses.push({ order_number: rx }, { orderNumber: rx });
+  }
+  if (!clauses.length) return null;
+
+  const children = await db
+    .collection('orders')
+    .find({ $or: clauses })
+    .limit(50)
+    .toArray()
+    .catch(() => [] as any[]);
+
+  for (const raw of children as any[]) {
+    const child = toPlain(raw);
+    if (!belongsToThisStore(child)) continue;
+    // Two spellings: `wallet_credited: true`, or the amount an older release
+    // recorded. Either means this share was already money this store holds.
+    if (String(child.wallet_credited ?? '').trim().toLowerCase() === 'true') continue;
+    if (toNum(child.wallet_credited_amount_bdt, 0) > 0) continue;
+    const childNumber = String(child.order_number || child.orderNumber || child.id || '').replace(/^#/, '').trim();
+    if (childNumber && masterNumbers.includes(childNumber)) continue; // the master itself
+    const settled = String(child.payment_status || child.paymentStatus || '').trim().toLowerCase();
+    if (settled && /(cancel|refund|failed|void)/.test(settled)) continue;
+
+    const childTotal = round2(Math.max(0, toNum(
+      child.totalBDT ?? child.total_bdt ?? child.total_price ?? child.cod_amount ?? child.total,
+      toNum(child.subtotal_bdt ?? child.subtotalBDT, 0) + toNum(child.delivery_charge ?? child.deliveryCharge, 0),
+    )));
+    const childCommission = round2(Math.max(0, toNum(child.commission_bdt ?? child.commissionBdt, 0)));
+    const childPayable = round2(Math.max(0, toNum(
+      child.vendor_net_payable_bdt ?? child.vendorNetPayableBdt ?? child.net_payout_bdt, childTotal - childCommission,
+    )));
+    if (childPayable <= 0) continue;
+    return {
+      gross: round2(childTotal > 0 ? childTotal : childPayable + childCommission),
+      commission: childCommission,
+      payable: childPayable,
+    };
+  }
+  return null;
+}
+
+/**
+ * Settlement clauses (`vendor_payouts` / `cod_ledger` rows) for one order.
+ *
+ * A checkout-written payout row is keyed by `vendor_id`/`store_slug`; a
+ * single-store order's own record says `store_id`. Both are matched, so an
+ * order that was ALREADY settled is never credited twice just because it was
+ * written by a different path.
+ */
+/**
+ * THE PLATFORM FEE ON THIS STORE'S SHARE, AS THE PLATFORM WOULD CHARGE IT NOW.
+ *
+ * A split child already carries its commission, and that figure wins. A legacy
+ * master (or an unattributed basket) carries none, so the configured rule — the
+ * vendor's own, else its category's, else the default 10% — is applied to the
+ * share's gross. `resolveCommission` is the same resolver checkout uses, so the
+ * number here is the number the merchant would have been charged.
+ */
+function shareCommissionPercent(share: Record<string, any>): number {
+  const values = [share.commission_rate_percent, share.commissionRatePercent, share.commissionPercent, share.rate_percent];
+  for (const value of values) {
+    const num = toNum(value, NaN);
+    if (Number.isFinite(num) && num >= 0) return Math.min(100, num);
+  }
+  const gross = Math.max(0, toNum(share.gross, 0));
+  const commission = Math.max(0, toNum(share.commission, 0));
+  if (gross > 0 && commission > 0) return Math.min(100, (commission / gross) * 100);
+  return NaN;
 }
 
 /**
@@ -1202,6 +1372,41 @@ export async function reconcileVendorWalletWithPaidOrders(
           orderDoc.order_number || orderDoc.orderNumber || orderDoc.id || ''
         ).replace(/^#/, '').trim();
         if (!orderNumber) { bump('no_order_number'); continue; }
+        /*
+         * THE MASTER OF A SPLIT BASKET IS CREDITED ONCE — AT THE BASKET LEVEL.
+         *
+         * A child row inherits the master's buyer columns, and its lines name
+         * the seller, so the merchant's email clause can pull it in as a "Paid
+         * order of its own". When the master is ALSO in this list, crediting the
+         * child separately would release the same money twice (or release it
+         * before the basket has been examined). The child is skipped here; the
+         * basket credits this store's share, and it records
+         * `wallet_credited_amount_bdt`, so exactly one release happens.
+         */
+        const parentNumber = String(
+          orderDoc.parent_order_number || orderDoc.parentOrderNumber || orderDoc.parent_order_id || orderDoc.parentOrderId || ''
+        ).replace(/^#/, '').trim();
+        const isChildRow = Boolean(parentNumber) || orderDoc.order_type === 'child';
+        if (isChildRow && parentNumber) {
+          const parentHandled = handled.has(parentNumber);
+          const parentRow = parentHandled ? null : await db.collection('orders').findOne({
+            $or: [
+              { order_number: parentNumber }, { orderNumber: parentNumber }, { id: parentNumber },
+            ],
+          }).catch(() => null);
+          if (parentHandled || parentRow) { bump('covered_by_master'); continue; }
+          /*
+           * THE MASTER ROW IS GONE, but the basket's own settlement may still
+           * exist under the sibling numbering — never re-credit over it.
+           */
+          const ledgerKey = orderNumber.replace(/-\d+$/, '');
+          const settledElsewhere = ledgerKey && ledgerKey !== orderNumber
+            ? await db.collection(PAYOUT_COLLECTION).findOne({
+              $or: [{ order_number: ledgerKey }, { master_order_number: ledgerKey }],
+            }).catch(() => null)
+            : null;
+          if (settledElsewhere) { bump('covered_by_master'); continue; }
+        }
         // Already settled from another cluster's copy of this same order.
         if (handled.has(orderNumber)) { bump('duplicate_cross_cluster'); continue; }
         handled.add(orderNumber);
@@ -1246,14 +1451,50 @@ export async function reconcileVendorWalletWithPaidOrders(
          *   • the payable stamped on this store's own lines
          *     (`vendor_net_payable_bdt` / `net_payout_bdt`), else
          *   • this store's goods subtotal (+ its share of delivery) minus the
-         *     commission recorded for that share.
-         * When that share cannot be determined it is skipped — never guessed.
+         *     commission recorded for that share
+         *   • else the payable stamped on this store's own CHILD row of the
+         *     basket (`shareFromChildOrder`) — the one durable figure a split
+         *     wrote, and the merchant's real share.
+         * When even that is absent the share cannot be determined and the order
+         * is skipped — never guessed.
          */
         const isMaster = orderDoc.order_type === 'master' ||
           (Array.isArray(orderDoc.child_order_ids) && orderDoc.child_order_ids.length > 0) ||
           (Array.isArray(orderDoc.childOrderIds) && orderDoc.childOrderIds.length > 0);
-        const masterShare = isMaster ? storeShareOfMasterOrder(orderDoc, identities) : null;
-        if (isMaster && !masterShare) { bump('master_order'); continue; }
+        let masterShare = isMaster ? storeShareOfMasterOrder(orderDoc, identities) : null;
+        if (isMaster && !masterShare) {
+          masterShare = await shareFromChildOrder(db, orderDoc, identities, orderNumber);
+        }
+        /*
+         * A BASKET WITH NO ATTRIBUTED LINE CAN STILL BE THIS STORE'S ONLY.
+         *
+         * `checkout/split` stamps every line with its vendor, so an unattributed
+         * line means the split never ran. If the order itself names this store
+         * (or the merchant) and the whole basket is goods for one seller, the
+         * basket is this store's own order, not a shared one: credit it as a
+         * normal order. With any other seller on it the share stays unknown and
+         * the order is still skipped.
+         */
+        let singleStoreBasket = false;
+        if (isMaster && !masterShare) {
+          const headerRefs = [
+            orderDoc.vendor_id, orderDoc.vendorId, orderDoc.store_id, orderDoc.storeId,
+            orderDoc.merchant_id, orderDoc.merchantId, orderDoc.store_slug, orderDoc.storeSlug,
+            orderDoc.merchant_email, orderDoc.vendor_email,
+          ].map((value) => String(value ?? '').trim().toLowerCase()).filter(Boolean);
+          const myRefs = new Set([
+            ...identities.ids, ...identities.slugs, ...(identities.emails || []),
+          ].map((value) => String(value ?? '').trim().toLowerCase()).filter(Boolean));
+          const namesThisStore = headerRefs.some((ref) => myRefs.has(ref));
+          const lines = (Array.isArray(orderDoc.items) ? orderDoc.items : [])
+            .filter((line: any) => line && typeof line === 'object');
+          const sellerKeys = new Set(lines.map((line: any) => String(
+            line.vendor_id || line.vendorId || line.store_id || line.storeId ||
+            line.vendor_slug || line.vendorSlug || line.store_slug || line.storeSlug || '',
+          ).trim().toLowerCase()).filter(Boolean));
+          if (namesThisStore && sellerKeys.size === 0) singleStoreBasket = true;
+        }
+        if (isMaster && !masterShare && !singleStoreBasket) { bump('master_order'); continue; }
 
         // Settlements are keyed by vendor + order; probe every id spelling that
         // this order and this store can be known by (see settlementClausesForOrder).
@@ -1263,14 +1504,38 @@ export async function reconcileVendorWalletWithPaidOrders(
           orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ??
           orderDoc.cod_amount ?? orderDoc.total, 0
         )));
-        const commissionBDT = round2(Math.max(0, toNum(masterShare ? masterShare.commission :
+        let commissionBDT = round2(Math.max(0, toNum(masterShare ? masterShare.commission :
           (orderDoc.commission_bdt ?? orderDoc.commissionBdt), 0)));
-        const payable = round2(Math.max(
+        let payable = round2(Math.max(
           0,
           masterShare
             ? masterShare.payable
             : toNum(orderDoc.vendor_net_payable_bdt ?? orderDoc.vendorNetPayableBdt, totalBDT - commissionBDT)
         ));
+        /*
+         * NO RECORDED COMMISSION IS NOT "NO COMMISSION".
+         *
+         * A split child is written with `commission_bdt`, but an imported or
+         * legacy basket has none — and `totalBDT - 0` would have paid the
+         * merchant the platform's fee too. When the recorded rate is 0/absent,
+         * the configured rule (vendor → category → default 10%) is resolved for
+         * THIS store's share and deducted from its gross.
+         */
+        if (payable > 0 && commissionBDT <= 0) {
+          const recordedPercent = masterShare ? shareCommissionPercent(masterShare) : NaN;
+          const ratePercent = Number.isFinite(recordedPercent)
+            ? recordedPercent
+            : (await resolveCommission(
+              { storeId: identities.ids[0], slug: slug || undefined, name: identities.name },
+              totalBDT,
+            ).catch(() => null))?.rate_percent;
+          const percent = Math.min(100, Math.max(0, toNum(ratePercent, DEFAULT_COMMISSION_PERCENT)));
+          const computed = round2(Math.min(totalBDT, totalBDT * (percent / 100)));
+          if (computed > 0) {
+            commissionBDT = computed;
+            payable = round2(Math.max(0, totalBDT - commissionBDT));
+          }
+        }
         if (payable <= 0) { bump('zero_payable'); continue; }
 
         const settlement = await creditedAmountForOrder(db, settlementFilters);
@@ -1319,6 +1584,21 @@ export async function reconcileVendorWalletWithPaidOrders(
             ? { wallet_credited: true, wallet_credited_at: new Date(), wallet_credited_amount_bdt: gap, updated_at: new Date() }
             : { wallet_credited: true, wallet_credited_at: new Date(), updated_at: new Date() } }
         ).catch(() => undefined);
+        /*
+         * THE SAME SHARE ON A PRE-EXISTING CHILD ROW.
+         *
+         * A split child is skipped above because its master credits the share.
+         * If that child still carries the bare `wallet_credited: true` an older
+         * path wrote, `shareFromChildOrder` would stop seeing it as evidence of
+         * this store's share. The amount is recorded on it too, so the two rows
+         * agree and the release stays one.
+         */
+        if (isMaster) {
+          await db.collection('orders').updateMany(
+            { parent_order_number: orderNumber, vendor_id: { $in: identities.ids } },
+            { $set: { wallet_credited_amount_bdt: payable, updated_at: new Date() } },
+          ).catch(() => undefined);
+        }
         console.log('[COD] wallet backfilled from a Paid order', {
           orderNumber, vendor: slug || vendorId, gap, masterShare: isMaster ? payable : undefined,
         });
