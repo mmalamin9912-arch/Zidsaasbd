@@ -1217,7 +1217,7 @@ export async function reconcileVendorWalletWithPaidOrders(
   /** Per-database order counts, so an empty cluster is obvious. */
   dbOrderCounts?: { db: string; orders: number }[];
 }> {
-  const result = { ok: false, scanned: 0, creditedCount: 0, creditedBDT: 0, error: undefined as string | undefined };
+  const result = { ok: false, scanned: 0, creditedCount: 0, creditedBDT: 0, totalExpectedPayable: 0, error: undefined as string | undefined };
   // Why scanned orders were skipped — diagnostic only, no secrets.
   const skipped: Record<string, number> = {};
   const bump = (reason: string) => { skipped[reason] = (skipped[reason] || 0) + 1; };
@@ -1584,6 +1584,11 @@ export async function reconcileVendorWalletWithPaidOrders(
         }
         if (payable <= 0) { bump('zero_payable'); continue; }
 
+        // Total payable this store is owed across ALL current Paid orders —
+        // includes already-settled orders (their payable was credited earlier).
+        // Used below to detect phantom credits from deleted orders.
+        result.totalExpectedPayable = round2(result.totalExpectedPayable + payable);
+
         const settlement = await creditedAmountForOrder(db, settlementFilters);
         // A COD settlement or an explicit "already released" flag is final.
         if (settlement.settled) { bump('already_settled'); continue; }
@@ -1665,6 +1670,7 @@ export async function reconcileVendorWalletWithPaidOrders(
       skipped,
       matchedStoreOrders,
       paidMatchedOrders: result.scanned,
+      totalExpectedPayable: result.totalExpectedPayable,
       dbOrderCounts,
     };
   } catch (err: any) {
@@ -1675,6 +1681,7 @@ export async function reconcileVendorWalletWithPaidOrders(
       skipped,
       matchedStoreOrders,
       paidMatchedOrders: result.scanned,
+      totalExpectedPayable: result.totalExpectedPayable,
       dbOrderCounts,
     };
   }
@@ -1799,6 +1806,7 @@ export async function getVendorWallet(
     });
 
     let best: Record<string, any> | null = null;
+    let bestDb: any = null;
     let walletsSeen = 0;
     for (const db of dbs) {
       const wallet = await db.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
@@ -1812,7 +1820,7 @@ export async function getVendorWallet(
       });
       // Prefer the wallet that actually carries money (or history); an empty
       // stray document must not hide a funded one on another cluster.
-      if (!best || toNum(plain?.lifetime_credit_bdt) > toNum(best?.lifetime_credit_bdt)) best = plain;
+      if (!best || toNum(plain?.lifetime_credit_bdt) > toNum(best?.lifetime_credit_bdt)) { best = plain; bestDb = db; }
     }
     const diag: WalletDiagnostics = {
       dbNamesChecked,
@@ -1844,6 +1852,50 @@ export async function getVendorWallet(
         pending_payout_bdt: toNum(best.pending_payout_bdt, 0),
       };
       diag.reason = diag.creditedTotal > 0 ? 'wallet_found_and_credited' : 'wallet_found_no_new_credit';
+
+      /*
+       * REMOVE PHANTOM CREDITS FROM DELETED ORDERS.
+       *
+       * `vendor_wallets.available_bdt` is a running total that only ever grows
+       * (`creditVendorWallet` does `$inc`). If an order was credited and then
+       * deleted, its credit stays forever — the wallet reads ৳654 when only one
+       * ৳162 Paid order remains. `totalExpectedPayable` is the sum of payable
+       * across ALL current Paid orders (reconcile counts settled orders too).
+       * If the wallet's lifetime_credit exceeds that + withdrawals, stale
+       * credits exist: reset available_bdt and lifetime_credit_bdt to match
+       * current orders.
+       */
+      const totalExpected = toNum((reconcileResult as any)?.totalExpectedPayable, 0);
+      if (totalExpected > 0 && bestDb) {
+        const withdrawn = toNum(best.lifetime_paid_bdt, 0);
+        const currentCredit = toNum(best.lifetime_credit_bdt, 0);
+        const currentAvailable = toNum(best.available_bdt, 0);
+        const expectedCredit = round2(totalExpected);
+        const expectedAvailable = round2(Math.max(0, expectedCredit - withdrawn));
+        if (currentCredit > expectedCredit + 0.01) {
+          await bestDb.collection(VENDOR_WALLETS_COLLECTION).updateOne(
+            { $or: or },
+            {
+              $set: {
+                available_bdt: expectedAvailable,
+                lifetime_credit_bdt: expectedCredit,
+                updated_at: new Date(),
+              },
+            },
+          ).catch(() => undefined);
+          const refreshed = await bestDb.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
+          if (refreshed) {
+            best = toPlain(refreshed);
+            diag.walletBalances = {
+              available_bdt: toNum(best.available_bdt, 0),
+              lifetime_credit_bdt: toNum(best.lifetime_credit_bdt, 0),
+              lifetime_paid_bdt: toNum(best.lifetime_paid_bdt, 0),
+              pending_payout_bdt: toNum(best.pending_payout_bdt, 0),
+            };
+          }
+        }
+      }
+
       console.log('[Wallet] DIAGNOSTICS', JSON.stringify(diag));
       return { ok: true, wallet: best, diagnostics: diag };
     }
