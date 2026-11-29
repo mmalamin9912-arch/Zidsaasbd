@@ -14,6 +14,7 @@ import { notifyOrdersChanged } from '../lib/orderSync';
 import { loadShippingConfig } from '../lib/logisticsApi';
 import type { ShippingConfig } from '../lib/logisticsApi';
 import { normalizeCityName } from '../../lib/deliveryZones';
+import { resolveDeliveryCharge } from '../utils/deliveryCharges';
 
 /**
  * The UNIFIED marketplace checkout — `/marketplace/checkout`.
@@ -613,22 +614,29 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
         customerDistrict.toLowerCase() === merchantDistrict.toLowerCase();
       const inSavedSubAreas = areaIsMerchantSubDistrict(cfg?.subDhakaAreas);
       let zone: 'inside' | 'sub' | 'outside';
-      let fee: number;
       if (sameCity) {
         zone = 'inside';
-        fee = Number(cfg?.insideDhakaFee ?? 60);
-      } else if (inSavedSubAreas && cfg?.subDhakaFee != null) {
+      } else if (inSavedSubAreas) {
         zone = 'sub';
-        fee = cfg.subDhakaFee;
-      } else if (
-        SUB_DHAKA_DISTRICTS.has(customerDistrict) &&
-        cfg?.subDhakaFee != null
-      ) {
+      } else if (SUB_DHAKA_DISTRICTS.has(customerDistrict)) {
         zone = 'sub';
-        fee = cfg.subDhakaFee;
       } else {
         zone = 'outside';
-        fee = Number(cfg?.outsideDhakaFee ?? 120);
+      }
+      // Sum each product's own delivery charge for this zone. A product-level
+      // charge always wins; the store's shipping config is the fallback; when
+      // neither is configured the zone contributes ৳0 (never a hardcoded 60/120).
+      let fee = 0;
+      for (const line of vendor.lines) {
+        const product = line.product as any;
+        const resolved = resolveDeliveryCharge({
+          product,
+          city: zone,
+          storeInsideFee: cfg?.insideDhakaFee,
+          storeSubFee: cfg?.subDhakaFee,
+          storeOutsideFee: cfg?.outsideDhakaFee,
+        });
+        fee += resolved.configured ? resolved.fee : 0;
       }
       return {
         vendorId: vendor.vendorId,
