@@ -25670,6 +25670,55 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
       requestedBy: body.requested_by ?? body.requestedBy,
     });
 
+    // ── Telegram alert to Super Admin (fire-and-forget, never fails the request)
+    if (result.ok && result.request) {
+      void (async () => {
+        try {
+          const tg = await resolveTelegramAlertConfig();
+          if (!tg.botToken || !tg.chatId) return;
+          const reqDoc = result.request;
+          const message = [
+            '💸 <b>Payout Request</b>',
+            '',
+            `🏪 Store: <b>${escapeHtmlForTelegram(reqDoc.vendor_name || 'Unknown Store')}</b>`,
+            `🔗 Slug: <code>${escapeHtmlForTelegram(String(reqDoc.store_slug || '—'))}</code>`,
+            `💰 Amount: <b>৳${toNum(reqDoc.amount_bdt, 0).toFixed(2)}</b>`,
+            `🏧 Method: <b>${escapeHtmlForTelegram(reqDoc.method || '—')}</b>`,
+            `🆔 Request ID: <code>${escapeHtmlForTelegram(reqDoc.request_number || '')}</code>`,
+            `👤 Vendor ID: <code>${escapeHtmlForTelegram(String(reqDoc.vendor_id || '—'))}</code>`,
+            '',
+            'Reply to this message with the Transaction ID to approve, or use:',
+            `<code>/approve_payout ${escapeHtmlForTelegram(reqDoc.request_number || '')} <txn_id></code>`,
+          ].join('\n');
+
+          const tgRes = await fetch(`https://api.telegram.org/bot${tg.botToken}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: tg.chatId,
+              text: message,
+              parse_mode: 'HTML',
+              disable_web_page_preview: true,
+            }),
+            signal: AbortSignal.timeout(8000),
+          });
+          const tgData: any = await tgRes.json().catch(() => null);
+          const messageId = tgData?.result?.message_id;
+          if (messageId) {
+            const db = await getMongoDb(DB_NAME).catch(() => null);
+            if (db) {
+              await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+                { request_number: reqDoc.request_number },
+                { $set: { telegram_message_id: messageId, telegram_chat_id: tg.chatId, updated_at: new Date() } },
+              ).catch(() => undefined);
+            }
+          }
+        } catch (tgErr: any) {
+          console.warn('[Payout] Telegram alert failed:', tgErr?.message || tgErr);
+        }
+      })();
+    }
+
     return res.status(result.ok ? 200 : 200).json({
       ok: result.ok,
       request: result.request ?? null,
@@ -28966,9 +29015,122 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
 
     const update = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
     const callback = update.callback_query;
-    if (!callback) {
+    const message = update.message;
+    if (!callback && !message) {
       // A plain message/edited_message is acknowledged and ignored.
-      return res.status(200).json({ ok: true, ignored: 'not a callback_query' });
+      return res.status(200).json({ ok: true, ignored: 'no callback or message' });
+    }
+
+    /*
+     * PAYOUT APPROVAL FROM TELEGRAM — plain message (not an inline button).
+     *
+     * Two shapes are accepted:
+     *   1. Command: /approve_payout <request_id> <txn_id>
+     *   2. Reply to the payout notification message with just the Txn ID:
+     *      Telegram sets message.reply_to_message.message_id; we match it to
+     *      the stored telegram_message_id on the payout request doc.
+     *
+     * Both update the request to status 'paid', record the Txn ID as
+     * payout_reference, move Pending Payouts → Paid Out, and keep Total Earnings
+     * accurate (the hold was already debited from Available when the request
+     * was created).
+     */
+    if (!callback && message) {
+      const tg = await resolveTelegramWebhookToken();
+      if (!tg.token) {
+        return res.status(200).json({ ok: false, error: 'Telegram is not configured.' });
+      }
+      const fromChatId = String(message?.chat?.id ?? '').trim();
+      const fromUserId = String(message?.from?.id ?? '').trim();
+      const chatOk = !tg.chatId
+        || telegramChatsMatch(fromChatId, tg.chatId)
+        || telegramChatsMatch(fromUserId, tg.chatId);
+      if (!chatOk) {
+        console.warn('[TelegramWebhook] payout: chat mismatch', { fromChatId, fromUserId, expected: tg.chatId });
+        return res.status(200).json({ ok: false, error: 'This chat is not authorised.', fromChatId, fromUserId });
+      }
+
+      const text = String(message?.text || '').trim();
+      const replyToMessageId = message?.reply_to_message?.message_id;
+      const who = String(
+        [message?.from?.first_name, message?.from?.last_name].filter(Boolean).join(' ') ||
+          message?.from?.username || 'Telegram admin'
+      ).trim();
+
+      let requestId: string | null = null;
+      let txnId: string | null = null;
+
+      // Shape 1: /approve_payout <request_id> <txn_id>
+      const cmdMatch = /^\/approve_payout\s+(\S+)\s+(\S+)/i.exec(text);
+      if (cmdMatch) {
+        requestId = cmdMatch[1];
+        txnId = cmdMatch[2];
+      } else if (replyToMessageId) {
+        // Shape 2: reply to payout notification with just the Txn ID
+        const db = await getMongoDb(DB_NAME).catch(() => null);
+        if (db) {
+          const found = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne({ telegram_message_id: Number(replyToMessageId) }).catch(() => null);
+          if (found) {
+            requestId = found.request_number || String(found._id);
+            txnId = text || null;
+          }
+        }
+      }
+
+      if (!requestId || !txnId) {
+        console.warn('[TelegramWebhook] payout: unparseable message', { text, replyToMessageId });
+        return res.status(200).json({ ok: false, error: 'Send /approve_payout <request_id> <txn_id> or reply to the payout message with the Txn ID.' });
+      }
+
+      console.log('[TelegramWebhook] payout decision received:', { requestId, txnId, by: who, chatId: fromChatId });
+
+      const result = await updatePayoutRequest(requestId, {
+        status: 'paid',
+        payout_reference: txnId,
+        notes: `Approved via Telegram by ${who}`,
+        processedBy: `telegram:${who}`,
+      });
+
+      if (!result.ok) {
+        console.warn('[TelegramWebhook] payout decision failed:', { requestId, error: result.error });
+        return res.status(200).json({ ok: false, error: result.error || 'The payout request could not be updated.' });
+      }
+
+      // Edit the original payout notification message to stamp "Approved ✅".
+      const paid = result.request;
+      try {
+        if (paid?.telegram_message_id && tg.chatId) {
+          await editTelegramMessage(tg.token, tg.chatId, paid.telegram_message_id, {
+            text: [
+              '✅ <b>Payout APPROVED</b>',
+              '',
+              `🆔 Request ID: <code>${escapeHtmlForTelegram(paid.request_number || '')}</code>`,
+              `💰 Amount: <b>৳${toNum(paid.amount_bdt, 0).toFixed(2)}</b>`,
+              `🏧 Method: <b>${escapeHtmlForTelegram(paid.method || '—')}</b>`,
+              `🔐 Txn ID: <code>${escapeHtmlForTelegram(txnId)}</code>`,
+              `📅 ${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`,
+              `🖐 By: ${escapeHtmlForTelegram(who)} (Telegram)`,
+            ].join('\n'),
+            reply_markup: { inline_keyboard: [] },
+          }).catch((err: any) => console.warn('[TelegramWebhook] edit payout message warning:', err?.message || err));
+        }
+      } catch {
+        /* edit failures are non-fatal */
+      }
+
+      void appendAuditLog({
+        adminUser: `Telegram: ${who}`,
+        action: `Approved payout ${paid?.request_number || requestId} via Telegram (Txn: ${txnId})`,
+        targetEntity: paid?.request_number || requestId,
+        severity: 'Info',
+      }).catch(() => undefined);
+
+      return res.status(200).json({
+        ok: true,
+        action: 'paid',
+        request: paid ?? null,
+        txnId,
+      });
     }
 
     const tg = await resolveTelegramWebhookToken();
