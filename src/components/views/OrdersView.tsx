@@ -276,7 +276,6 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     const timer = setTimeout(() => setHydrationTimedOut(true), ORDER_HYDRATION_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, [ordersHydrated]);
-  const showOrders = ordersHydrated || hydrationTimedOut || (displayOrders.length > 0);
 
   /** In-memory cache of the last loaded orders, keyed by store. Persists across
    *  tab switches (Wallet ↔ Orders) so the merchant never sees
@@ -294,6 +293,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   }
   // Prefer cached orders when the prop is empty (tab switch remount).
   const displayOrders = orders && orders.length > 0 ? orders : ordersCacheRef.current || [];
+  const showOrders = ordersHydrated || hydrationTimedOut || (displayOrders.length > 0);
   const toast = useToast();
   const channelRef = useRef<any>(null);
 
