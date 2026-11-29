@@ -1481,11 +1481,15 @@ export async function reconcileVendorWalletWithPaidOrders(
          */
         let singleStoreBasket = false;
         let namesThisStore = false;
+        let sellerKeys: string[] = [];
         if (isMaster && !masterShare) {
           const headerRefs = [
             orderDoc.vendor_id, orderDoc.vendorId, orderDoc.store_id, orderDoc.storeId,
             orderDoc.merchant_id, orderDoc.merchantId, orderDoc.store_slug, orderDoc.storeSlug,
-            orderDoc.merchant_email, orderDoc.vendor_email, orderDoc.owner_email,
+            orderDoc.store_code, orderDoc.storeCode, orderDoc.merchant_store_slug,
+            orderDoc.merchant_storeSlug, orderDoc.merchant_slug, orderDoc.vendor_slug,
+            orderDoc.vendorSlug, orderDoc.merchant_email, orderDoc.vendor_email,
+            orderDoc.owner_email, orderDoc.email,
           ].map((value) => String(value ?? '').trim().toLowerCase()).filter(Boolean);
           const myRefs = new Set([
             ...identities.ids, ...identities.slugs, ...(identities.emails || []),
@@ -1493,11 +1497,12 @@ export async function reconcileVendorWalletWithPaidOrders(
           namesThisStore = headerRefs.some((ref) => myRefs.has(ref));
           const lines = (Array.isArray(orderDoc.items) ? orderDoc.items : [])
             .filter((line: any) => line && typeof line === 'object');
-          const sellerKeys = new Set(lines.map((line: any) => String(
+          sellerKeys = lines.map((line: any) => String(
             line.vendor_id || line.vendorId || line.store_id || line.storeId ||
             line.vendor_slug || line.vendorSlug || line.store_slug || line.storeSlug || '',
-          ).trim().toLowerCase()).filter(Boolean));
-          if (namesThisStore && sellerKeys.size === 0) singleStoreBasket = true;
+          ).trim().toLowerCase()).filter(Boolean);
+          const sellerKeySet = new Set(sellerKeys);
+          if (namesThisStore && sellerKeySet.size === 0) singleStoreBasket = true;
         }
         if (isMaster && !masterShare && !singleStoreBasket) {
           // Children belonging to this store exist but all were already credited —
@@ -1520,9 +1525,11 @@ export async function reconcileVendorWalletWithPaidOrders(
               ))),
               payable: round2(ownPayable),
             };
-          } else if (namesThisStore) {
-            // Header names this store but lines/children carry no attributed share.
-            // Credit the order total; commission is resolved below (default 10%).
+          } else if (namesThisStore || new Set(sellerKeys).size === 0) {
+            // Header names this store, or no line carries any vendor — the whole
+            // basket is unattributed and this order matched the store's identity
+            // (it is in the Paid list), so credit the full total. Commission is
+            // resolved below (default 10%).
             const ownTotal = round2(toNum(
               orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ??
               orderDoc.cod_amount ?? orderDoc.total, 0,

@@ -71,7 +71,8 @@ import {
   Shield,
   RotateCcw,
   Trash2,
-  AlertTriangle
+  AlertTriangle,
+  RefreshCw
 } from 'lucide-react';
 
 // Convert File to base64 string
@@ -275,7 +276,24 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     const timer = setTimeout(() => setHydrationTimedOut(true), ORDER_HYDRATION_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, [ordersHydrated]);
-  const showOrders = ordersHydrated || hydrationTimedOut;
+  const showOrders = ordersHydrated || hydrationTimedOut || (displayOrders.length > 0);
+
+  /** In-memory cache of the last loaded orders, keyed by store. Persists across
+   *  tab switches (Wallet ↔ Orders) so the merchant never sees
+   *  "Loading your orders…" when returning to the Orders tab. */
+  const ordersCacheRef = useRef<Order[] | null>(null);
+  const storeKeyRef = useRef<string>('');
+  const currentStoreKey = [merchantId, storeSlug].join('|');
+  if (storeKeyRef.current !== currentStoreKey) {
+    storeKeyRef.current = currentStoreKey;
+    ordersCacheRef.current = null; // new store → clear cache
+  }
+  // Cache the latest non-empty orders payload.
+  if (orders && orders.length > 0) {
+    ordersCacheRef.current = orders;
+  }
+  // Prefer cached orders when the prop is empty (tab switch remount).
+  const displayOrders = orders && orders.length > 0 ? orders : ordersCacheRef.current || [];
   const toast = useToast();
   const channelRef = useRef<any>(null);
 
@@ -441,6 +459,19 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   // Courier Labels state — fetched from server for each order
   const [courierLabels, setCourierLabels] = useState<Record<string, any[]>>({});
   const [fetchingLabels, setFetchingLabels] = useState<Record<string, boolean>>({});
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  /** Manual refresh: re-fetch live orders from MongoDB and refresh the cache. */
+  const handleRefreshOrders = async () => {
+    setIsRefreshing(true);
+    try {
+      await fetchLiveOrdersRef.current();
+    } catch (err) {
+      console.warn('Manual order refresh failed:', err);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   // Courier label upload state
   const [showLabelModal, setShowLabelModal] = useState<{ orderId: string; orderNumber: string } | null>(null);
@@ -2810,6 +2841,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           <Plus className="w-4 h-4 stroke-[3]" />
           <span>Create Order (+)</span>
         </button>
+
+        {/* Manual Refresh Button */}
+        <button
+          onClick={handleRefreshOrders}
+          disabled={isRefreshing}
+          className="bg-[#221D19] hover:bg-[#302A24] text-slate-300 font-extrabold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 cursor-pointer border border-[#3E342B] transition disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {isRefreshing ? (
+            <RefreshCw className="w-4 h-4 animate-spin" />
+          ) : (
+            <RefreshCw className="w-4 h-4" />
+          )}
+          <span>Refresh</span>
+        </button>
       </div>
 
       {/* Orders Sub-menu Tabs */}
@@ -2824,7 +2869,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         >
           <ShoppingBag className="w-4 h-4" />
           <span>All orders</span>
-          <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-slate-950/20">{orders.length}</span>
+          <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-slate-950/20">{displayOrders.length}</span>
         </button>
 
         <button
@@ -2897,7 +2942,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           >
             <ShoppingBag className="w-4 h-4" />
             <span>All Orders</span>
-            <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-slate-950/20">{orders.length}</span>
+            <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-slate-950/20">{displayOrders.length}</span>
           </button>
           <button
             onClick={() => setSourceTypeTab('Marketplace')}
@@ -3271,7 +3316,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             but the loaded list shows none. The order list may be out of date — it refreshes every 30 seconds.
                           </p>
                         )}
-                        {subMenu === 'manual' && serverTabCount === 0 && orders.length > 0 && (
+                        {subMenu === 'manual' && serverTabCount === 0 && displayOrders.length > 0 && (
                           <p className="text-[11px] text-slate-500 mt-2">
                             No manual orders exist yet. Use “+ Create Order” to add one — it is saved with the manual flag.
                           </p>
@@ -3441,7 +3486,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             </td>
 
                             {/* Total Amount */}
-                            <td className="p-3.5 font-extrabold text-[#00D68F] text-xs">
+                            <td className="p-3.5 font-black text-[#E6C587] text-sm">
                               ৳{safeAmount(ord?.totalBDT)} BDT
                             </td>
 
