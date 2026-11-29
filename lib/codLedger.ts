@@ -838,11 +838,20 @@ function storeShareOfMasterOrder(
       line.merchant_id, line.merchantId,
     ].map(norm).filter(Boolean);
     if (refs.some((ref) => myIds.has(ref))) return true;
-    const slugRefs = [line.vendor_slug, line.vendorSlug, line.store_slug, line.storeSlug].map(norm).filter(Boolean);
-    if (slugRefs.some((slug) => mySlugs.has(slug))) return true;
+    // Case-insensitive slug match (MyStore vs mystore).
+    for (const slug of mySlugs) {
+      if (slug && slug.length <= 120 && !slug.includes('@')) {
+        const rx = new RegExp(`^${escapeLike(slug)}$`, 'i');
+        const slugRefs = [line.vendor_slug, line.vendorSlug, line.store_slug, line.storeSlug].map(norm).filter(Boolean);
+        if (slugRefs.some((s) => rx.test(s))) return true;
+      }
+    }
     // A line that only names the seller by EMAIL still belongs to this store.
     const lineEmail = norm(line.vendor_email || line.merchant_email || line.owner_email);
     if (lineEmail && (identities.emails || []).map(norm).includes(lineEmail)) return true;
+    // Also check if the line belongs to this store via parent_order_id matching
+    const lineParent = String(line.parent_order_id || line.parentOrderId || '').trim();
+    if (lineParent && (orderDoc.parent_order_id || orderDoc.parentOrderId || '').trim() === lineParent) return true;
     return false;
   };
 
