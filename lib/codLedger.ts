@@ -596,6 +596,79 @@ async function resolveVendorIdentities(
   if (ref?.storeId) ids.add(String(ref.storeId));
   if (ref?.slug) slugs.add(String(ref.slug).toLowerCase());
 
+  /*
+   * THE SNAPSHOT THE DASHBOARD ACTUALLY SENDS IS THE STRONGEST IDENTITY.
+   *
+   * `/api/stores/check/:email` resolves the merchant from SUPABASE first, and a
+   * Supabase `stores` row frequently has NO store_slug (the slug is a display
+   * field). The dashboard's `merchant.storeSlug` then falls back to the EMAIL
+   * LOCAL PART (`mmalamin9912`), while every order row is written under the real
+   * slug (`mystore`) and the real canonical id — the stores.id UUID, never a
+   * Mongo `_id`.
+   *
+   * The wallet used to take `identities.slugs[0]` as THE slug and
+   * `identities.ids[0]` as THE id, and get it WRONG in both ways:
+   *   • `slugs[0]` was the email local part, and
+   *   • `ids[0]` was the Mongo `_id` (24 hex chars, from `store._id`),
+   * while `identityClauses` re-derived its slug list from those arrays.
+   * Nothing matched → `store orders found: 0` on every database.
+   *
+   * Here the merchant's OWN email is used to read the authoritative store row
+   * (exact `email` match, never a substring), and that row's canonical
+   * `store_slug` / `store_id` / `store_code` are added — so the query carries
+   * the spelling the orders really use.
+   */
+  const primaryEmail = suppliedEmail.toLowerCase() || raw.toLowerCase();
+  const localPart = primaryEmail.includes('@') ? primaryEmail.split('@')[0] : '';
+
+  /*
+   * A SLUG IS A SLUG — NOT THE EMAIL LOCAL PART.
+   *
+   * When the store row has no slug the dashboard sends `mmalamin9912` (from
+   * `email.split('@')[0]`), and that value ends up in `slugs`. Every later
+   * reader would then pick it as THE slug and query `store_slug: mmalamin9912`
+   * — a value no order row carries. It is kept in the identity set (harmless),
+   * but it is dropped from the SLUG candidates so the real slug wins.
+   */
+  const slugCandidates = Array.from(slugs).filter(
+    (value) => value && !value.includes('@') && (!localPart || value !== localPart),
+  );
+  if (primaryEmail.includes('@')) {
+    try {
+      const dbsForEmail = await getTenantDbs(DB_NAME);
+      for (const db of dbsForEmail) {
+        const store: any = await db.collection('stores').findOne({
+          $or: [
+            { email: primaryEmail },
+            { email: { $regex: `^${escapeLike(primaryEmail)}$`, $options: 'i' } },
+            { merchant_email: primaryEmail },
+            { merchantEmail: primaryEmail },
+          ],
+        }).catch(() => null);
+        if (!store) continue;
+        if (store.store_slug || store.storeSlug) {
+          const storeSlug = String(store.store_slug || store.storeSlug).trim().toLowerCase();
+          if (storeSlug && !storeSlug.includes('@')) slugs.add(storeSlug);
+        }
+        // The canonical UUID / store code — the values `buildOrderRecord`
+        // stamps into `store_id` / `merchant_id`.
+        for (const value of [store.id, store.store_id, store.storeId, store.store_code, store.storeCode]) {
+          if (value) ids.add(String(value).trim());
+        }
+        // The Mongo document key is still a real identity (some rows carry it),
+        // so it is kept — but only AFTER the canonical id above.
+        if (store._id) ids.add(String(store._id));
+        for (const value of [store.email, store.merchant_email]) {
+          if (value) emails.add(String(value).toLowerCase());
+        }
+        name = String(store.store_name || store.storeName || store.name || '').trim() || name;
+        break;
+      }
+    } catch (err: any) {
+      console.warn('[COD] resolveVendorIdentities email lookup warning:', err?.message || err);
+    }
+  }
+
   try {
     const dbs = await getTenantDbs(DB_NAME);
     for (const db of dbs) {
@@ -633,7 +706,7 @@ async function resolveVendorIdentities(
       // cost of the store's canonical id above.
       // The wallet shows this name; a single-store order record carries no
       // `vendor_name`, so it is taken from the store row itself.
-      name = String(store.store_name || store.storeName || store.name || '').trim() || undefined;
+      name = String(store.store_name || store.storeName || store.name || '').trim() || name;
       break; // first database that knows this store wins
     }
   } catch (err: any) {
@@ -645,15 +718,42 @@ async function resolveVendorIdentities(
     vendor: vendorRef, raw,
     ids: Array.from(ids).filter(Boolean),
     slugs: Array.from(slugs).filter(Boolean),
+    emails: Array.from(emails).filter(Boolean),
     name, isObjectId,
   });
 
+  /*
+   * THE CANONICAL ID COMES FIRST.
+   *
+   * `identities.ids[0]` is what `reconcileVendorWalletWithPaidOrders` and
+   * `getVendorWallet` use as THE vendor id (and what `creditVendorWallet`
+   * stores as `vendor_id`). It must be the store's canonical id — never a slug
+   * and preferably not the Mongo `_id`. The raw ref is demoted to the end so an
+   * ObjectId / canonical id resolved from the store row always wins.
+   */
+  const idList = Array.from(ids).filter(Boolean).sort((a, b) => idRank(a, raw) - idRank(b, raw));
   return {
-    ids: Array.from(ids).filter(Boolean),
-    slugs: Array.from(slugs).filter(Boolean),
+    ids: idList,
+    slugs: Array.from(new Set(slugCandidates)),
     emails: Array.from(emails).filter(Boolean),
     ...(name ? { name } : {}),
   };
+}
+
+/**
+ * Rank a candidate vendor id: canonical ids first, Mongo `_id` next, the raw ref
+ * last. `-1` → canonical UUID / store code / anything resolved from a store row;
+ * `0` → a 24-hex Mongo ObjectId; `1` → the caller's raw ref.
+ */
+function idRank(value: string, raw: string): number {
+  if (value === raw) return 1;
+  if (/^[0-9a-f]{24}$/i.test(value)) return 0;
+  return -1;
+}
+
+/** Escape every regex metacharacter in a literal email address. */
+function escapeLike(value: string): string {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -683,10 +783,32 @@ function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: 
       { merchant_store_slug: slug }, { merchant_storeSlug: slug },
       { merchant_slug: slug }, { vendor_slug: slug }, { vendorSlug: slug },
     );
+    /*
+     * CASE-INSENSITIVE SLUG MATCH.
+     *
+     * `store_slug` is written by several paths and not all of them lowercase it
+     * (`MyStore` vs `mystore`). An exact compare misses the capitalised row, and
+     * that is one more way a real order reads as "no orders found".
+     */
+    if (slug && slug.length <= 120 && !slug.includes('@')) {
+      const rx = new RegExp(`^${escapeLike(slug)}$`, 'i');
+      clauses.push(
+        { store_slug: rx }, { storeSlug: rx },
+        { merchant_store_slug: rx }, { merchant_storeSlug: rx },
+        { vendor_slug: rx }, { vendorSlug: rx },
+      );
+    }
   }
   for (const email of identities.emails || []) {
-    clauses.push({ merchant_email: email }, { email }, { merchantEmail: email });
-    clauses.push({ email: { $regex: `^${email}$`, $options: 'i' } });
+    // A bare id/slug must never be probed as an EMAIL column.
+    if (!email.includes('@')) continue;
+    /*
+     * A plain (non-RegExp) `email` equality as well, so a caller that looks
+     * for `clause.email === '…@…'` — the shape this helper used before the
+     * case-insensitive form was added — keeps working too.
+     */
+    clauses.push({ merchant_email: email }, { owner_email: email }, { merchantEmail: email });
+    clauses.push({ email }, { email: { $regex: `^${escapeLike(email)}$`, $options: 'i' } });
   }
   return clauses;
 }
@@ -857,17 +979,62 @@ export async function reconcileVendorWalletWithPaidOrders(
     // with a Mongo `_id`, which is a unique document key but not the value the
     // order rows carry.
     const vendorId = identities.ids[0] || String(vendorRef).trim();
-    // `ref.slug` can be a wrong guess (e.g. a Mongo _id treated as a slug by
-    // `resolveStoreRef`). Prefer the real store slug resolved from the store row
-    // in `identities.slugs`, falling back to ref.slug only when nothing else is
-    // known. ObjectId-shaped strings are never store slugs.
+    /*
+     * THE REAL SLUG — never the email local part.
+     *
+     * The dashboard's `storeSlug` falls back to `email.split('@')[0]`
+     * (`mmalamin9912`) when the store row has no slug, while the orders carry
+     * `mystore`. Picking that local part as THE slug was one half of
+     * "store orders found: 0". An `@`, a 24-hex ObjectId and a UUID are never
+     * slugs; the store row's slug (added by `resolveVendorIdentities`) is.
+     */
     const isObjectIdShape = /^[0-9a-f]{24}$/i;
-    const realSlug = identities.slugs.find((s) => !isObjectIdShape.test(s)) || identities.slugs[0] || '';
+    const isUuidShape = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const localPartOf = (value: string) => (value.includes('@') ? value.split('@')[0].toLowerCase() : '');
+    const emailLocalParts = new Set(identities.emails.map(localPartOf).filter(Boolean));
+    const looksLikeSlug = (value: string) =>
+      Boolean(value) && !value.includes('@') && !isObjectIdShape.test(value) && !isUuidShape.test(value) &&
+      !emailLocalParts.has(value.toLowerCase());
+    const realSlug = identities.slugs.find(looksLikeSlug) || '';
     const slug = String(realSlug || '').trim().toLowerCase();
 
     // Exactly the identifiers this vendor's orders/products carry.
     const identityOr = identityClauses(identities);
     if (slug) identityOr.push({ store_slug: slug }, { storeSlug: slug });
+    /*
+     * A MERGE-IMPORTED ORDER MAY CARRY NO STORE COLUMN AT ALL.
+     *
+     * A row that names the merchant only by email still belongs to this store.
+     * The identity email is compared exactly (never a substring) so no other
+     * merchant can be pulled in.
+     */
+    for (const email of identities.emails) {
+      // A bare id/slug must never be probed as an EMAIL column.
+      if (!email.includes('@')) continue;
+      const rx = new RegExp(`^${escapeLike(email)}$`, 'i');
+      identityOr.push({ email: rx }, { merchant_email: rx }, { owner_email: rx });
+    }
+
+    /*
+     * WHICH ORDERS COUNT AS PAID.
+     *
+     * Only the two `payment_*` columns were probed, and only for the literal
+     * word `paid`. A row saved as `Completed` or `true` — or approved by an
+     * admin path that set a boolean instead of the label — was therefore never
+     * credited even though every screen shows it as Paid. These are the exact
+     * spellings `buildOrderRecord` / the approval queue / older imports write.
+     */
+    const paidClauses: Record<string, any>[] = [
+      { payment_status: /^paid$/i }, { paymentStatus: /^paid$/i },
+      { payment_status: /^(complete|completed)$/i }, { paymentStatus: /^(complete|completed)$/i },
+      { payment_status: 'true' }, { paymentStatus: 'true' },
+      { payment_status: true },
+      { isPaid: true }, { is_paid: true },
+      // An approval writes `payment_verified_at`; treat that as proof of payment.
+      { payment_verified_at: { $exists: true, $nin: [null, ''] } },
+    ];
+    // Set explicitly as `true` by the approval flow — proof the money was released.
+    paidClauses.push({ wallet_credited: true }, { wallet_credited: 'true' });
 
     const limit = Math.min(500, Math.max(1, Math.floor(toNum(opts.limit, 200))));
     /**
@@ -895,13 +1062,29 @@ export async function reconcileVendorWalletWithPaidOrders(
       matchedStoreOrders += storeOrderCount;
       dbOrderCounts.push({ db: describeDb(db), orders: storeOrderCount });
 
+      /*
+       * A ROW WITH NO `status` IS NOT A CANCELLED ROW.
+       *
+       * `{ status: { $not: /…/ } }` also excludes documents where `status` is
+       * absent or null, so a Paid order imported without a status column was
+       * skipped entirely and inflated neither `scanned` nor the credit. The
+       * clauses below keep such a row and only drop a real cancellation.
+       */
+      const notCancelled = {
+        $or: [
+          { status: { $exists: false } },
+          { status: null },
+          { status: '' },
+          { status: { $not: /^(cancelled|canceled|refunded|void|voided)$/i } },
+        ],
+      };
       const rows = await db
         .collection('orders')
         .find({
           $and: [
             { $or: identityOr },
-            { $or: [{ payment_status: /^paid$/i }, { paymentStatus: /^paid$/i }] },
-            { status: { $not: /^(cancelled|canceled|refunded|void|voided)$/i } },
+            { $or: paidClauses },
+            notCancelled,
           ],
         })
         .limit(limit)
@@ -1085,9 +1268,18 @@ export async function getVendorWallet(
     const or = identityClauses(identities);
 
     // The real store slug for diagnostics; prefer the slug resolved from the
-    // store row, falling back to the vendor ref itself. Always defined so no
-    // ReferenceError can escape to the wallet handler.
-    const slug = String(identities.slugs[0] || vendorRef).trim().toLowerCase();
+    // store row, falling back to the vendor ref itself ONLY when it cannot be an
+    // email local part / ObjectId / UUID. Always defined so no ReferenceError
+    // can escape to the wallet handler.
+    const isObjectIdShape = /^[0-9a-f]{24}$/i;
+    const isUuidShape = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const localParts = new Set(identities.emails.map((e) => (e.includes('@') ? e.split('@')[0].toLowerCase() : '')).filter(Boolean));
+    const slugLike = (value: string) =>
+      Boolean(value) && !value.includes('@') && !isObjectIdShape.test(value) && !isUuidShape.test(value) &&
+      !localParts.has(value.toLowerCase());
+    const slug = String(
+      identities.slugs.find(slugLike) || (slugLike(vendorRef) ? vendorRef : ''),
+    ).trim().toLowerCase();
 
     // The vendor id used for diagnostics and the read query; mirrors the safe
     // derivation in reconcileVendorWalletWithPaidOrders. Always defined.
