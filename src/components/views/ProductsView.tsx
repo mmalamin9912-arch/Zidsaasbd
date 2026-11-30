@@ -389,11 +389,13 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   if (isFormViewActive) {
     // Require store delivery settings to be configured before adding/editing
     // products, so product pricing is never inconsistent with shipping rates.
+    // Delivery settings live in `codConfig` (saved via Delivery Zones tab), not
+    // on the `merchant` profile object — read from there.
     const deliveryConfigured = Boolean(
-      merchant?.insideDhakaFee != null ||
-      merchant?.outsideDhakaFee != null ||
-      merchant?.subDhakaFee != null ||
-      merchant?.baseCity
+      codConfig?.insideDhakaFee != null ||
+      codConfig?.outsideDhakaFee != null ||
+      codConfig?.subDhakaFee != null ||
+      codConfig?.baseCity
     );
     if (!deliveryConfigured) {
       return (
@@ -412,15 +414,15 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="bg-[#181B26] border border-[#2E3548] p-3 rounded-xl">
               <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Base City / District</p>
-              <p className="text-xs text-slate-300">{merchant?.baseCity || 'Not set'}</p>
+              <p className="text-xs text-slate-300">{codConfig?.baseCity || 'Not set'}</p>
             </div>
             <div className="bg-[#181B26] border border-[#2E3548] p-3 rounded-xl">
               <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Inside City Fee</p>
-              <p className="text-xs text-slate-300">{merchant?.insideDhakaFee != null ? `৳${merchant.insideDhakaFee}` : 'Not set'}</p>
+              <p className="text-xs text-slate-300">{codConfig?.insideDhakaFee != null ? `৳${codConfig.insideDhakaFee}` : 'Not set'}</p>
             </div>
             <div className="bg-[#181B26] border border-[#2E3548] p-3 rounded-xl">
               <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Outside City Fee</p>
-              <p className="text-xs text-slate-300">{merchant?.outsideDhakaFee != null ? `৳${merchant.outsideDhakaFee}` : 'Not set'}</p>
+              <p className="text-xs text-slate-300">{codConfig?.outsideDhakaFee != null ? `৳${codConfig.outsideDhakaFee}` : 'Not set'}</p>
             </div>
           </div>
           <div className="flex items-center justify-between gap-3 pt-4 border-t border-[#2E3548]">
@@ -460,6 +462,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           setEditingProduct(null);
         }}
         merchant={merchant}
+        codConfig={codConfig}
         platformSettings={platformSettings}
         onOpenSubscriptionModal={onOpenSubscriptionModal}
       />

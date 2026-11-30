@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Product, WarehouseStock, ProductVariant, MerchantProfile } from '../../types';
+import { Product, WarehouseStock, ProductVariant, MerchantProfile, CodConfig } from '../../types';
 import { buildProductDbPayload, newCatalogId } from '../../utils/catalogPayload';
 import { fetchTaxonomy, type TaxonomyTree } from '../../lib/categoryTaxonomyApi';
 import { buildDeliveryFeeFields } from '../../utils/deliveryCharges';
@@ -72,6 +72,7 @@ interface SingleProductFormProps {
   onSave: (product: Product) => void | Promise<unknown>;
   onCancel: () => void;
   merchant?: MerchantProfile;
+  codConfig?: CodConfig;
   platformSettings?: any;
   onOpenSubscriptionModal?: () => void;
   onToast?: (type: 'success' | 'error' | 'warning', message: string) => void;
@@ -2730,23 +2731,23 @@ onClick={suggestPricing}
                 <div className="space-y-1.5 text-xs">
                   <div className="flex justify-between text-slate-300">
                     <span>Inside City / Base District</span>
-                    <span>{merchant?.insideDhakaFee != null ? `৳${merchant.insideDhakaFee}` : 'Not set'}</span>
+                    <span>{codConfig?.insideDhakaFee != null ? `৳${codConfig.insideDhakaFee}` : 'Not set'}</span>
                   </div>
                   <div className="flex justify-between text-slate-300">
                     <span>Sub-Dhaka / Sub-District</span>
-                    <span>{merchant?.subDhakaFee != null ? `৳${merchant.subDhakaFee}` : 'Not set'}</span>
+                    <span>{codConfig?.subDhakaFee != null ? `৳${codConfig.subDhakaFee}` : 'Not set'}</span>
                   </div>
                   <div className="flex justify-between text-slate-300">
                     <span>Outside City / District</span>
-                    <span>{merchant?.outsideDhakaFee != null ? `৳${merchant.outsideDhakaFee}` : 'Not set'}</span>
+                    <span>{codConfig?.outsideDhakaFee != null ? `৳${codConfig.outsideDhakaFee}` : 'Not set'}</span>
                   </div>
-                  {merchant?.subDhakaAreas && merchant.subDhakaAreas.length > 0 && (
+                  {codConfig?.subDhakaAreas && codConfig.subDhakaAreas.length > 0 && (
                     <div className="flex justify-between text-slate-300">
                       <span>Sub-Districts</span>
-                      <span className="text-slate-500 truncate max-w-[140px]">{merchant.subDhakaAreas.join(', ')}</span>
+                      <span className="text-slate-500 truncate max-w-[140px]">{codConfig.subDhakaAreas.join(', ')}</span>
                     </div>
                   )}
-                  {(merchant?.insideDhakaFee == null && merchant?.subDhakaFee == null && merchant?.outsideDhakaFee == null) && (
+                  {(codConfig?.insideDhakaFee == null && codConfig?.subDhakaFee == null && codConfig?.outsideDhakaFee == null) && (
                     <div className="p-2 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-xl">
                       ⚠ Your store delivery settings are not configured. Add them in Shipping & Constraints so products can inherit rates.
                     </div>
