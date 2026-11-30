@@ -10,6 +10,9 @@ import {
   deliveryZoneLabels,
   deliveryZoneHints,
   resolveSavedDistrict,
+  SUB_DHAKA_AREAS,
+  normalizeCityName,
+  normalizeDistrictName,
 } from '../../../lib/deliveryZones';
 import {
   loadShippingConfig,
@@ -107,6 +110,51 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
       ...prev,
       subDhakaAreas: prev.subDhakaAreas.filter((a) => a !== toRemove),
     }));
+  };
+
+  /**
+   * Common sub-districts offered as one-tap checkboxes around the base city.
+   *
+   * These are SUGGESTIONS only — they are never sent to the checkout on their
+   * own. Ticking one simply adds that name to `subDhakaAreas`, which is then
+   * saved and used verbatim. Nothing here is a hidden fallback: un-ticking
+   * removes the name again, and the map below is what the merchant sees.
+   */
+  const subDistrictPresets = React.useMemo<string[]>(() => {
+    const base = normalizeDistrictName(shippingForm.baseCity) || shippingForm.baseCity;
+    const aroundDhaka = ['Keraniganj', 'Savar', 'Ashulia', 'Dhamrai', 'Narayanganj', 'Tongi', 'Gazipur', 'Rupganj', 'Sonargaon'];
+    // Any store outside Dhaka gets its own suburb list from the shared set that
+    // is not the base district itself, so the checkboxes are never empty.
+    const fallbackForOther = SUB_DHAKA_AREAS.filter(
+      (area) => normalizeCityName(area) !== normalizeCityName(base),
+    );
+    const list = normalizeCityName(base) === 'dhaka' ? aroundDhaka : fallbackForOther;
+    // De-duplicate after normalization and keep the merchant's spelling.
+    const seen = new Set<string>();
+    return list.filter((area) => {
+      const key = normalizeCityName(area);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [shippingForm.baseCity]);
+
+  /** Is this preset already in the saved list (typo-tolerant)? */
+  const hasSubDistrict = (name: string) => {
+    const key = normalizeCityName(name);
+    return shippingForm.subDhakaAreas.some((area) => normalizeCityName(area) === key);
+  };
+
+  /** Tick / un-tick a preset. Removes the EXISTING spelling so a typo'd entry
+   * saved earlier is cleaned up rather than duplicated. */
+  const toggleSubDistrictPreset = (name: string) => {
+    const key = normalizeCityName(name);
+    setShippingForm((prev) => {
+      const existing = prev.subDhakaAreas.find((area) => normalizeCityName(area) === key);
+      return existing
+        ? { ...prev, subDhakaAreas: prev.subDhakaAreas.filter((a) => a !== existing) }
+        : { ...prev, subDhakaAreas: [...prev.subDhakaAreas, name] };
+    });
   };
 
   // Delivery-fee labels derived from the merchant's base city so the shipping
@@ -777,7 +825,43 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
                 {shippingForm.subDhakaAreas.length} saved
               </span>
             </div>
-            <div className="flex flex-wrap gap-2">
+            <p className="text-[10px] text-slate-500">
+              Tick the sub-districts around {shippingForm.baseCity || 'your district'} that
+              cost the{' '}
+              {shippingZoneLabels.sub.toLowerCase()} instead of the city rate. Only the
+              ticked areas are saved — nothing is added on your behalf.
+            </p>
+            {/* One-tap presets. Ticked state comes from the SAVED list using the
+                typo-tolerant comparison, so "keranigonj" shows as ticked for
+                "Keraniganj" and is cleaned up when un-ticked. */}
+            <div className="flex flex-wrap gap-1.5">
+              {subDistrictPresets.map((preset) => {
+                const active = hasSubDistrict(preset);
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => toggleSubDistrictPreset(preset)}
+                    aria-pressed={active}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-bold border transition ${
+                      active
+                        ? 'bg-[#00D68F]/20 border-[#00D68F] text-[#00D68F]'
+                        : 'bg-[#181B26] border-[#2E3548] text-slate-400 hover:text-slate-200 hover:border-slate-500'
+                    }`}
+                  >
+                    <span
+                      className={`w-3 h-3 rounded border flex items-center justify-center ${
+                        active ? 'bg-[#00D68F] border-[#00D68F]' : 'border-slate-500'
+                      }`}
+                    >
+                      {active && <Check className="w-2 h-2 text-slate-950" strokeWidth={4} />}
+                    </span>
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap gap-2 pt-1 border-t border-[#2E3548]">
               {shippingForm.subDhakaAreas.map((area) => (
                 <span
                   key={area}
@@ -817,9 +901,8 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
               </div>
             </div>
             <p className="mt-1 text-[10px] text-slate-500">
-              Sub-districts around your base city that carry the{' '}
-              {shippingZoneLabels.sub.toLowerCase()}. Leave blank to fall back to
-              the built-in suburb list.
+              Custom entry — add any area not in the list above. Un-tick an area
+              to stop pricing it as a sub-district.
             </p>
           </div>
 

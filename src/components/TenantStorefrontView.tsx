@@ -464,6 +464,7 @@ export const TenantStorefrontView: React.FC<TenantStorefrontViewProps> = ({
         let apiShippingConfig: any = null;
         let apiAdvanceCharge: any = null;
         let apiCod: any = null;
+        let apiDeliveryFees: any = null;
         let apiStoreRecord: any = null;
         let apiBankAccounts: any[] = [];
         let apiMobileBanking: any[] = [];
@@ -526,6 +527,15 @@ export const TenantStorefrontView: React.FC<TenantStorefrontViewProps> = ({
               ? payload.cod
               : null;
           apiStoreRecord = payload.merchant || null;
+          // The canonical DB-shaped fee block. It is the merchant's EXACT saved
+          // `inside_dhaka_fee` / `sub_dhaka_fee` / `outside_dhaka_fee` (null =
+          // never priced) and must be carried into the cache, otherwise the
+          // checkout falls back to a stale copy and shows an old amount (e.g.
+          // ৳150) after the merchant raised it to ৳180.
+          apiDeliveryFees =
+            payload.deliveryFees && typeof payload.deliveryFees === 'object'
+              ? payload.deliveryFees
+              : null;
           apiBankAccounts = Array.isArray(payload.bankAccounts) ? payload.bankAccounts : [];
           apiMobileBanking = Array.isArray(payload.mobileBanking) ? payload.mobileBanking : [];
           // The endpoint always answers BOTH keys (an empty array when the
@@ -619,6 +629,7 @@ export const TenantStorefrontView: React.FC<TenantStorefrontViewProps> = ({
               ...(apiShippingConfig ? { shippingConfig: apiShippingConfig } : {}),
               ...(apiAdvanceCharge ? { advanceDeliveryCharge: apiAdvanceCharge } : {}),
               ...(apiCod ? { cod: apiCod } : {}),
+              ...(apiDeliveryFees ? { deliveryFees: apiDeliveryFees } : {}),
               ...paymentAccountsMerge,
             };
             writeZidStoreData(mergedTheme as unknown as ZidStoreData, storeSlug);
@@ -640,6 +651,7 @@ export const TenantStorefrontView: React.FC<TenantStorefrontViewProps> = ({
             ...(apiShippingConfig ? { shippingConfig: apiShippingConfig } : {}),
             ...(apiAdvanceCharge ? { advanceDeliveryCharge: apiAdvanceCharge } : {}),
             ...(apiCod ? { cod: apiCod } : {}),
+            ...(apiDeliveryFees ? { deliveryFees: apiDeliveryFees } : {}),
             ...(apiStoreRecord ? { merchant: { ...(existing?.merchant || {}), ...apiStoreRecord } } : {}),
             ...paymentAccountsMerge,
           };

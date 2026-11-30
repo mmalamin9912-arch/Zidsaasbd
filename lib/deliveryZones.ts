@@ -243,22 +243,84 @@ const CITY_ALIASES: Record<string, string> = {
  * Trailing administrative qualifiers that carry no extra meaning for the
  * zone decision: "Dhaka District", "Dhaka City", "Dhaka Division".
  */
-const CITY_SUFFIXES = /\s+(district|division|city|upazila|zilla)$/i;
+const CITY_SUFFIXES = /\s+(district|division|city|upazila|zilla|subdivision|sub-division|thana|pouroshova|municipality)$/i;
 
 /**
- * Reduce a city / district name to a comparable key.
+ * Trailing qualifiers that never change WHICH place is meant:
+ * "Savar Sadar" → "savar", "Keraniganj Dhaka" → "keraniganj".
  *
- * Lower-cases, drops punctuation, strips a trailing qualifier ("Dhaka
- * District" → "dhaka") and folds the known alias spellings onto one canonical
- * key. Returns '' for anything empty so callers can treat "unknown" as falsy.
+ * Applied only as a FALLBACK (see {@link normalizeCityName}): the exact key is
+ * always tried first, so a genuine name that happens to end in "sadar" (e.g. a
+ * merchant's own tag) is never the only key.
+ */
+const AREA_QUALIFIERS = /(sadar|sodor|shodor|municipality|municipal|pouroshova|pauroshova|union|city|district|zilla|upazila|thana)$/;
+
+/**
+ * Spelling folds applied to the COMPACT (letters-only) key.
+ *
+ * Bangla place names are transliterated inconsistently — "Keraniganj" is
+ * written "Keranigonj", "Karaniganj", "Keranigong" and "Keraniganj" by the
+ * same courier on different days. Folding all of them onto ONE key is what lets
+ * a vendor's typo'd sub-district entry still match the customer's choice
+ * without touching the delivery zone decision itself.
+ */
+const SPELLING_FOLDS: Array<[RegExp, string]> = [
+  // gonj / gunj / gong → ganj  (Keranigonj, Narayangonj, Gazipur gonj …)
+  [/gonj/g, 'ganj'],
+  [/gong/g, 'ganj'],
+  [/gunj/g, 'ganj'],
+  // Karaniganj → Keraniganj (the vowel the two spellings disagree on)
+  [/^kara?ni/, 'kerani'],
+  // Reduplicated / dropped vowels around a common stem (Narayangonj etc.)
+  [/narayang?anj/g, 'narayanganj'],
+  [/gazi?pur/g, 'gazipur'],
+  [/savar?/g, 'savar'],
+];
+
+/**
+ * Reduce a city / district / sub-district name to a comparable key.
+ *
+ * Lower-cases, strips a trailing administrative qualifier ("Dhaka District" →
+ * "dhaka"), folds the known alias + typo spellings (gonj→ganj, karaniganj→
+ * keraniganj) onto ONE canonical key, and drops anything that is not a letter
+ * or digit. Returns '' for anything empty so callers can treat "unknown" as
+ * falsy.
+ *
+ * Both the vendor's saved list and the customer's checkout choice go through
+ * THIS function, so the two sides can only ever agree or disagree — never
+ * half-match.
  */
 export function normalizeCityName(value: unknown): string {
   const raw = String(value ?? '').trim().toLowerCase();
   if (!raw) return '';
   const withoutSuffix = raw.replace(CITY_SUFFIXES, '').trim();
-  const compact = withoutSuffix.replace(/[^a-z0-9]/g, '');
+  let compact = withoutSuffix.replace(/[^a-z0-9]/g, '');
   if (!compact) return '';
-  return CITY_ALIASES[compact] || compact;
+
+  // 1. Explicit aliases win (they are curated, exact spellings).
+  if (CITY_ALIASES[compact]) return CITY_ALIASES[compact];
+  if (SUB_AREA_ALIASES[compact]) return SUB_AREA_ALIASES[compact];
+
+  // 2. Spelling folds: gonj→ganj, Karaniganj→Keraniganj, …
+  for (const [pattern, replacement] of SPELLING_FOLDS) {
+    compact = compact.replace(pattern, replacement);
+  }
+  if (CITY_ALIASES[compact]) return CITY_ALIASES[compact];
+  if (SUB_AREA_ALIASES[compact]) return SUB_AREA_ALIASES[compact];
+
+  // 3. Still qualified ("savarsadar")? Drop the trailing qualifier and re-fold.
+  const withoutQualifier = compact.replace(AREA_QUALIFIERS, '');
+  if (withoutQualifier && withoutQualifier !== compact) {
+    let stripped = withoutQualifier;
+    for (const [pattern, replacement] of SPELLING_FOLDS) {
+      stripped = stripped.replace(pattern, replacement);
+    }
+    if (CITY_ALIASES[stripped]) return CITY_ALIASES[stripped];
+    if (SUB_AREA_ALIASES[stripped]) return SUB_AREA_ALIASES[stripped];
+    return stripped;
+  }
+
+  return compact;
 }
 
 /**
@@ -475,11 +537,11 @@ export type DeliveryZone = 'inside' | 'sub' | 'outside';
  */
 export const SUB_DHAKA_AREAS: readonly string[] = [
   // Dhaka district — outskirts, outside the core metropolitan thanas
-  'Kamrangirchar', 'Keraniganj', 'Keranigonj', 'Savar', 'Ashulia', 'Dhamrai',
-  'Dohar', 'Uttarkhan', 'Southkhan', 'Dakshinkhan', 'Demra', 'Narayanganj',
+  'Kamrangirchar', 'Keraniganj', 'Savar', 'Ashulia', 'Dhamrai',
+  'Dohar', 'Uttarkhan', 'Southkhan', 'Dakshinkhan', 'Demra',
   // Suburban / commuter belt billed as Dhaka suburbs by the couriers
-  'Tongi', 'Rupganj', 'Siddhirganj', 'Fatullah', 'Kanchpur', 'Sonargaon',
-  'Araihazar', 'Bandar', 'Gazipur Sadar', 'Kaliakair', 'Sreepur', 'Kapasia',
+  'Narayanganj', 'Tongi', 'Rupganj', 'Siddhirganj', 'Fatullah', 'Kanchpur', 'Sonargaon',
+  'Araihazar', 'Bandar', 'Gazipur', 'Gazipur Sadar', 'Kaliakair', 'Sreepur', 'Kapasia',
   'Kaliganj',
 ];
 
@@ -491,6 +553,7 @@ export const SUB_DHAKA_AREAS: readonly string[] = [
  */
 const SUB_AREA_ALIASES: Record<string, string> = {
   keranigonj: 'keraniganj',
+  karaniganj: 'keraniganj',
   keranigong: 'keraniganj',
   southkhansadar: 'southkhan',
   northkhan: 'uttarkhan',
@@ -499,6 +562,19 @@ const SUB_AREA_ALIASES: Record<string, string> = {
   narayangonj: 'narayanganj',
   gazipursadar: 'gazipursadar',
 };
+
+/**
+ * Match an area against an arbitrary list using the shared normalization.
+ *
+ * Accepts a qualified or multi-part spelling — "Savar Sadar", "Keraniganj,
+ * Dhaka", "Tongi Municipal Area" — by trying, in order:
+ *   1. the whole string's canonical key,
+ *   2. the key with trailing qualifiers stripped,
+ *   3. the FIRST comma/space-delimited segment ("Keraniganj, Dhaka" → the parts),
+ *   4. the longest leading segment that names a list entry ("Tongi Municipal
+ *      Area" → "tongi").
+ * Substring matching is still deliberately NOT used: "Uttara Sector 7" must
+ * stay core while "Uttarkhan" is suburban.
 
 /**
  * Canonical keys of {@link SUB_DHAKA_AREAS}, for O(1) matching.
@@ -544,17 +620,33 @@ export function isSubDhakaArea(area: unknown, customAreas?: readonly string[]): 
 /** Match an area against an arbitrary list using the shared normalization. */
 function matchesAreaList(area: unknown, list: readonly string[]): boolean {
   const keys = areaListKeys(list);
-  const key = normalizeCityName(area);
-  if (!key) return false;
-  const canonical = SUB_AREA_ALIASES[key] || key;
-  if (keys.has(canonical)) return true;
+  const has = (value: string) => {
+    if (!value) return false;
+    const canonical = SUB_AREA_ALIASES[value] || value;
+    if (keys.has(canonical)) return true;
+    const condensed = canonical.replace(AREA_QUALIFIERS, '');
+    if (condensed && condensed !== canonical) {
+      const alias = SUB_AREA_ALIASES[condensed] || condensed;
+      if (keys.has(alias)) return true;
+    }
+    return false;
+  };
 
-  // "Savar Sadar" / "Keraniganj Dhaka" — drop trailing administrative words
-  // and retry, so a qualified spelling still lands on its zone.
-  const condensed = canonical.replace(/(sadar|municipality|municipal|pouroshova|union|city)$/, '');
-  if (condensed && condensed !== canonical) {
-    const alias = SUB_AREA_ALIASES[condensed] || condensed;
-    if (keys.has(alias)) return true;
+  const whole = normalizeCityName(area);
+  if (!whole) return false;
+  if (has(whole)) return true;
+
+  // Multi-part spellings: "Keraniganj, Dhaka" / "Savar Sadar" / "Tongi
+  // Municipal Area". Each comma/space-separated segment is tried, longest
+  // first, so the most specific place name wins (and a trailing "Dhaka" can
+  // never mask a suburb).
+  const segments = String(area ?? '')
+    .split(/[,/|]+|\s+/)
+    .map((part) => normalizeCityName(part))
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const segment of segments) {
+    if (has(segment)) return true;
   }
   return false;
 }
