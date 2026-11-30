@@ -386,6 +386,71 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
   // If in Create / Edit Single Product Form mode
   if (isFormViewActive) {
+    // Require store delivery settings to be configured before adding/editing
+    // products, so product pricing is never inconsistent with shipping rates.
+    const deliveryConfigured = Boolean(
+      merchant?.insideDhakaFee != null ||
+      merchant?.outsideDhakaFee != null ||
+      merchant?.subDhakaFee != null ||
+      merchant?.baseCity
+    );
+    if (!deliveryConfigured) {
+      return (
+        <div className="bg-[#202533] border border-[#2E3548] p-6 sm:p-8 rounded-2xl shadow-xl space-y-4">
+          <div className="flex items-center gap-3">
+            <AlertCircle className="w-6 h-6 text-amber-400" />
+            <div>
+              <h3 className="text-base font-bold text-white">Store Delivery Settings Required</h3>
+              <p className="text-sm text-slate-300 mt-1">
+                Configure your store's delivery rates before adding or editing products.
+                Set Inside City, Sub-Dhaka, and Outside City fees so every product
+                inherits consistent shipping charges.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="bg-[#181B26] border border-[#2E3548] p-3 rounded-xl">
+              <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Base City / District</p>
+              <p className="text-xs text-slate-300">{merchant?.baseCity || 'Not set'}</p>
+            </div>
+            <div className="bg-[#181B26] border border-[#2E3548] p-3 rounded-xl">
+              <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Inside City Fee</p>
+              <p className="text-xs text-slate-300">{merchant?.insideDhakaFee != null ? `৳${merchant.insideDhakaFee}` : 'Not set'}</p>
+            </div>
+            <div className="bg-[#181B26] border border-[#2E3548] p-3 rounded-xl">
+              <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Outside City Fee</p>
+              <p className="text-xs text-slate-300">{merchant?.outsideDhakaFee != null ? `৳${merchant.outsideDhakaFee}` : 'Not set'}</p>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-3 pt-4 border-t border-[#2E3548]">
+            <button
+              type="button"
+              onClick={() => {
+                setIsFormViewActive(false);
+                setEditingProduct(null);
+              }}
+              className="px-4 py-2 bg-[#282E3F] hover:bg-[#32394E] text-slate-300 font-bold rounded-xl text-xs transition cursor-pointer"
+            >
+              Go Back
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsFormViewActive(false);
+                setEditingProduct(null);
+                // Navigate to delivery zones tab
+                const deliveryBtn = document.querySelector('[onclick*="delivery_zones"]') as HTMLElement;
+                if (deliveryBtn) deliveryBtn.click();
+              }}
+              className="px-5 py-2 bg-[#00D68F] hover:bg-[#00E699] text-slate-950 font-bold rounded-xl text-xs transition cursor-pointer shadow-lg"
+            >
+              Configure Delivery Settings →
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <SingleProductForm
         initialData={editingProduct}

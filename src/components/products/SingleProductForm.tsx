@@ -542,6 +542,12 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
     return initialData?.colorImages || {};
   });
 
+  // When true, the product inherits the store's delivery rates; when false,
+  // the merchant enters per-product custom rates. Defaults to inheriting.
+  const [useStoreDeliverySettings, setUseStoreDeliverySettings] = useState<boolean>(
+    !initialData?.deliveryRates && !(initialData?.inside_city_fee ?? initialData?.sub_dhaka_fee ?? initialData?.outside_city_fee ?? false)
+  );
+
     const [deliveryRates, setDeliveryRates] = useState<{ zoneName: string; fee: number | string }[]>(() => {
     const savedRates = Array.isArray(initialData?.deliveryRates) ? initialData.deliveryRates : [];
     const feeTable = resolveZoneRates(savedRates, {
@@ -1091,14 +1097,16 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
       // Persist the canonical, named zone list plus the explicit per-zone fields.
       // Sub-Dhaka can be blank; checkout then falls back to this product's Inside
       // City fee. Inside and Outside are validated above and always have values.
-      deliveryRates: canonicalRates.map((rate) => ({
-        zoneName: rate.zoneName,
-        // Unpriced optional zones (e.g. Sub-Dhaka) keep an EMPTY fee, which the
-        // checkout treats as "fall back to the Inside fee". Priced zones store
-        // their real number (a deliberate ৳0 stays ৳0).
-        fee: (rate.fee === null ? '' : Number(rate.fee)) as number,
-      })),
-      ...buildDeliveryFeeFields(validRates),
+      ...(!useStoreDeliverySettings ? {
+        deliveryRates: canonicalRates.map((rate) => ({
+          zoneName: rate.zoneName,
+          // Unpriced optional zones (e.g. Sub-Dhaka) keep an EMPTY fee, which the
+          // checkout treats as "fall back to the Inside fee". Priced zones store
+          // their real number (a deliberate ৳0 stays ৳0).
+          fee: (rate.fee === null ? '' : Number(rate.fee)) as number,
+        })),
+        ...buildDeliveryFeeFields(validRates),
+      } : {}),
       colorImages,
       selectedFilter,
     };
@@ -2680,107 +2688,169 @@ onClick={suggestPricing}
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <span>Shipping & Delivery Charges</span>
-                  <span className="text-[10px] bg-red-500/20 text-red-400 font-extrabold px-2 py-0.5 rounded border border-red-500/30 uppercase">
-                    Mandatory
-                  </span>
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Per-product delivery fees. <span className="text-slate-200 font-semibold">Inside City and Outside City are required</span> before saving;
-                  Sub-Dhaka and any custom zone are optional surcharges.
+                  Delivery fees are charged per order zone. The default is to use your
+                  <strong>Store Delivery Settings</strong>; toggle off to set custom rates for this product only.
                 </p>
               </div>
             </div>
 
-            {deliveryValidationError && (
+            {/* Use Store Settings toggle */}
+            <div className="flex items-center justify-between gap-3 bg-[#181B26] border border-[#2E3548] p-3.5 rounded-xl">
+              <div className="flex-1">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                  Delivery Rate Source
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setUseStoreDeliverySettings(true)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition border ${useStoreDeliverySettings ? 'bg-[#00D68F]/20 text-[#00D68F] border-[#00D68F]' : 'bg-[#181B26] text-slate-500 border-[#2E3548]'}`}
+                  >
+                    Use Store Delivery Settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUseStoreDeliverySettings(false)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition border ${!useStoreDeliverySettings ? 'bg-[#00D68F]/20 text-[#00D68F] border-[#00D68F]' : 'bg-[#181B26] text-slate-500 border-[#2E3548]'}`}
+                  >
+                    Custom Delivery for This Product
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Store settings summary (read-only) */}
+            {useStoreDeliverySettings && (
+              <div className="bg-[#181B26] border border-[#2E3548] p-3.5 rounded-xl">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">
+                  Store Delivery Rates (inherited)
+                </label>
+                <div className="space-y-1.5 text-xs">
+                  <div className="flex justify-between text-slate-300">
+                    <span>Inside City / Base District</span>
+                    <span>{merchant?.insideDhakaFee != null ? `৳${merchant.insideDhakaFee}` : 'Not set'}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-300">
+                    <span>Sub-Dhaka / Sub-District</span>
+                    <span>{merchant?.subDhakaFee != null ? `৳${merchant.subDhakaFee}` : 'Not set'}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-300">
+                    <span>Outside City / District</span>
+                    <span>{merchant?.outsideDhakaFee != null ? `৳${merchant.outsideDhakaFee}` : 'Not set'}</span>
+                  </div>
+                  {merchant?.subDhakaAreas && merchant.subDhakaAreas.length > 0 && (
+                    <div className="flex justify-between text-slate-300">
+                      <span>Sub-Districts</span>
+                      <span className="text-slate-500 truncate max-w-[140px]">{merchant.subDhakaAreas.join(', ')}</span>
+                    </div>
+                  )}
+                  {(merchant?.insideDhakaFee == null && merchant?.subDhakaFee == null && merchant?.outsideDhakaFee == null) && (
+                    <div className="p-2 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-xl">
+                      ⚠ Your store delivery settings are not configured. Add them in Shipping & Constraints so products can inherit rates.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Custom product rates (editable) */}
+            {!useStoreDeliverySettings && (
+              <div className="space-y-3">
+                {deliveryRates.map((rate, index) => {
+                  const zoneKey = classifyZoneName(rate.zoneName);
+                  const zoneDefinition = PRODUCT_DELIVERY_ZONES.find((zone) => zone.key === zoneKey);
+                  const required = zoneDefinition?.required === true;
+                  return (
+                  <div key={`${zoneKey || 'custom'}-${index}`} className="flex items-center gap-3">
+                    <div className="flex-1">
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                        {zoneDefinition ? zoneDefinition.label : 'Custom zone'} {required ? '(Required)' : '(Optional surcharge)'}
+                      </label>
+                      {zoneDefinition ? (
+                        <div className="w-full bg-[#181B26] border-[#2E3548] rounded-xl px-3.5 py-2.5 text-xs font-bold text-white">
+                          {zoneDefinition.label}
+                          <span className="block mt-1 text-[10px] font-normal text-slate-500">{zoneDefinition.hint}</span>
+                        </div>
+                      ) : (
+                      <input
+                        type="text"
+                        value={rate.zoneName}
+                        onChange={(e) => {
+                          const newRates = [...deliveryRates];
+                          newRates[index].zoneName = e.target.value;
+                          setDeliveryRates(newRates);
+                        }}
+                        placeholder="e.g. Remote area surcharge"
+                        className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl px-3.5 py-2.5 text-xs font-bold text-white focus:outline-none focus:border-[#00D68F] placeholder-slate-600"
+                      />
+                      )}
+                    </div>
+                    <div className="w-36">
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                        Delivery Fee (৳) {required ? '(Required)' : '(Optional)'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          required={required}
+                          min="0"
+                          value={rate.fee}
+                          onChange={(e) => {
+                            const newRates = [...deliveryRates];
+                            newRates[index].fee = e.target.value === '' ? '' : Number(e.target.value);
+                            setDeliveryRates(newRates);
+                          }}
+                          placeholder="0"
+                          className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl pl-3.5 pr-8 py-2.5 text-xs font-bold text-white focus:outline-none focus:border-[#00D68F]"
+                        />
+                        <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 font-bold">
+                          ৳
+                        </span>
+                      </div>
+                    </div>
+                    {!zoneDefinition && (
+                      <div className="pt-5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const newRates = deliveryRates.filter((_, i) => i !== index);
+                            setDeliveryRates(newRates);
+                          }}
+                          className="p-2.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 rounded-xl transition cursor-pointer border border-rose-500/20"
+                          title="Remove Zone"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {!useStoreDeliverySettings && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeliveryRates([...deliveryRates, { zoneName: '', fee: '' }]);
+                }}
+                className="px-4 py-2 bg-[#202533] hover:bg-[#282E3F] text-slate-300 font-bold rounded-xl border border-[#2E3548] hover:border-[#00D68F] text-xs transition cursor-pointer flex items-center gap-1.5 w-fit"
+              >
+                <Plus className="w-4 h-4 text-[#00D68F]" />
+                <span>+ Add Optional Custom Zone</span>
+              </button>
+            )}
+
+            {/* Validation error (custom mode only) */}
+            {!useStoreDeliverySettings && deliveryValidationError && (
               <div className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs font-bold rounded-xl flex items-center gap-2">
                 <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
                 <span>{deliveryValidationError}</span>
               </div>
             )}
-
-            <div className="space-y-3">
-              {deliveryRates.map((rate, index) => {
-                const zoneKey = classifyZoneName(rate.zoneName);
-                const zoneDefinition = PRODUCT_DELIVERY_ZONES.find((zone) => zone.key === zoneKey);
-                const required = zoneDefinition?.required === true;
-                return (
-                <div key={`${zoneKey || 'custom'}-${index}`} className="flex items-center gap-3">
-                  <div className="flex-1">
-                    <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-                      {zoneDefinition ? zoneDefinition.label : 'Custom zone'} {required ? '(Required)' : '(Optional surcharge)'}
-                    </label>
-                    {zoneDefinition ? (
-                      <div className="w-full bg-[#181B26] border-[#2E3548] rounded-xl px-3.5 py-2.5 text-xs font-bold text-white">
-                        {zoneDefinition.label}
-                        <span className="block mt-1 text-[10px] font-normal text-slate-500">{zoneDefinition.hint}</span>
-                      </div>
-                    ) : (
-                    <input
-                      type="text"
-                      value={rate.zoneName}
-                      onChange={(e) => {
-                        const newRates = [...deliveryRates];
-                        newRates[index].zoneName = e.target.value;
-                        setDeliveryRates(newRates);
-                      }}
-                      placeholder="e.g. Remote area surcharge"
-                      className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl px-3.5 py-2.5 text-xs font-bold text-white focus:outline-none focus:border-[#00D68F] placeholder-slate-600"
-                    />
-                    )}
-                  </div>
-                  <div className="w-36">
-                    <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-                      Delivery Fee (৳) {required ? '(Required)' : '(Optional)'}
-                    </label>
-                    <div className="relative">
-                      <input
-                        type="number"
-                        required={required}
-                        min="0"
-                        value={rate.fee}
-                        onChange={(e) => {
-                          const newRates = [...deliveryRates];
-                          newRates[index].fee = e.target.value === '' ? '' : Number(e.target.value);
-                          setDeliveryRates(newRates);
-                        }}
-                        placeholder="0"
-                        className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl pl-3.5 pr-8 py-2.5 text-xs font-bold text-white focus:outline-none focus:border-[#00D68F]"
-                      />
-                      <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 font-bold">
-                        ৳
-                      </span>
-                    </div>
-                  </div>
-                  {!zoneDefinition && (
-                    <div className="pt-5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const newRates = deliveryRates.filter((_, i) => i !== index);
-                          setDeliveryRates(newRates);
-                        }}
-                        className="p-2.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 rounded-xl transition cursor-pointer border border-rose-500/20"
-                        title="Remove Zone"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setDeliveryRates([...deliveryRates, { zoneName: '', fee: '' }]);
-              }}
-              className="px-4 py-2 bg-[#202533] hover:bg-[#282E3F] text-slate-300 font-bold rounded-xl border border-[#2E3548] hover:border-[#00D68F] text-xs transition cursor-pointer flex items-center gap-1.5 w-fit"
-            >
-              <Plus className="w-4 h-4 text-[#00D68F]" />
-              <span>+ Add Optional Custom Zone</span>
-            </button>
           </div>
 
         </div>

@@ -79,26 +79,7 @@ const DISTRICTS = [
  * and collapsing it into inside/outside overcharges a Gazipur or Narayanganj
  * buyer — the single most common complaint about flat-rate delivery.
  */
-const INSIDE_DHAKA = 60;
-const SUB_DHAKA = 90;
-const OUTSIDE_DHAKA = 120;
-
-/** Districts billed at the SUB Dhaka rate (the Dhaka metro ring). */
-const SUB_DHAKA_DISTRICTS = new Set([
-  'Gazipur', 'Narayanganj', 'Manikganj', 'Munshiganj', 'Narsingdi', 'Savar', 'Keraniganj',
-]);
-
 type ShippingZone = 'inside' | 'sub' | 'outside';
-
-function shippingZoneOf(district: string): ShippingZone {
-  if (district === 'Dhaka') return 'inside';
-  if (SUB_DHAKA_DISTRICTS.has(district)) return 'sub';
-  return 'outside';
-}
-
-function deliveryFeeOf(zone: ShippingZone): number {
-  return zone === 'inside' ? INSIDE_DHAKA : zone === 'sub' ? SUB_DHAKA : OUTSIDE_DHAKA;
-}
 
 /**
  * The payment rails the marketplace checkout offers.
@@ -609,7 +590,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
     if (itemCount === 0) return [];
     return vendors.map((vendor) => {
       const cfg = vendorConfigs.get(vendor.vendorId);
-      const merchantDistrict = (cfg?.baseCity || 'Dhaka') || 'Dhaka';
+      const merchantDistrict = cfg?.baseCity || '';
       const sameCity =
         customerDistrict.toLowerCase() === merchantDistrict.toLowerCase();
       const inSavedSubAreas = areaIsMerchantSubDistrict(cfg?.subDhakaAreas);
@@ -617,8 +598,6 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
       if (sameCity) {
         zone = 'inside';
       } else if (inSavedSubAreas) {
-        zone = 'sub';
-      } else if (SUB_DHAKA_DISTRICTS.has(customerDistrict)) {
         zone = 'sub';
       } else {
         zone = 'outside';
