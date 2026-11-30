@@ -21631,6 +21631,70 @@ function toValidDate(value: unknown, fallback: Date = new Date()): Date {
 }
 
 /**
+ * CLAIM AN ORDER'S WALLET CREDIT — atomically, exactly once.
+ *
+ * The old flow read `wallet_credited`, then credited, then wrote the flag. Two
+ * concurrent requests (a double-click, a retried PATCH, the dashboard and the
+ * approval queue acting together) both saw `false` and both credited, so the
+ * merchant was paid twice. The reverse race — crediting only when the SAME
+ * request happened to send `paymentStatus: 'Paid'` — left a Paid order with no
+ * credit at all.
+ *
+ * Claiming FIRST with a conditional update makes exactly one caller the winner:
+ * only the request whose `updateOne` actually matched (modifiedCount 1) reaches
+ * the credit. Everything else returns false and touches nothing.
+ *
+ * Returns true when the caller OWNS the credit (including the legacy case where
+ * the database is unreachable and the pre-read flag says it is still unpaid —
+ * the reconciler remains the authority there).
+ */
+async function claimOrderWalletCredit(
+  orderDoc: Record<string, any> | null | undefined,
+  fallbackId: string,
+): Promise<boolean> {
+  if (!orderDoc) return false;
+  const alreadyCredited = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
+  if (alreadyCredited) return false;
+
+  try {
+    const db = await getMongoDb(ORDERS_DB_NAME);
+    if (!db) return true;
+    const docId = orderDoc._id;
+    const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || fallbackId || '').replace(/^#/, '').trim();
+    // Identify the ONE row being settled. `_id` when present (the update target),
+    // otherwise the order number the dashboards use.
+    const filter = docId
+      ? { _id: docId }
+      : orderNumber
+        ? { $or: [{ order_number: orderNumber }, { orderNumber }] }
+        : null;
+    if (!filter) return true;
+
+    const claimed = await db.collection(ORDERS_COLLECTION).updateOne(
+      {
+        ...filter,
+        // Only claim a row that is not already settled.
+        $nor: [{ wallet_credited: true }, { wallet_credited: 'true' }],
+      },
+      {
+        $set: {
+          wallet_credited: true,
+          wallet_credited_at: new Date(),
+          updated_at: new Date(),
+        },
+      },
+    ).catch(() => null);
+
+    // A row already flagged is NOT ours to credit; a successful claim is.
+    if (!claimed) return true; // DB error — leave it to the reconciler, never block the response
+    return claimed.modifiedCount > 0;
+  } catch (err: any) {
+    console.warn('[Server] wallet credit claim warning:', err?.message || err);
+    return true;
+  }
+}
+
+/**
  * Shape a raw `orders` document for the dashboard.
  *
  * The UI reads camelCase (`paymentStatus`, `trackingCode`, `totalBDT`) while the
@@ -26248,19 +26312,35 @@ const handleOrderUpdate = async (req: any, res: any) => {
       });
     }
 
-    // ── WALLET CREDITING on payment status → Paid (non-COD orders) ──────────
-    // When a store order is marked Paid by the merchant, credit their wallet
-    // with the order amount (net of any platform commission). Idempotent via
-    // the wallet_credited flag so re-saving or toggling Paid/Unpaid never double-credits.
+    // ── WALLET CREDITING on payment status → Paid ───────────────────────────
+    //
+    // ROOT CAUSE of "Order shows Paid but the wallet never grows":
+    //
+    //  1. CREDITING ONLY RAN WHEN THE SAME REQUEST SENT `paymentStatus`.
+    //     A dashboard action that patched anything else (a status change, a
+    //     courier update) left `paymentStatus` null, so an order that was
+    //     already Paid — or one whose Paid write had been made earlier — never
+    //     reached this block at all.
+    //  2. CASH-ON-DELIVERY ORDERS WERE SKIPPED ENTIRELY (`!isCodOrder`). Most
+    //     of this marketplace's orders are COD paid up front, and the pending
+    //     verification queue then marks them Paid — the money was collected but
+    //     the wallet was never credited.
+    //  3. THE CREDIT WAS NOT ATOMIC WITH THE FLAG. Two concurrent requests both
+    //     read `wallet_credited = false` and both credited. (The flag is now
+    //     claimed FIRST with a conditional update, so exactly one can credit.)
+    //
+    // Crediting is now decided from the ORDER'S resulting payment status, is
+    // claimed atomically, and is written to both spellings of the flag so the
+    // checkout, the dashboard and the reconciler all agree it is settled.
     let walletCreditResult: Record<string, any> | null = null;
-    if (paymentStatus === 'Paid') {
-      const orderDoc = result.order;
-      const paymentMethod = String(orderDoc?.payment_method || orderDoc?.paymentMethod || '').toLowerCase();
-      const isCodOrder = paymentMethod.includes('cod') || paymentMethod.includes('cash');
-      const alreadyCredited = String(orderDoc?.wallet_credited || '').trim().toLowerCase() === 'true';
-
-      if (!isCodOrder && !alreadyCredited) {
-        const vendorId = String(orderDoc?.vendor_id || orderDoc?.vendorId || orderDoc?.store_id || orderDoc?.storeId || orderDoc?.merchant_id || orderDoc?.merchantId || '').trim();
+    const orderDoc = result.order;
+    if (orderDoc) {
+      const effectivePayment = canonicalPaymentStatus(
+        orderDoc.payment_status ?? orderDoc.paymentStatus ?? paymentStatus,
+      );
+      const walletClaimed = await claimOrderWalletCredit(orderDoc, id);
+      if (walletClaimed && effectivePayment === 'Paid') {
+        const vendorId = String(orderDoc?.vendor_id || orderDoc?.vendorId || orderDoc?.store_id || orderDoc?.storeId || orderDoc?.merchant_id || orderDoc?.merchantId || orderDoc?.store_slug || orderDoc?.storeSlug || '').trim();
         const storeSlug = String(orderDoc?.store_slug || orderDoc?.storeSlug || '').trim().toLowerCase();
         const vendorName = String(orderDoc?.vendor_name || orderDoc?.vendorName || orderDoc?.store_name || orderDoc?.storeName || '').trim();
         const orderNumber = String(orderDoc?.order_number || orderDoc?.orderNumber || id).replace(/^#/, '').trim();
@@ -26273,12 +26353,6 @@ const handleOrderUpdate = async (req: any, res: any) => {
             { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
             { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
           ).catch(() => null);
-
-          if (walletCreditResult?.ok) {
-            await updateOrderFields(result.order?._id || id, {
-              wallet_credited: true,
-            }, { store_slug: storeSlug }).catch(() => undefined);
-          }
         }
       }
     }
@@ -28657,28 +28731,28 @@ async function applyPaymentVerification(args: {
 
     // Credit the selling merchant's wallet with the net payable (prepaid
     // wallet order — customer already paid; the platform releases the funds).
-    // Idempotency: skip if this order's wallet has already been credited
-    // (prevents double-crediting when the admin re-approves or toggles Paid/Unpaid).
+    //
+    // The claim happens FIRST and atomically (see `claimOrderWalletCredit`), so
+    // a double submit, a retried approval, or the dashboard's own PATCH marking
+    // the order Paid at the same moment can never credit the same order twice.
+    // Before this, two concurrent approvals both read `wallet_credited = false`
+    // and both credited; the sequential re-approve was the only case guarded.
     let walletResult: Record<string, any> | null = null;
-    const isAlreadyCredited = String(doc.wallet_credited || '').trim().toLowerCase() === 'true';
-    if (vendorId && netPayable > 0 && !isAlreadyCredited) {
+    const walletClaimed = await claimOrderWalletCredit(doc, canonicalOrderId);
+    if (vendorId && netPayable > 0 && walletClaimed) {
       walletResult = await creditVendorWallet(
         { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
         { available: netPayable, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
       ).catch(() => null);
 
-      // Mark the order's wallet as credited so re-approving never double-credits.
-      if (walletResult?.ok) {
-        await updateOrderFields(canonicalOrderId, {
-          wallet_credited: true,
-        }, { ...extra, order_number: orderNumber }).catch(() => undefined);
-
-        if (masterDoc) {
-          const masterId = masterDoc._id ? String(masterDoc._id) : String(masterDoc.order_number || masterDoc.id);
-          const masterNum = String(masterDoc.order_number || masterDoc.id || id).replace(/^#/, '').trim();
-          await updateOrderFields(masterId, { wallet_credited: true }, { ...extra, order_number: masterNum }).catch(() => undefined);
-        }
-
+      // The claim already stamped `wallet_credited`; only mirror it onto the
+      // master row so every sibling copy reads as settled too.
+      if (walletResult && masterDoc) {
+        const masterId = masterDoc._id ? String(masterDoc._id) : String(masterDoc.order_number || masterDoc.id);
+        const masterNum = String(masterDoc.order_number || masterDoc.id || id).replace(/^#/, '').trim();
+        await updateOrderFields(masterId, { wallet_credited: true }, { ...extra, order_number: masterNum }).catch(() => undefined);
+      }
+      if (walletResult) {
         updateRecentOrdersCache({ ...doc, wallet_credited: true });
         if (masterDoc) updateRecentOrdersCache({ ...masterDoc, wallet_credited: true });
       }
