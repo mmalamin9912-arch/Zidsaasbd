@@ -32,7 +32,8 @@ import {
   ChevronRight,
   Sparkles,
   FolderTree,
-  Truck
+  Truck,
+  AlertCircle
 } from 'lucide-react';
 
 // Server-side product writes touch MongoDB + the file payload + a Supabase

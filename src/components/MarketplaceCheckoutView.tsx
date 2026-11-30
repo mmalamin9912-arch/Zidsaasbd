@@ -590,9 +590,17 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
     if (itemCount === 0) return [];
     return vendors.map((vendor) => {
       const cfg = vendorConfigs.get(vendor.vendorId);
-      const merchantDistrict = cfg?.baseCity || '';
+      const merchantDistrict = String(cfg?.baseCity || '').trim();
+      const customerDistrictTrimmed = String(customerDistrict || '').trim();
+      const customerLower = customerDistrictTrimmed.toLowerCase();
+      const merchantLower = merchantDistrict.toLowerCase();
+      // Case-insensitive, trimmed match. "Dhaka City" matches "Dhaka", "dhaka"
+      // matches "Dhaka", etc. An empty merchant base city never forces "inside".
       const sameCity =
-        customerDistrict.toLowerCase() === merchantDistrict.toLowerCase();
+        merchantLower.length > 0 &&
+        (customerLower === merchantLower ||
+          customerLower.includes(merchantLower) ||
+          merchantLower.includes(customerLower));
       const inSavedSubAreas = areaIsMerchantSubDistrict(cfg?.subDhakaAreas);
       let zone: 'inside' | 'sub' | 'outside';
       if (sameCity) {
