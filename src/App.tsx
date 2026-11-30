@@ -1233,6 +1233,49 @@ export default function App() {
 
   const [codConfig, setCodConfig] = useState<CodConfig>(initialCodConfig);
 
+  /**
+   * Rehydrate the delivery-rate config from the DATABASE on every mount.
+   *
+   * `codConfig` used to be populated ONLY by `handleLoginSuccess`. A merchant
+   * who reloaded the dashboard, or returned with a restored session (the normal
+   * case), got the empty `initialCodConfig` for the whole visit — so the product
+   * form's "STORE DELIVERY RATES (INHERITED)" showed nothing even though the
+   * rates were saved, and the product form gate claimed the store was not
+   * configured. The DB is authoritative: read it once per store slug.
+   */
+  React.useEffect(() => {
+    const slug = String(merchant?.storeSlug || '').split(':')[0].trim();
+    if (!slug || !isAuthenticated) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const shipping = await loadShippingConfig(slug);
+        if (!shipping || cancelled) return;
+        setCodConfig((prev) => ({
+          ...prev,
+          isEnabled: shipping.isEnabled !== false,
+          insideDhakaFee: shipping.insideDhakaFee ?? prev.insideDhakaFee,
+          outsideDhakaFee: shipping.outsideDhakaFee ?? prev.outsideDhakaFee,
+          subDhakaFee: shipping.subDhakaFee ?? prev.subDhakaFee,
+          subDhakaAreas: Array.isArray(shipping.subDhakaAreas)
+            ? shipping.subDhakaAreas
+            : prev.subDhakaAreas,
+          freeShippingThreshold: shipping.freeShippingThreshold ?? prev.freeShippingThreshold,
+          maxOrderLimit: shipping.maxOrderLimit ?? prev.maxOrderLimit,
+          requestAdvanceDeliveryCharge: shipping.requestAdvanceDeliveryCharge === true,
+          advanceDeliveryChargeAmount: shipping.advanceDeliveryChargeAmount ?? prev.advanceDeliveryChargeAmount,
+          baseCity: shipping.baseCity || prev.baseCity || '',
+          notes: shipping.notes ?? prev.notes ?? '',
+        }));
+      } catch (err) {
+        console.warn('[App] delivery config rehydrate skipped:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [merchant?.storeSlug, isAuthenticated]);
+
   const [gatewayConfig, setGatewayConfig] = useState<PaymentGatewayConfig>(initialPaymentGateway);
 
   const [couriers, setCouriers] = useState<CourierService[]>(initialCouriers);

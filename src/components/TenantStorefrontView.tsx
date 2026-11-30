@@ -12,6 +12,8 @@ import {
   resolveDeliveryZoneForCity,
   deliveryZoneLabels,
   deliveryZoneHints,
+  normalizeCityName,
+  normalizeDistrictName,
 } from '../../lib/deliveryZones';
 import { ShoppingBag, X, Check, Copy, CreditCard, Building2, Smartphone, ShieldCheck, Search, Globe, Phone, MapPin, ArrowRight, ArrowLeft, ExternalLink, Clock, Menu, User, Lock, Sparkles, PackageCheck, LogOut, Home, Star, Share2, RotateCcw, MessageSquare, MessageCircle, ChevronRight, ChevronLeft, Trash2, Flame, Eye, Plus, Minus, Tag, Zap, Loader2, Facebook, Instagram, Youtube, Music, Play, Camera, Send } from 'lucide-react';
 import { sendWhatsAppOtp, verifyWhatsAppOtp, formatFullPhoneNumber } from '../lib/whatsappOtpService';
@@ -2321,6 +2323,27 @@ The render below must not guess. A merchant may paste
   ).trim();
 
   /**
+   * The base city the ZONE RESOLVER may use.
+   *
+   * `'bd'` and `'default'` are the server's placeholder store references for
+   * "no real store resolved" — they are NOT a district. When the payload fell
+   * back to `store_slug: 'bd'`, the base city became the literal string "bd",
+   * which normalises to "bd" and therefore never matches a customer's district:
+   * a Dhaka customer was always forced onto OUTSIDE City instead of Inside.
+   * Treat any non-district placeholder as "not configured" so the resolver
+   * falls back to its honest behaviour (all zones available) rather than
+   * quoting every order the outside rate.
+   */
+  const zoneBaseCity = (() => {
+    const key = normalizeCityName(merchantBaseCity);
+    if (!key) return '';
+    if (key === 'bd' || key === 'default') return '';
+    // Only a real Bangladesh district may force the zone. A stray slug or
+    // store name must not make every customer "outside".
+    return normalizeDistrictName(merchantBaseCity) ? merchantBaseCity : '';
+  })();
+
+  /**
    * The merchant's OWN Sub-Dhaka area selection from their COD settings.
    *
    * The checkout does NOT hardcode which areas are suburbs: the merchant picks
@@ -2369,11 +2392,11 @@ The render below must not guess. A merchant may paste
     const builtIn =
       Array.isArray(direct) && direct.length > 0 ? direct : getDistrictAreas(custDistrict);
     const subAreas =
-      custDistrict === merchantBaseCity && merchantSubDhakaAreas
+      custDistrict === zoneBaseCity && merchantSubDhakaAreas
         ? [...merchantSubDhakaAreas]
         : [];
     return [...new Set([...builtIn, ...subAreas])];
-  }, [checkoutCityAreas, custDistrict, merchantBaseCity, merchantSubDhakaAreas]);
+  }, [checkoutCityAreas, custDistrict, zoneBaseCity, merchantSubDhakaAreas]);
 
   /**
    * The zones the customer may choose, given the district AND area they picked.
@@ -2394,7 +2417,9 @@ The render below must not guess. A merchant may paste
     // The AREA (not just the district) decides whether this is a suburb: a
     // Dhaka customer picking "Savar" is charged the Sub-Dhaka rate.
     area: custCityArea,
-    baseCity: merchantBaseCity,
+    // A real district only — see `zoneBaseCity` (placeholder refs like 'bd'
+    // must never force "Outside City").
+    baseCity: zoneBaseCity,
     // The merchant's OWN suburb selection — never a hardcoded list. Omitted
     // (undefined) here when the store has no configured selection, which makes
     // the resolver use its built-in defaults.
@@ -2424,7 +2449,7 @@ The render below must not guess. A merchant may paste
     setCustCityArea('');
     const resolution = resolveDeliveryZoneForCity({
       city,
-      baseCity: merchantBaseCity,
+      baseCity: zoneBaseCity,
       subDhakaAreas: merchantSubDhakaAreas,
     });
     if (!resolution.hasBaseCity) return;
@@ -2449,7 +2474,7 @@ The render below must not guess. A merchant may paste
     const resolution = resolveDeliveryZoneForCity({
       city: custDistrict,
       area,
-      baseCity: merchantBaseCity,
+      baseCity: zoneBaseCity,
       subDhakaAreas: merchantSubDhakaAreas,
     });
     setShippingArea((current) => {
@@ -5412,7 +5437,7 @@ The render below must not guess. A merchant may paste
                         ? `You selected ${[custCityArea, custDistrict].filter(Boolean).join(', ')} — a sub-area. Delivery applies the ${checkoutZoneLabels.sub}.`
                         : deliveryZoneResolution.isBaseCity
                           ? `You selected ${custDistrict} — our city. Delivery applies the ${checkoutZoneLabels.inside}.`
-                          : `You selected ${custDistrict} — outside our city (${merchantBaseCity}). Delivery applies the ${checkoutZoneLabels.outside}.`}
+                          : `You selected ${custDistrict} — outside our city (${zoneBaseCity || merchantBaseCity || 'our base city'}). Delivery applies the ${checkoutZoneLabels.outside}.`}
                     </p>
                   )}
 

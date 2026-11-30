@@ -167,6 +167,38 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
   onOpenSubscriptionModal,
   onToast,
 }) => {
+  // ── Store delivery rates (inherited) ──────────────────────────────────────
+  //
+  // `codConfig` reaches this form from several layers (App state, the DB
+  // `shippingConfig`, the mirrored `codConfig` blob, a stale localStorage
+  // copy). A fee can therefore arrive as a number, a numeric STRING ('0',
+  // '60'), an empty string, null or undefined. Rendering the raw value is what
+  // made a saved rate appear BLANK, and `!= null` is what hid a deliberate
+  // ৳0. This normalises every shape once, so the summary below always shows
+  // the merchant's real number and treats '' as "not priced".
+  const inheritedRates = React.useMemo(() => {
+    const toFee = (raw: unknown): number | null => {
+      if (raw === null || raw === undefined) return null;
+      if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
+      const text = String(raw).trim();
+      if (!text) return null;
+      const n = Number(text);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const cfg = codConfig as any;
+    const inside = toFee(cfg?.insideDhakaFee ?? cfg?.inside_dhaka_fee ?? cfg?.insideCityFee ?? cfg?.inside_city_fee);
+    const sub = toFee(cfg?.subDhakaFee ?? cfg?.sub_dhaka_fee ?? cfg?.subDistrictFee);
+    const outside = toFee(cfg?.outsideDhakaFee ?? cfg?.outside_dhaka_fee ?? cfg?.outsideCityFee ?? cfg?.outside_city_fee);
+    const areas = (() => {
+      const raw = cfg?.subDhakaAreas ?? cfg?.sub_dhaka_areas ?? cfg?.subDistricts ?? cfg?.sub_districts;
+      if (Array.isArray(raw)) return raw.map((a) => String(a ?? '').trim()).filter(Boolean);
+      if (typeof raw === 'string' && raw.trim()) return raw.split(',').map((a) => a.trim()).filter(Boolean);
+      return [];
+    })();
+    return { inside, sub, outside, areas, anySet: inside !== null || sub !== null || outside !== null };
+  }, [codConfig]);
+  const inheritedRateText = (value: number | null) =>
+    value === null ? 'Not set' : `৳${Number.isInteger(value) ? value : value.toFixed(2).replace(/\.00$/, '')}`;
   // Shared toast channel. `onToast` (a positional-signature callback from the
   // parent) is still honoured for its existing AI-error calls below.
   const toast = useToast();
@@ -2732,23 +2764,23 @@ onClick={suggestPricing}
                 <div className="space-y-1.5 text-xs">
                   <div className="flex justify-between text-slate-300">
                     <span>Inside City / Base District</span>
-                    <span>{codConfig?.insideDhakaFee != null ? `৳${codConfig.insideDhakaFee}` : 'Not set'}</span>
+                    <span>{inheritedRateText(inheritedRates.inside)}</span>
                   </div>
                   <div className="flex justify-between text-slate-300">
                     <span>Sub-Dhaka / Sub-District</span>
-                    <span>{codConfig?.subDhakaFee != null ? `৳${codConfig.subDhakaFee}` : 'Not set'}</span>
+                    <span>{inheritedRateText(inheritedRates.sub)}</span>
                   </div>
                   <div className="flex justify-between text-slate-300">
                     <span>Outside City / District</span>
-                    <span>{codConfig?.outsideDhakaFee != null ? `৳${codConfig.outsideDhakaFee}` : 'Not set'}</span>
+                    <span>{inheritedRateText(inheritedRates.outside)}</span>
                   </div>
-                  {codConfig?.subDhakaAreas && codConfig.subDhakaAreas.length > 0 && (
+                  {inheritedRates.areas.length > 0 && (
                     <div className="flex justify-between text-slate-300">
                       <span>Sub-Districts</span>
-                      <span className="text-slate-500 truncate max-w-[140px]">{codConfig.subDhakaAreas.join(', ')}</span>
+                      <span className="text-slate-500 truncate max-w-[140px]">{inheritedRates.areas.join(', ')}</span>
                     </div>
                   )}
-                  {(codConfig?.insideDhakaFee == null && codConfig?.subDhakaFee == null && codConfig?.outsideDhakaFee == null) && (
+                  {!inheritedRates.anySet && (
                     <div className="p-2 bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs rounded-xl">
                       ⚠ Your store delivery settings are not configured. Add them in Shipping & Constraints so products can inherit rates.
                     </div>

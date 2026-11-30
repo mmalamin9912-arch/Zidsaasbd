@@ -391,11 +391,22 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     // products, so product pricing is never inconsistent with shipping rates.
     // Delivery settings live in `codConfig` (saved via Delivery Zones tab), not
     // on the `merchant` profile object — read from there.
+    //
+    // A blank fee arrives as '' (the CodConfig default), NOT null, so `!= null`
+    // alone would count an unconfigured store as configured. Only a real number
+    // (0 included) or a chosen base city counts.
+    const hasFee = (raw: unknown): boolean => {
+      if (raw === null || raw === undefined) return false;
+      const text = String(raw).trim();
+      if (!text) return false;
+      const n = Number(text);
+      return Number.isFinite(n) && n >= 0;
+    };
     const deliveryConfigured = Boolean(
-      codConfig?.insideDhakaFee != null ||
-      codConfig?.outsideDhakaFee != null ||
-      codConfig?.subDhakaFee != null ||
-      codConfig?.baseCity
+      hasFee((codConfig as any)?.insideDhakaFee ?? (codConfig as any)?.inside_dhaka_fee)
+      || hasFee((codConfig as any)?.outsideDhakaFee ?? (codConfig as any)?.outside_dhaka_fee)
+      || hasFee((codConfig as any)?.subDhakaFee ?? (codConfig as any)?.sub_dhaka_fee)
+      || String((codConfig as any)?.baseCity ?? '').trim()
     );
     if (!deliveryConfigured) {
       return (
