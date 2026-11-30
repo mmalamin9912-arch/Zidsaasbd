@@ -439,9 +439,8 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
               onClick={() => {
                 setIsFormViewActive(false);
                 setEditingProduct(null);
-                // Navigate to delivery zones tab
-                const deliveryBtn = document.querySelector('[onclick*="delivery_zones"]') as HTMLElement;
-                if (deliveryBtn) deliveryBtn.click();
+                // Switch to the Delivery Zones sub-tab (shipping fee configuration)
+                onSelectSubTab?.('delivery_zones');
               }}
               className="px-5 py-2 bg-[#00D68F] hover:bg-[#00E699] text-slate-950 font-bold rounded-xl text-xs transition cursor-pointer shadow-lg"
             >
