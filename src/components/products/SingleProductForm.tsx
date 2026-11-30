@@ -162,6 +162,7 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
   onSave,
   onCancel,
   merchant,
+  codConfig,
   platformSettings,
   onOpenSubscriptionModal,
   onToast,
