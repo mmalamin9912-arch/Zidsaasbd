@@ -24181,6 +24181,11 @@ function validateOrderPayload(order: any): string[] {
     return ['Order is not an object.'];
   }
 
+  // Check if this is an existing order being updated (has id or order_number)
+  const isExistingOrder = Boolean(
+    order.id || order.order_number || order.orderNumber || order._id
+  );
+
   // `items` may arrive as a JSON string (the dashboard POSTs that shape).
   let items: any[] = [];
   if (typeof order.items === 'string') {
@@ -24193,7 +24198,9 @@ function validateOrderPayload(order: any): string[] {
     }
   } else if (Array.isArray(order.items)) {
     items = order.items;
-  } else {
+  } else if (!isExistingOrder) {
+    // Only require items for NEW orders; existing orders from dashboard sync
+    // don't carry items (GET /api/orders excludes them for performance).
     problems.push('`items` is required and must be an array.');
   }
 
