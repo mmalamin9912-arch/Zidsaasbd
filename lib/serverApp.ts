@@ -13588,7 +13588,7 @@ const handleSslcommerzIpn = async (req: any, res: any) => {
             await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
               db.collection(ORDERS_COLLECTION).updateOne(
                 { _id: orderDoc._id },
-                { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
               ).catch(() => undefined)
             ).catch(() => undefined);
           } else {
@@ -13671,7 +13671,7 @@ const handleSslcommerzReturn = (outcome: 'success' | 'fail' | 'cancel') => async
                   await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
                     db.collection(ORDERS_COLLECTION).updateOne(
                       { _id: orderDoc._id },
-                      { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                      { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
                     ).catch(() => undefined)
                   ).catch(() => undefined);
                 } else {
@@ -25186,7 +25186,7 @@ app.post('/api/orders', async (req, res) => {
                 await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
                   db.collection(ORDERS_COLLECTION).updateOne(
                     { $or: [{ id: masterRecord.id }, { order_number: masterRecord.order_number }] },
-                    { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                    { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
                   ).catch(() => undefined)
                 ).catch(() => undefined);
               } else {
@@ -26533,7 +26533,7 @@ const handleOrderUpdate = async (req: any, res: any) => {
             await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
               db.collection(ORDERS_COLLECTION).updateOne(
                 { _id: orderDoc._id },
-                { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
               ).catch(() => undefined)
             ).catch(() => undefined);
           } else {

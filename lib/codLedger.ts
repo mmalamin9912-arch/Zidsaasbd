@@ -1609,9 +1609,14 @@ export async function reconcileVendorWalletWithPaidOrders(
          * makes the next pass top up only a real shortfall.
          */
         const creditedFlag = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
-        if (creditedFlag) {
-          const recordedAmount = toNum(orderDoc.wallet_credited_amount_bdt, 0);
-          credited = Math.max(credited, recordedAmount > 0 ? recordedAmount : (isMaster ? 0 : payable));
+        const recordedAmount = toNum(orderDoc.wallet_credited_amount_bdt, 0);
+        if (creditedFlag && recordedAmount > 0) {
+          // Order already credited — trust the recorded amount as authoritative
+          // payable to avoid double-crediting from commission/rounding differences.
+          credited = Math.max(credited, recordedAmount);
+          payable = recordedAmount; // authoritative: gap will be 0
+        } else if (creditedFlag) {
+          credited = Math.max(credited, isMaster ? 0 : payable);
         }
 
         const gap = round2(payable - credited);
