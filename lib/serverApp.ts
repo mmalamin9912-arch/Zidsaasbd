@@ -26353,6 +26353,29 @@ const handleOrderUpdate = async (req: any, res: any) => {
             { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
             { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
           ).catch(() => null);
+
+          if (walletCreditResult) {
+            // Record the credited amount so the wallet-read reconciler never
+            // double-credits this order, and top-up passes can compute any
+            // real shortfall instead of assuming the full payable moved.
+            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+              db.collection(ORDERS_COLLECTION).updateOne(
+                { _id: orderDoc._id },
+                { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+              ).catch(() => undefined)
+            ).catch(() => undefined);
+          } else {
+            // Credit failed (DB unreachable, wrong cluster, …). Release the
+            // claim so the next manual attempt — or the wallet-read reconciler
+            // — can retry instead of being permanently blocked by the flag.
+            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+              db.collection(ORDERS_COLLECTION).updateOne(
+                { _id: orderDoc._id },
+                { $set: { wallet_credited: false, updated_at: new Date() } }
+              ).catch(() => undefined)
+            ).catch(() => undefined);
+            console.warn('[Server] wallet credit failed for order', { orderNumber, vendorId, netAmount });
+          }
         }
       }
     }
@@ -26394,7 +26417,7 @@ const handleOrderUpdate = async (req: any, res: any) => {
     // webhook and this path can both fire for the same parcel and only the
     // first one credits the wallet.
     let codReconciliation: Record<string, any> | null = null;
-    if (status === 'Delivered') {
+    if (status === 'Completed') {
       const reconciliation = await reconcileCodDelivery(
         {
           ...(freshOrder as any),
