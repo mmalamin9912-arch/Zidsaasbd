@@ -1152,13 +1152,19 @@ function isTrueCodOrder(orderDoc: Record<string, any>): boolean {
 /** Money already credited to this wallet, from ANY settlement path. */
 async function creditedAmountForOrder(
   db: any,
-  filters: Record<string, any>[]
+  filters: Record<string, any>[],
+  orderNumber: string
 ): Promise<{ credited: number; settled: boolean }> {
   if (!filters.length) return { credited: 0, settled: false };
   let credited = 0;
   const done = async (collection: string, pick: (doc: any) => number) => {
     const doc = await db.collection(collection).findOne({ $or: filters }).catch(() => null);
-    if (doc) credited = Math.max(credited, pick(doc));
+    if (doc) {
+      // Verify the settlement document actually belongs to this order
+      const docOrderNum = String(doc.order_number || doc.orderNumber || doc.child_order_number || doc.childOrderNumber || '').replace(/^#/, '').trim();
+      if (docOrderNum && docOrderNum !== orderNumber) return doc;
+      credited = Math.max(credited, pick(doc));
+    }
     return doc;
   };
   await done(PAYOUT_COLLECTION, (d: any) =>
@@ -1589,7 +1595,7 @@ export async function reconcileVendorWalletWithPaidOrders(
         // Used below to detect phantom credits from deleted orders.
         result.totalExpectedPayable = round2(result.totalExpectedPayable + payable);
 
-        const settlement = await creditedAmountForOrder(db, settlementFilters);
+        const settlement = await creditedAmountForOrder(db, settlementFilters, orderNumber);
         // A COD settlement or an explicit "already released" flag is final.
         if (settlement.settled) { bump('already_settled'); continue; }
         let credited = settlement.credited;
@@ -1846,10 +1852,10 @@ export async function getVendorWallet(
       });
       diag.walletsFound = walletsSeen;
       diag.walletBalances = {
-        available_bdt: toNum(best.available_bdt, 0),
-        lifetime_credit_bdt: toNum(best.lifetime_credit_bdt, 0),
-        lifetime_paid_bdt: toNum(best.lifetime_paid_bdt, 0),
-        pending_payout_bdt: toNum(best.pending_payout_bdt, 0),
+        available_bdt: round2(toNum(best.available_bdt, 0)),
+        lifetime_credit_bdt: round2(toNum(best.lifetime_credit_bdt, 0)),
+        lifetime_paid_bdt: round2(toNum(best.lifetime_paid_bdt, 0)),
+        pending_payout_bdt: round2(toNum(best.pending_payout_bdt, 0)),
       };
       diag.reason = diag.creditedTotal > 0 ? 'wallet_found_and_credited' : 'wallet_found_no_new_credit';
 
