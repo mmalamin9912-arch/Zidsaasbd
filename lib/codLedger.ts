@@ -86,6 +86,19 @@ function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+/**
+ * The canonical payment label, matched locally so this module never depends on
+ * the dashboard's alias table. Only the spellings that actually mean "paid"
+ * are recognised here; everything else is returned as-is for the caller's log.
+ */
+function canonicalPaymentLabel(raw: unknown): string {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  const key = text.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (key === 'paid' || key === 'complete' || key === 'completed' || text === 'true') return 'Paid';
+  return text;
+}
+
 function toPlain(doc: any): any {
   if (!doc || typeof doc !== 'object') return doc;
   const out: any = { ...doc };
@@ -855,7 +868,7 @@ function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: 
  * line's own commission columns win; otherwise the master's recorded commission
  * is ratio-applied to the share.
  */
-function storeShareOfMasterOrder(
+export function storeShareOfMasterOrder(
   orderDoc: Record<string, any>,
   identities: { ids: string[]; slugs: string[]; emails?: string[] },
 ): { gross: number; commission: number; payable: number } | null {
@@ -1005,7 +1018,7 @@ async function shareFromChildOrder(
     const rx = new RegExp(`^${escapeLike(number)}-\\d+$`, 'i');
     clauses.push({ order_number: rx }, { orderNumber: rx });
   }
-  if (!clauses.length) return null;
+  if (!clauses.length) return { share: null, foundChild: false };
 
   const children = await db
     .collection('orders')
@@ -1046,14 +1059,6 @@ async function shareFromChildOrder(
   return { share: null, foundChild };
 }
 
-/**
- * Settlement clauses (`vendor_payouts` / `cod_ledger` rows) for one order.
- *
- * A checkout-written payout row is keyed by `vendor_id`/`store_slug`; a
- * single-store order's own record says `store_id`. Both are matched, so an
- * order that was ALREADY settled is never credited twice just because it was
- * written by a different path.
- */
 /**
  * THE PLATFORM FEE ON THIS STORE'S SHARE, AS THE PLATFORM WOULD CHARGE IT NOW.
  *
@@ -1183,6 +1188,221 @@ async function creditedAmountForOrder(
 }
 
 /**
+ * CREDIT ONE EXACT ORDER TO ITS STORE'S WALLET — IMMEDIATELY.
+ *
+ * Every "the order is Paid" event (order created as Paid, payment approved,
+ * gateway callback, status moved to Completed) must fund THE order's own store
+ * wallet, and nothing else. That is what this function does, once:
+ *
+ *   1. The amount is the order's NET payable (gross − recorded commission,
+ *      else the configured rate), rounded to 2 decimals.
+ *   2. The order is CLAIMED atomically on the cluster it lives on
+ *      (`wallet_credited: false → true`). A second caller for the same order
+ *      gets `already: true` and credits nothing — also for a basket SPLIT into
+ *      per-vendor child orders, because the master and every child share one
+ *      `order_id` / `order_key`.
+ *   3. The exact store is resolved (canonical id + slug + email), so the credit
+ *      lands on that store's wallet document — not on the empty cluster, and
+ *      not on a "store" guessed from the order's own id.
+ *   4. The amount is stamped back on the order (`wallet_credited_amount_bdt`,
+ *      `vendor_net_payable_bdt`), which is what the wallet-read reconciler uses
+ *      to see the order as settled instead of re-crediting it.
+ *
+ * Never throws: the caller is a checkout / webhook / status route.
+ */
+export async function creditOrderToVendorWallet(
+  orderDoc: Record<string, any> | null | undefined,
+  opts: { db?: any } = {},
+): Promise<{
+  ok: boolean;
+  /** `credited` = money moved now, `already` = settled earlier, `skipped` = no money owed. */
+  status: 'credited' | 'already' | 'skipped' | 'error';
+  orderNumber?: string;
+  vendorId?: string;
+  storeSlug?: string;
+  amount?: number;
+  orderKey?: string;
+  wallet?: Record<string, any> | null;
+  reason?: string;
+}> {
+  const order = orderDoc && typeof orderDoc === 'object' ? orderDoc : null;
+  if (!order) return { ok: false, status: 'skipped', reason: 'No order document.' };
+
+  const orderNumber = String(order.order_number || order.orderNumber || order.id || order.order_id || '')
+    .replace(/^#/, '').trim();
+  if (!orderNumber) return { ok: false, status: 'skipped', reason: 'The order has no order number.' };
+
+  const payment = canonicalPaymentLabel(order.payment_status ?? order.paymentStatus);
+  const paid = payment === 'Paid' || String(order.status || '').trim().toLowerCase() === 'completed';
+  if (!paid) return { ok: false, status: 'skipped', orderNumber, reason: `Payment status is ${payment || 'not Paid'}.` };
+
+  try {
+    const dbs = await getTenantDbs(DB_NAME);
+    const preferred = opts.db && typeof opts.db.collection === 'function' ? opts.db : null;
+    const handles: any[] = [];
+    if (preferred) handles.push(preferred);
+    for (const db of dbs) if (!handles.includes(db)) handles.push(db);
+    if (!handles.length) {
+      const shared = await getMongoDb(DB_NAME).catch(() => null);
+      if (shared) handles.push(shared);
+    }
+    if (!handles.length) return { ok: false, status: 'error', orderNumber, reason: 'The database is unavailable.' };
+
+    /** The order's home cluster: the one holding its `_id` or its order number. */
+    let orderDb: any = null;
+    for (const db of handles) {
+      const filter = order._id && !(typeof order._id === 'string' && /^[0-9a-f]{24}$/i.test(order._id) === false)
+        ? { $or: [{ _id: order._id }, { order_number: orderNumber }, { orderNumber }] }
+        : { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] };
+      const row = await db.collection('orders').findOne(filter).catch(() => null);
+      if (row) { orderDb = db; break; }
+    }
+    const orderDbHandle = orderDb || preferred || handles[0];
+
+    const vendor = vendorIdentityOf(order);
+    const identities = await resolveVendorIdentities(vendor.vendorId || orderNumber, {
+      storeSlug: vendor.storeSlug || undefined,
+    });
+    const vendorId = String(
+      identities.ids.find((id) => id && String(id) !== String(order.id || '')) || vendor.vendorId || identities.ids[0] || '',
+    ).trim();
+    const storeSlug = String(identities.slugs[0] || vendor.storeSlug || '').trim().toLowerCase();
+    const orderKey = `${String(vendorId || storeSlug || orderNumber).toLowerCase()}::${orderNumber.toLowerCase()}`;
+
+    if (!vendorId && !storeSlug) {
+      return { ok: false, status: 'skipped', orderNumber, reason: 'The order names no store.' };
+    }
+
+    /*
+     * THE AMOUNT — this store's share, never the whole cross-store basket.
+     *
+     * A split basket's master carries every seller's goods and its child rows
+     * carry each store's own payable, so the payable is resolved exactly the
+     * way the wallet-read reconciler resolves it. Then the configured
+     * commission is applied when the order records none, so the merchant is
+     * never paid the platform fee.
+     */
+    const isMaster = order.order_type === 'master' ||
+      (Array.isArray(order.child_order_ids) && order.child_order_ids.length > 0) ||
+      (Array.isArray(order.childOrderIds) && order.childOrderIds.length > 0);
+    let share: { gross: number; commission: number; payable: number } | null = null;
+    if (isMaster) {
+      share = storeShareOfMasterOrder(order, identities);
+      if (!share) {
+        const child = await shareFromChildOrder(orderDbHandle, order, identities, orderNumber).catch(() => null);
+        share = child?.share || null;
+      }
+    }
+    const gross = round2(Math.max(0, share ? share.gross : toNum(
+      order.totalBDT ?? order.total_price ?? order.total_bdt ?? order.cod_amount ?? order.total, 0,
+    )));
+    let commission = round2(Math.max(0, toNum(share ? share.commission : (order.commission_bdt ?? order.commissionBdt), 0)));
+    let netAmount = round2(Math.max(0, share ? share.payable : toNum(
+      order.vendor_net_payable_bdt ?? order.vendorNetPayableBdt, gross - commission,
+    )));
+    if (netAmount > 0 && commission <= 0) {
+      const resolved = await resolveCommission(
+        { storeId: vendorId, slug: storeSlug || undefined, name: identities.name },
+        netAmount,
+      ).catch(() => null);
+      const percent = Math.min(100, Math.max(0, toNum(resolved?.rate_percent, 0)));
+      const computed = round2(netAmount * (percent / 100));
+      if (computed > 0 && computed < netAmount) {
+        commission = computed;
+        netAmount = round2(netAmount - commission);
+      } else if (computed >= netAmount) {
+        return { ok: false, status: 'skipped', orderNumber, vendorId, storeSlug, reason: 'commission_covers_payable' };
+      }
+    }
+    netAmount = Number(netAmount.toFixed(2));
+    if (netAmount <= 0) {
+      return { ok: false, status: 'skipped', orderNumber, vendorId, storeSlug, reason: 'zero_payable' };
+    }
+
+    /*
+     * CLAIM — exactly once, across every cluster.
+     *
+     * The guarded update (`$nor wallet_credited`) can only succeed once, so two
+     * simultaneous callers cannot both credit; and it is attempted on every
+     * cluster, so an order whose row is on the other database is still claimed
+     * (trying only the shared pool is what silently skipped new orders).
+     */
+    const claimCandidate = (db: any) => db.collection('orders').updateOne(
+      {
+        $and: [
+          { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
+          { $nor: [{ wallet_credited: true }, { wallet_credited: 'true' }] },
+        ],
+      },
+      { $set: { wallet_credited: true, wallet_credited_at: new Date(), updated_at: new Date() } },
+    ).catch(() => null);
+
+    const own = await claimCandidate(orderDbHandle);
+    // A database that does not hold this order answers matchedCount 0 — keep
+    // looking so the claim is never "lost" to the wrong cluster.
+    let claimed = Boolean(own && own.modifiedCount > 0);
+    let alreadySettled = Boolean(own && own.matchedCount > 0 && own.modifiedCount === 0);
+    for (const db of handles) {
+      if (claimed || alreadySettled) break;
+      if (db === orderDbHandle) continue;
+      const res = await claimCandidate(db);
+      if (!res) continue;
+      if (res.modifiedCount > 0) claimed = true;
+      else if (res.matchedCount > 0) alreadySettled = true;
+    }
+
+    if (!claimed && alreadySettled) {
+      return { ok: true, status: 'already', orderNumber, vendorId, storeSlug, amount: 0, orderKey };
+    }
+
+    const wallet = await creditVendorWallet(
+      {
+        vendorId: vendorId || storeSlug,
+        ...(storeSlug ? { storeSlug } : {}),
+        ...(identities.name || vendor.vendorName ? { vendorName: identities.name || vendor.vendorName } : {}),
+      },
+      { available: netAmount, gross, commission, courierFee: 0, orderNumber },
+      orderDbHandle,
+    );
+
+    if (!wallet) {
+      // The claim must be released, or the order could never be credited again.
+      for (const db of handles) {
+        await db.collection('orders').updateOne(
+          { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
+          { $set: { wallet_credited: false, updated_at: new Date() } },
+        ).catch(() => undefined);
+      }
+      return { ok: false, status: 'error', orderNumber, vendorId, storeSlug, amount: netAmount, orderKey, reason: 'credit_failed' };
+    }
+
+    const stamp = {
+      wallet_credited: true,
+      wallet_credited_at: new Date(),
+      wallet_credited_amount_bdt: netAmount,
+      vendor_net_payable_bdt: netAmount,
+      updated_at: new Date(),
+    };
+    for (const db of handles) {
+      await db.collection('orders').updateMany(
+        { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
+        { $set: stamp },
+      ).catch(() => undefined);
+    }
+
+    console.log('[Wallet] order credited', {
+      orderNumber, orderKey, vendorId, storeSlug, gross, commission, amount: netAmount,
+      available_bdt: toNum(wallet?.available_bdt, 0),
+    });
+
+    return { ok: true, status: 'credited', orderNumber, vendorId, storeSlug, amount: netAmount, orderKey, wallet };
+  } catch (err: any) {
+    console.warn('[Wallet] creditOrderToVendorWallet warning:', err?.message || err);
+    return { ok: false, status: 'error', orderNumber, reason: err?.message || 'Wallet credit failed.' };
+  }
+}
+
+/**
  * BRING A VENDOR'S WALLET IN LINE WITH THE ORDERS ALREADY MARKED PAID.
  *
  * The wallet was credited at the moment a payment was approved. Any approval
@@ -1222,6 +1442,15 @@ export async function reconcileVendorWalletWithPaidOrders(
   paidMatchedOrders?: number;
   /** Per-database order counts, so an empty cluster is obvious. */
   dbOrderCounts?: { db: string; orders: number }[];
+  /**
+   * Sum of every CURRENT Paid order's payable for this store — settled or not.
+   *
+   * `available_bdt` is a running total that only grows (`$inc`), so an order
+   * that was credited and then DELETED leaves its money behind forever. The
+   * wallet read compares this figure with `lifetime_credit_bdt` to spot that
+   * phantom credit and correct it.
+   */
+  totalExpectedPayable?: number;
 }> {
   const result = { ok: false, scanned: 0, creditedCount: 0, creditedBDT: 0, totalExpectedPayable: 0, error: undefined as string | undefined };
   // Why scanned orders were skipped — diagnostic only, no secrets.
@@ -1300,8 +1529,21 @@ export async function reconcileVendorWalletWithPaidOrders(
       { isPaid: true }, { is_paid: true },
       // An approval writes `payment_verified_at`; treat that as proof of payment.
       { payment_verified_at: { $exists: true, $nin: [null, ''] } },
+      /*
+       * COMPLETED COUNTS AS PAID.
+       *
+       * The dashboard's status dropdown can move an order straight to
+       * `Completed` (a COD parcel delivered and collected, a manually settled
+       * prepaid order). Such a row is paid money by every screen's definition,
+       * but it carries no `payment_status` change — so it was never scanned and
+       * never credited, which is one half of "a Paid/Completed order left the
+       * wallet untouched".
+       */
+      { status: /^completed$/i }, { order_status: /^completed$/i },
     ];
     // Set explicitly as `true` by the approval flow — proof the money was released.
+    // These rows are already credited, so they are scanned only to be summed into
+    // `totalExpectedPayable` (see `already_credited` below), never re-credited.
     paidClauses.push({ wallet_credited: true }, { wallet_credited: 'true' });
 
     const limit = Math.min(500, Math.max(1, Math.floor(toNum(opts.limit, 200))));
@@ -1611,16 +1853,36 @@ export async function reconcileVendorWalletWithPaidOrders(
         const creditedFlag = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
         const recordedAmount = toNum(orderDoc.wallet_credited_amount_bdt, 0);
         if (creditedFlag && recordedAmount > 0) {
-          // Order already credited — trust the recorded amount as authoritative
-          // payable to avoid double-crediting from commission/rounding differences.
+          /*
+           * A RECORDED AMOUNT EQUAL TO THE PAYABLE MEANS SETTLED — but only when
+           * it really equals it.
+           *
+           * This branch used to OVERWRITE `payable` with the recorded amount, so
+           * the gap was ALWAYS zero: an order credited at the wrong (lower) figure
+           * was "settled" forever, and the real shortfall could never be topped up.
+           * The recorded amount is now only an extra source of `credited`, so the
+           * gap below stays honest.
+           */
           credited = Math.max(credited, recordedAmount);
-          payable = recordedAmount; // authoritative: gap will be 0
         } else if (creditedFlag) {
+          // A bare flag with no amount: a non-master order was credited in full.
           credited = Math.max(credited, isMaster ? 0 : payable);
         }
 
         const gap = round2(payable - credited);
-        if (gap <= 0.004) { bump('already_settled'); continue; } // already settled — nothing to do
+        if (gap <= 0.004) {
+          /*
+           * SETTLED — say WHY, and count the money this order already represents.
+           *
+           * "already_settled" alone made a diagnostics read look like the new
+           * order was ignored. The reason now distinguishes the three cases, and
+           * the payable is still added to `totalExpectedPayable` (it is owed and
+           * already paid), so the wallet-read check below can tell a genuine
+           * balance from a phantom one.
+           */
+          bump(creditedFlag || credited > 0 ? 'already_credited' : 'already_settled');
+          continue;
+        }
 
         // Credited on the SAME cluster the order was read from (see
         // `creditVendorWallet`), so the real wallet is the one that grows.
@@ -1862,7 +2124,20 @@ export async function getVendorWallet(
         lifetime_paid_bdt: round2(toNum(best.lifetime_paid_bdt, 0)),
         pending_payout_bdt: round2(toNum(best.pending_payout_bdt, 0)),
       };
-      diag.reason = diag.creditedTotal > 0 ? 'wallet_found_and_credited' : 'wallet_found_no_new_credit';
+      diag.reason = diag.creditedTotal > 0
+        ? 'wallet_found_and_credited'
+        : /*
+           * NAME WHAT ACTUALLY HAPPENED instead of a blanket "no new credit".
+           *
+           * `wallet_found_no_new_credit` was reported even when every Paid order
+           * of the store had simply been credited on its own path already (the
+           * normal steady state) AND when nothing at all was creditable — two
+           * completely different situations. The skipped-order tally decides:
+           * any settled/credited order means the wallet is in sync.
+           */
+          (diag.skippedOrders.already_credited || diag.skippedOrders.already_settled)
+            ? 'wallet_in_sync_all_paid_orders_already_credited'
+            : 'wallet_found_nothing_creditable';
 
       /*
        * REMOVE PHANTOM CREDITS FROM DELETED ORDERS.

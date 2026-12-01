@@ -291,6 +291,16 @@ import {
   updatePayoutRequest,
   PAYOUT_RULES,
 } from './codLedger.js';
+
+/**
+ * MongoDB collection that stores a vendor's withdrawal requests.
+ *
+ * Mirrors `PAYOUT_REQUESTS_COLLECTION` in lib/codLedger.ts — the payout alert
+ * routes below record the Telegram `message_id` on the SAME document (so a
+ * reply to the alert can be matched back to its request) and that collection
+ * name must be identical here.
+ */
+const PAYOUT_REQUESTS_COLLECTION = 'payout_requests';
 import { sanitizeImagePayload, formatBytes, approximateSize, MAX_PAYLOAD_BYTES } from './imagePayload.js';
 import { PLACEHOLDER_IMAGE } from '../src/utils/imageFallback.js';
 // Central email transport (Resend first, SMTP/Nodemailer fallback). Every
@@ -21776,14 +21786,29 @@ function toValidDate(value: unknown, fallback: Date = new Date()): Date {
 async function claimOrderWalletCredit(
   orderDoc: Record<string, any> | null | undefined,
   fallbackId: string,
+  dbHint?: any,
 ): Promise<boolean> {
   if (!orderDoc) return false;
   const alreadyCredited = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
   if (alreadyCredited) return false;
 
   try {
-    const db = await getMongoDb(ORDERS_DB_NAME);
-    if (!db) return true;
+    /*
+     * CLAIM ON THE CLUSTER THAT HOLDS THIS ORDER.
+     *
+     * `getMongoDb()` is the shared/failover pool: on this deployment it can be
+     * pinned to the OTHER cluster (the empty one), so the conditional update
+     * matched 0 rows there, `modifiedCount` was 0, and the caller concluded
+     * "someone else already credited it" — a Paid order was never credited
+     * anywhere. When the caller knows the database the order was read from,
+     * that database is claimed FIRST and only then the shared pool.
+     */
+    const candidateDbs: any[] = [];
+    if (dbHint && typeof dbHint.collection === 'function') candidateDbs.push(dbHint);
+    const sharedDb = await getMongoDb(ORDERS_DB_NAME).catch(() => null);
+    if (sharedDb && !candidateDbs.includes(sharedDb)) candidateDbs.push(sharedDb);
+    if (!candidateDbs.length) return true;
+
     const docId = orderDoc._id;
     const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || fallbackId || '').replace(/^#/, '').trim();
     // Identify the ONE row being settled. `_id` when present (the update target),
@@ -21795,24 +21820,32 @@ async function claimOrderWalletCredit(
         : null;
     if (!filter) return true;
 
-    const claimed = await db.collection(ORDERS_COLLECTION).updateOne(
-      {
-        ...filter,
-        // Only claim a row that is not already settled.
-        $nor: [{ wallet_credited: true }, { wallet_credited: 'true' }],
-      },
-      {
-        $set: {
-          wallet_credited: true,
-          wallet_credited_at: new Date(),
-          updated_at: new Date(),
+    for (const db of candidateDbs) {
+      const claimed = await db.collection(ORDERS_COLLECTION).updateOne(
+        {
+          ...filter,
+          // Only claim a row that is not already settled.
+          $nor: [{ wallet_credited: true }, { wallet_credited: 'true' }],
         },
-      },
-    ).catch(() => null);
+        {
+          $set: {
+            wallet_credited: true,
+            wallet_credited_at: new Date(),
+            updated_at: new Date(),
+          },
+        },
+      ).catch(() => null);
 
-    // A row already flagged is NOT ours to credit; a successful claim is.
-    if (!claimed) return true; // DB error — leave it to the reconciler, never block the response
-    return claimed.modifiedCount > 0;
+      // A database that cannot be written is not our answer — try the next one.
+      if (!claimed) continue;
+      if (claimed.modifiedCount > 0) return true;
+      // Answering here proves the row is already settled (on this cluster).
+      if (claimed.matchedCount > 0) return false;
+      // matchedCount === 0 → the order is not in this cluster; keep looking.
+    }
+
+    // No handle found the row: leave it to the wallet-read reconciler.
+    return true;
   } catch (err: any) {
     console.warn('[Server] wallet credit claim warning:', err?.message || err);
     return true;
@@ -25918,7 +25951,7 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
             '',
             `🏪 Store: <b>${escapeHtmlForTelegram(reqDoc.vendor_name || 'Unknown Store')}</b>`,
             `🔗 Slug: <code>${escapeHtmlForTelegram(String(reqDoc.store_slug || '—'))}</code>`,
-            `💰 Amount: <b>৳${toNum(reqDoc.amount_bdt, 0).toFixed(2)}</b>`,
+            `💰 Amount: <b>৳${Math.round(toNumeric(reqDoc.amount_bdt, 0) * 100) / 100}</b>`,
             `🏧 Method: <b>${escapeHtmlForTelegram(reqDoc.method || '—')}</b>`,
             `🆔 Request ID: <code>${escapeHtmlForTelegram(reqDoc.request_number || '')}</code>`,
             `👤 Vendor ID: <code>${escapeHtmlForTelegram(String(reqDoc.vendor_id || '—'))}</code>`,
@@ -29374,7 +29407,7 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
               '✅ <b>Payout APPROVED</b>',
               '',
               `🆔 Request ID: <code>${escapeHtmlForTelegram(paid.request_number || '')}</code>`,
-              `💰 Amount: <b>৳${toNum(paid.amount_bdt, 0).toFixed(2)}</b>`,
+              `💰 Amount: <b>৳${Math.round(toNumeric(paid.amount_bdt, 0) * 100) / 100}</b>`,
               `🏧 Method: <b>${escapeHtmlForTelegram(paid.method || '—')}</b>`,
               `🔐 Txn ID: <code>${escapeHtmlForTelegram(txnId)}</code>`,
               `📅 ${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`,

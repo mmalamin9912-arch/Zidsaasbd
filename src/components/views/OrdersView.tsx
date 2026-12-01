@@ -71,8 +71,7 @@ import {
   Shield,
   RotateCcw,
   Trash2,
-  AlertTriangle,
-  RefreshCw
+  AlertTriangle
 } from 'lucide-react';
 
 // Convert File to base64 string
