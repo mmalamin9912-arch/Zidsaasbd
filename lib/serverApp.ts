@@ -13556,12 +13556,53 @@ const handleSslcommerzIpn = async (req: any, res: any) => {
     // ── 4. Settle. `updateOrderFields` is the same path the dashboard uses, so
     //      the badge and the read model stay consistent.
     const paymentRef = verified.gatewayRef || valId;
-    await updateOrderFields(orderRef, {
+    const updateResult = await updateOrderFields(orderRef, {
       payment_status: 'Paid',
       paymentStatus: 'Paid',
       transaction_id: paymentRef,
       payment_method: 'SSLCommerz',
     }, { store_slug: storeRef });
+
+    // ── Wallet credit: a Paid order must fund the vendor wallet, same as the
+    //      dashboard PATCH / approval path. Claim first (atomic), then credit.
+    if (updateResult.ok && updateResult.order) {
+      const orderDoc = updateResult.order;
+      const effectivePayment = canonicalPaymentStatus(
+        orderDoc.payment_status ?? orderDoc.paymentStatus ?? 'Paid',
+      );
+      const walletClaimed = await claimOrderWalletCredit(orderDoc, orderRef);
+      if (walletClaimed && effectivePayment === 'Paid') {
+        const vendorId = String(orderDoc.vendor_id || orderDoc.vendorId || orderDoc.store_id || orderDoc.storeId || orderDoc.merchant_id || orderDoc.merchantId || orderDoc.store_slug || orderDoc.storeSlug || '').trim();
+        const storeSlug = String(orderDoc.store_slug || orderDoc.storeSlug || '').trim().toLowerCase();
+        const vendorName = String(orderDoc.vendor_name || orderDoc.vendorName || orderDoc.store_name || orderDoc.storeName || '').trim();
+        const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || orderRef).replace(/^#/, '').trim();
+        const totalBDT = toNumeric(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ?? orderDoc.total, 0);
+        const commissionBDT = toNumeric(orderDoc.commission_bdt ?? orderDoc.commissionBdt ?? 0, 0);
+        const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
+        if (vendorId && netAmount > 0) {
+          const walletCreditResult = await creditVendorWallet(
+            { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
+            { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
+          ).catch(() => null);
+          if (walletCreditResult) {
+            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+              db.collection(ORDERS_COLLECTION).updateOne(
+                { _id: orderDoc._id },
+                { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+              ).catch(() => undefined)
+            ).catch(() => undefined);
+          } else {
+            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+              db.collection(ORDERS_COLLECTION).updateOne(
+                { _id: orderDoc._id },
+                { $set: { wallet_credited: false, updated_at: new Date() } }
+              ).catch(() => undefined)
+            ).catch(() => undefined);
+            console.warn('[Server] SSLCommerz wallet credit failed for order', { orderNumber, vendorId, netAmount });
+          }
+        }
+      }
+    }
 
     console.log(`[Gateway] SSLCommerz PAID order=${orderRef} amount=${verified.amount} ref=${paymentRef}`);
     return res.status(200).json({ ok: true, settled: true, status: verified.status, orderRef, transactionId: paymentRef });
@@ -13597,12 +13638,55 @@ const handleSslcommerzReturn = (outcome: 'success' | 'fail' | 'cancel') => async
       if (nonceOk) {
         const verified = await validateSslcommerz({ credentials: resolved.credentials, valId: String(body.val_id || '') });
         if (verified.ok && amountsMatch(body.amount, verified.amount)) {
-          await updateOrderFields(orderRef, {
+          const paymentRef = verified.gatewayRef || String(body.val_id || '');
+          const updateResult = await updateOrderFields(orderRef, {
             payment_status: 'Paid',
             paymentStatus: 'Paid',
-            transaction_id: verified.gatewayRef || String(body.val_id || ''),
+            transaction_id: paymentRef,
             payment_method: 'SSLCommerz',
           }, { store_slug: storeRef });
+
+          // ── Wallet credit: a Paid order must fund the vendor wallet, same as the
+          //      dashboard PATCH / approval path. Claim first (atomic), then credit.
+          if (updateResult.ok && updateResult.order) {
+            const orderDoc = updateResult.order;
+            const effectivePayment = canonicalPaymentStatus(
+              orderDoc.payment_status ?? orderDoc.paymentStatus ?? 'Paid',
+            );
+            const walletClaimed = await claimOrderWalletCredit(orderDoc, orderRef);
+            if (walletClaimed && effectivePayment === 'Paid') {
+              const vendorId = String(orderDoc.vendor_id || orderDoc.vendorId || orderDoc.store_id || orderDoc.storeId || orderDoc.merchant_id || orderDoc.merchantId || orderDoc.store_slug || orderDoc.storeSlug || '').trim();
+              const storeSlug = String(orderDoc.store_slug || orderDoc.storeSlug || '').trim().toLowerCase();
+              const vendorName = String(orderDoc.vendor_name || orderDoc.vendorName || orderDoc.store_name || orderDoc.storeName || '').trim();
+              const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || orderRef).replace(/^#/, '').trim();
+              const totalBDT = toNumeric(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ?? orderDoc.total, 0);
+              const commissionBDT = toNumeric(orderDoc.commission_bdt ?? orderDoc.commissionBdt ?? 0, 0);
+              const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
+              if (vendorId && netAmount > 0) {
+                const walletCreditResult = await creditVendorWallet(
+                  { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
+                  { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
+                ).catch(() => null);
+                if (walletCreditResult) {
+                  await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+                    db.collection(ORDERS_COLLECTION).updateOne(
+                      { _id: orderDoc._id },
+                      { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                    ).catch(() => undefined)
+                  ).catch(() => undefined);
+                } else {
+                  await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+                    db.collection(ORDERS_COLLECTION).updateOne(
+                      { _id: orderDoc._id },
+                      { $set: { wallet_credited: false, updated_at: new Date() } }
+                    ).catch(() => undefined)
+                  ).catch(() => undefined);
+                  console.warn('[Server] SSLCommerz return wallet credit failed for order', { orderNumber, vendorId, netAmount });
+                }
+              }
+            }
+          }
+
           settled = true;
         } else {
           console.warn(`[Gateway] SSLCommerz return not settled for ${orderRef}: ${verified.message}`);
@@ -13646,12 +13730,53 @@ app.post('/api/payment/shurjopay/callback', async (req: any, res: any) => {
       const resolved = await resolveGatewayCredentials(storeRef);
       const verified = await verifyShurjopay({ credentials: resolved.credentials, orderId: orderRef });
       if (verified.ok && amountsMatch(body.amount, verified.amount)) {
-        await updateOrderFields(orderRef, {
+        const updateResult = await updateOrderFields(orderRef, {
           payment_status: 'Paid',
           paymentStatus: 'Paid',
           transaction_id: verified.gatewayRef || orderRef,
           payment_method: 'Shurjopay',
         }, { store_slug: storeRef });
+
+        // ── Wallet credit: a Paid order must fund the vendor wallet, same as the
+        //      dashboard PATCH / approval path. Claim first (atomic), then credit.
+        if (updateResult.ok && updateResult.order) {
+          const orderDoc = updateResult.order;
+          const effectivePayment = canonicalPaymentStatus(
+            orderDoc.payment_status ?? orderDoc.paymentStatus ?? 'Paid',
+          );
+          const walletClaimed = await claimOrderWalletCredit(orderDoc, orderRef);
+          if (walletClaimed && effectivePayment === 'Paid') {
+            const vendorId = String(orderDoc.vendor_id || orderDoc.vendorId || orderDoc.store_id || orderDoc.storeId || orderDoc.merchant_id || orderDoc.merchantId || orderDoc.store_slug || orderDoc.storeSlug || '').trim();
+            const storeSlug = String(orderDoc.store_slug || orderDoc.storeSlug || '').trim().toLowerCase();
+            const vendorName = String(orderDoc.vendor_name || orderDoc.vendorName || orderDoc.store_name || orderDoc.storeName || '').trim();
+            const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || orderRef).replace(/^#/, '').trim();
+            const totalBDT = toNumeric(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ?? orderDoc.total, 0);
+            const commissionBDT = toNumeric(orderDoc.commission_bdt ?? orderDoc.commissionBdt ?? 0, 0);
+            const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
+            if (vendorId && netAmount > 0) {
+              const walletCreditResult = await creditVendorWallet(
+                { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
+                { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
+              ).catch(() => null);
+              if (walletCreditResult) {
+                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+                  db.collection(ORDERS_COLLECTION).updateOne(
+                    { _id: orderDoc._id },
+                    { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                  ).catch(() => undefined)
+                ).catch(() => undefined);
+              } else {
+                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+                  db.collection(ORDERS_COLLECTION).updateOne(
+                    { _id: orderDoc._id },
+                    { $set: { wallet_credited: false, updated_at: new Date() } }
+                  ).catch(() => undefined)
+                ).catch(() => undefined);
+                console.warn('[Server] Shurjopay wallet credit failed for order', { orderNumber, vendorId, netAmount });
+              }
+            }
+          }
+        }
         settled = true;
       } else {
         console.warn(`[Gateway] Shurjopay callback not settled for ${orderRef}: ${verified.message}`);
@@ -25029,6 +25154,46 @@ app.post('/api/orders', async (req, res) => {
       rememberRecentOrders(allDocsToPersist);
       if (persisted) {
         inserted.push(...allDocsToPersist);
+
+        // ── Wallet credit: if the order is created as Paid (prepaid/online payment),
+        //      fund the vendor wallet immediately, same as gateway callbacks.
+        const masterPaymentStatus = canonicalPaymentStatus(
+          masterRecord.payment_status ?? masterRecord.paymentStatus ?? 'Unpaid',
+        );
+        if (masterPaymentStatus === 'Paid') {
+          const walletClaimed = await claimOrderWalletCredit(masterRecord, masterRecord.id || masterRecord.order_number || '');
+          if (walletClaimed) {
+            const vendorId = String(masterRecord.vendor_id || masterRecord.vendorId || masterRecord.store_id || masterRecord.storeId || masterRecord.merchant_id || masterRecord.merchantId || masterRecord.store_slug || masterRecord.storeSlug || '').trim();
+            const storeSlug = String(masterRecord.store_slug || masterRecord.storeSlug || '').trim().toLowerCase();
+            const vendorName = String(masterRecord.vendor_name || masterRecord.vendorName || masterRecord.store_name || masterRecord.storeName || '').trim();
+            const orderNumber = String(masterRecord.order_number || masterRecord.orderNumber || masterRecord.id || '').replace(/^#/, '').trim();
+            const totalBDT = toNumeric(masterRecord.totalBDT ?? masterRecord.total_price ?? masterRecord.total_bdt ?? masterRecord.total, 0);
+            const commissionBDT = toNumeric(masterRecord.commission_bdt ?? masterRecord.commissionBdt ?? 0, 0);
+            const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
+            if (vendorId && netAmount > 0) {
+              const walletCreditResult = await creditVendorWallet(
+                { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
+                { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
+              ).catch(() => null);
+              if (walletCreditResult) {
+                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+                  db.collection(ORDERS_COLLECTION).updateOne(
+                    { $or: [{ id: masterRecord.id }, { order_number: masterRecord.order_number }] },
+                    { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
+                  ).catch(() => undefined)
+                ).catch(() => undefined);
+              } else {
+                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
+                  db.collection(ORDERS_COLLECTION).updateOne(
+                    { $or: [{ id: masterRecord.id }, { order_number: masterRecord.order_number }] },
+                    { $set: { wallet_credited: false, updated_at: new Date() } }
+                  ).catch(() => undefined)
+                ).catch(() => undefined);
+                console.warn('[Server] POST /api/orders wallet credit failed for order', { orderNumber, vendorId, netAmount });
+              }
+            }
+          }
+        }
 
         /*
          * MIRROR TO SUPABASE — from the server, with the service-role key.
