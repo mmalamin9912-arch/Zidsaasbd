@@ -129,6 +129,17 @@ function toPlain(doc: any): any {
   return out;
 }
 
+/** A Mongo `ObjectId` for a 24-hex string, else null (never throws). */
+function safeObjectId(value: unknown): any {
+  const text = String(value ?? '').trim();
+  if (!/^[0-9a-f]{24}$/i.test(text)) return null;
+  try {
+    return new mongoose.Types.ObjectId(text);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The order's message status, from EVERY column that can carry it.
  *
@@ -2982,6 +2993,11 @@ export interface PayoutRequestInput {
   bankName?: string;
   notes?: string;
   requestedBy?: string;
+  /** Fallbacks used only when the `stores` row does not carry them. */
+  storeName?: string;
+  vendorName?: string;
+  vendorContact?: string;
+  vendorEmail?: string;
 }
 
 /**
@@ -3039,11 +3055,42 @@ export async function createPayoutRequest(input: PayoutRequestInput): Promise<{
       };
     }
 
+    /*
+     * WHO IS ASKING, IN FULL — the admin alert (email/Telegram) must carry the
+     * store and a way to reach the vendor. The wallet has the name/id; the
+     * `stores` row adds the slug, the owner/merchant name, the email and the
+     * phone. Missing values are simply left null (the alert says "—").
+     */
+    const storeRow: any = await db.collection('stores').findOne({
+      $or: [
+        { id: vendorId }, { store_id: vendorId }, { _id: safeObjectId(vendorId) },
+        ...(ref.slug ? [{ store_slug: ref.slug }, { storeSlug: ref.slug }] : []),
+      ].filter((clause: any) => clause._id !== null),
+    }).catch(() => null);
+    const storeName = String(
+      storeRow?.store_name || storeRow?.storeName || storeRow?.name ||
+      wallet.vendor_name || input.storeName || '',
+    ).trim();
+    const vendorName = String(
+      storeRow?.owner_name || storeRow?.ownerName || storeRow?.merchant_name ||
+      storeRow?.vendor_name || input.vendorName || storeName || '',
+    ).trim();
+    const vendorContact = String(
+      input.vendorContact || storeRow?.phone || storeRow?.owner_phone || storeRow?.merchant_phone ||
+      storeRow?.contact_number || '',
+    ).trim();
+    const vendorEmail = String(
+      storeRow?.email || storeRow?.merchant_email || storeRow?.owner_email || input.vendorEmail || '',
+    ).trim().toLowerCase();
+
     const requestDoc: Record<string, any> = {
       request_number: `PR-${Date.now().toString(36).toUpperCase()}`,
       vendor_id: vendorId,
-      store_slug: ref.slug || wallet.store_slug || null,
-      vendor_name: wallet.vendor_name || null,
+      store_slug: ref.slug || storeRow?.store_slug || storeRow?.storeSlug || wallet.store_slug || null,
+      store_name: storeName || null,
+      vendor_name: vendorName || null,
+      vendor_contact: vendorContact || null,
+      vendor_email: vendorEmail || null,
       amount_bdt: amount,
       status: 'pending',
       requires_review: amount >= PAYOUT_RULES.reviewThresholdBDT,
@@ -3056,10 +3103,13 @@ export async function createPayoutRequest(input: PayoutRequestInput): Promise<{
       requested_at: new Date(),
       processed_at: null,
       payout_reference: null,
+      transaction_id: null,
       created_at: new Date(),
       updated_at: new Date(),
     };
     const res = await db.collection(PAYOUT_REQUESTS_COLLECTION).insertOne(requestDoc);
+    // The hold was just debited with `$inc`; round the stored figures back.
+    await normalizeWalletMoney(db, or).catch(() => undefined);
 
     return {
       ok: true,
@@ -3069,6 +3119,31 @@ export async function createPayoutRequest(input: PayoutRequestInput): Promise<{
   } catch (err: any) {
     console.warn('[COD] createPayoutRequest warning:', err?.message || err);
     return { ok: false, error: err?.message || 'The payout request could not be created.' };
+  }
+}
+
+/**
+ * KEEP A WALLET'S MONEY COLUMNS AT 2 DECIMALS.
+ *
+ * `$inc` on floats accumulates binary noise (`pending_payout_bdt:
+ * 599.9999999999`). After a paid/rejected move the stored figures are rounded
+ * with `Math.round(v * 100) / 100`, so `Pending Payouts` + `Paid Out` always add
+ * up to the credit exactly. Never throws.
+ */
+async function normalizeWalletMoney(db: any, or: Record<string, any>[]): Promise<void> {
+  const wallet = await db.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
+  if (!wallet) return;
+  const fields = ['available_bdt', 'pending_payout_bdt', 'lifetime_paid_bdt', 'withdrawn_bdt', 'lifetime_credit_bdt'];
+  const clean: Record<string, number> = {};
+  for (const field of fields) {
+    if (typeof wallet[field] !== 'number') continue;
+    const rounded = Math.round(wallet[field] * 100) / 100;
+    if (rounded !== wallet[field]) clean[field] = rounded;
+  }
+  if (Object.keys(clean).length) {
+    await db.collection(VENDOR_WALLETS_COLLECTION)
+      .updateOne({ _id: wallet._id }, { $set: clean })
+      .catch(() => undefined);
   }
 }
 
@@ -3113,12 +3188,19 @@ export async function listPayoutRequests(query: {
  * Approve / pay / reject a payout request.
  *
  * Lifecycle:
- *   pending   → approved | rejected
+ *   pending   → approved | paid | rejected
  *   approved  → paid | rejected
  *   rejected  → (money returned to `available_bdt`)
  *
- * `paid` moves money OUT of `pending_payout_bdt` and into `lifetime_paid_bdt`.
+ * `paid` moves money OUT of `pending_payout_bdt` and into `lifetime_paid_bdt`
+ * in ONE atomic update, so `Pending Payouts` and `Paid Out` can never both show
+ * the amount (double count) or neither show it. The movement is guarded on the
+ * PREVIOUS status (`status: { $ne: 'paid' }`), so a double click, a retried
+ * request or a second admin tab cannot pay the same request twice.
+ *
  * `rejected` returns the held amount to the vendor's available balance.
+ *
+ * Every figure is rounded to 2 decimals (`Math.round(v * 100) / 100`).
  */
 export async function updatePayoutRequest(
   requestId: string,
@@ -3128,7 +3210,9 @@ export async function updatePayoutRequest(
     const db = await getMongoDb(DB_NAME);
     if (!db) return { ok: false, error: 'The database is unavailable.' };
     const allowed = ['pending', 'approved', 'paid', 'rejected', 'cancelled'];
-    const status = allowed.includes(patch.status) ? patch.status : '';
+    const status = allowed.includes(String(patch.status || '').trim().toLowerCase())
+      ? String(patch.status).trim().toLowerCase()
+      : '';
     if (!status) return { ok: false, error: `status must be one of: ${allowed.join(', ')}` };
 
     const filter = mongoose.Types.ObjectId.isValid(String(requestId))
@@ -3138,30 +3222,90 @@ export async function updatePayoutRequest(
     const current: any = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne(filter).catch(() => null);
     if (!current) return { ok: false, error: 'Payout request not found.' };
 
-    const amount = toNum(current.amount_bdt, 0);
+    const amount = Math.round(toNum(current.amount_bdt, 0) * 100) / 100;
+    const trxId = String(patch.payout_reference ?? '').trim();
+    // A PAID payout must name the transaction that delivered the money.
+    if (status === 'paid' && !trxId && !current.payout_reference) {
+      return { ok: false, error: 'Enter the payout Transaction ID (TrxID) before marking this request Paid.' };
+    }
     const or = [
       { vendor_id: current.vendor_id },
       ...(current.store_slug ? [{ store_slug: current.store_slug }] : []),
     ];
 
-    // Money movement per transition.
+    // Money movement per transition — atomically and only ONCE.
     if (status === 'paid' && current.status !== 'paid') {
+      /*
+       * CLAIM THE REQUEST FIRST. The conditional `updateOne` on the PREVIOUS
+       * status is what makes the move exactly once: only the request whose
+       * update actually matched reaches the wallet, so a double submit (two
+       * admins, a retried PATCH, a Telegram reply) can never debit
+       * `pending_payout_bdt` twice.
+       */
+      const claimed = await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+        { ...filter, status: { $ne: 'paid' } },
+        {
+          $set: {
+            status: 'paid',
+            ...(trxId ? { payout_reference: trxId, transaction_id: trxId } : {}),
+            ...(patch.notes ? { notes: String(patch.notes) } : {}),
+            ...(patch.processedBy ? { processed_by: String(patch.processedBy) } : {}),
+            processed_at: new Date(),
+            paid_at: new Date(),
+            updated_at: new Date(),
+          },
+        },
+      ).catch(() => null);
+      if (!claimed || claimed.modifiedCount === 0) {
+        const fresh = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne(filter).catch(() => null);
+        return fresh
+          ? { ok: true, request: toPlain(fresh) }
+          : { ok: false, error: 'The payout request could not be updated.' };
+      }
       await db.collection(VENDOR_WALLETS_COLLECTION).updateOne(
         { $or: or },
-        { $inc: { pending_payout_bdt: -amount, lifetime_paid_bdt: amount }, $set: { last_payout_at: new Date(), updated_at: new Date() } }
-      );
-    } else if ((status === 'rejected' || status === 'cancelled') && current.status !== 'rejected' && current.status !== 'cancelled') {
+        {
+          $inc: { pending_payout_bdt: -amount, lifetime_paid_bdt: amount },
+          $set: { last_payout_at: new Date(), last_payout_reference: trxId || null, updated_at: new Date() },
+        },
+      ).catch((err: any) => console.warn('[Payout] wallet paid-move warning:', err?.message || err));
+      await normalizeWalletMoney(db, or).catch(() => undefined);
+      const fresh = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne(filter).catch(() => null);
+      console.log('[Payout] request paid', { request: current.request_number, amount, trxId });
+      return { ok: true, request: toPlain(fresh) };
+    } else if ((status === 'rejected' || status === 'cancelled') && current.status !== 'rejected' && current.status !== 'cancelled' && current.status !== 'paid') {
       // Return the hold to the vendor.
-      await db.collection(VENDOR_WALLETS_COLLECTION).updateOne(
-        { $or: or },
-        { $inc: { pending_payout_bdt: -amount, available_bdt: amount, withdrawn_bdt: -amount }, $set: { updated_at: new Date() } }
-      );
+      const released = await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+        { ...filter, status: { $nin: ['rejected', 'cancelled', 'paid'] } },
+        {
+          $set: {
+            status,
+            ...(trxId ? { payout_reference: trxId } : {}),
+            ...(patch.notes ? { notes: String(patch.notes) } : {}),
+            ...(patch.processedBy ? { processed_by: String(patch.processedBy) } : {}),
+            processed_at: new Date(),
+            updated_at: new Date(),
+          },
+        },
+      ).catch(() => null);
+      if (released && released.modifiedCount > 0) {
+        await db.collection(VENDOR_WALLETS_COLLECTION).updateOne(
+          { $or: or },
+          {
+            $inc: { pending_payout_bdt: -amount, available_bdt: amount, withdrawn_bdt: -amount },
+            $set: { updated_at: new Date() },
+          },
+        ).catch(() => undefined);
+        await normalizeWalletMoney(db, or).catch(() => undefined);
+      }
+      const fresh = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne(filter).catch(() => null);
+      return { ok: true, request: toPlain(fresh) };
     }
 
     const set: Record<string, any> = {
       status,
       updated_at: new Date(),
-      ...(patch.payout_reference ? { payout_reference: String(patch.payout_reference) } : {}),
+      ...(trxId ? { payout_reference: trxId } : {}),
       ...(patch.notes ? { notes: String(patch.notes) } : {}),
       ...(patch.processedBy ? { processed_by: String(patch.processedBy) } : {}),
       ...(status !== 'pending' ? { processed_at: new Date() } : {}),

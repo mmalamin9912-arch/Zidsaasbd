@@ -412,6 +412,11 @@ export async function requestPayout(input: {
   accountNumber?: string;
   bankName?: string;
   notes?: string;
+  /** Extra detail for the admin alert (falls back to the stores row server-side). */
+  storeName?: string;
+  vendorName?: string;
+  vendorContact?: string;
+  vendorEmail?: string;
 }): Promise<{ ok: boolean; request?: PayoutRequest | null; wallet?: VendorWallet | null; error?: string }> {
   const result = await safeFetch<{ ok: boolean; request?: PayoutRequest | null; wallet?: VendorWallet | null; error?: string }>(
     '/api/marketplace/payout-requests',
@@ -427,6 +432,10 @@ export async function requestPayout(input: {
         account_number: input.accountNumber,
         bank_name: input.bankName,
         notes: input.notes,
+        store_name: input.storeName,
+        vendor_name: input.vendorName,
+        vendor_contact: input.vendorContact,
+        vendor_email: input.vendorEmail,
       }),
     },
     { ok: false },

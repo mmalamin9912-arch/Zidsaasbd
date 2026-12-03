@@ -10,6 +10,7 @@ import { fetchAuditLogs } from '../lib/platformConfigApi';
 import { saveBroadcastDetailed } from '../lib/supportCommsApi';
 import { MarketplaceStudioPanel } from './admin/MarketplaceStudioPanel';
 import { MasterCategoryPanel } from './admin/MasterCategoryPanel';
+import { PayoutRequestsPanel } from './admin/PayoutRequestsPanel';
 import {
   ShieldAlert,
   DollarSign,
@@ -1291,7 +1292,7 @@ export const SuperAdminPortalView: React.FC<SuperAdminPortalViewProps> = ({
   onUpdateRolePermissions
 }) => {
   const toast = useToast();
-  const [activeSubTab, setActiveSubTab] = useState<'analytics' | 'gateways' | 'approvals' | 'orders' | 'merchants' | 'settings' | 'announcements' | 'plans' | 'themes' | 'support' | 'addons' | 'security' | 'broadcast' | 'team' | 'marketplace' | 'taxonomy' | 'logistics' | 'courier_dispatch' | 'courier_orders'>('analytics');
+  const [activeSubTab, setActiveSubTab] = useState<'analytics' | 'gateways' | 'approvals' | 'orders' | 'payouts' | 'merchants' | 'settings' | 'announcements' | 'plans' | 'themes' | 'support' | 'addons' | 'security' | 'broadcast' | 'team' | 'marketplace' | 'taxonomy' | 'logistics' | 'courier_dispatch' | 'courier_orders'>('analytics');
   const [openCategory, setOpenCategory] = useState<string | null>(null);
 
   /*
@@ -3472,7 +3473,7 @@ if (m.storeSlug) {
           // Falls back to the in-memory merchant list before the request resolves.
           const totalMerchantAccounts = merchantCounts.all || allMerchants.length;
 
-          type SubTabKey = 'analytics' | 'gateways' | 'approvals' | 'orders' | 'merchants' | 'settings' | 'announcements' | 'plans' | 'themes' | 'support' | 'addons' | 'security' | 'broadcast' | 'team' | 'marketplace' | 'taxonomy' | 'logistics' | 'courier_dispatch' | 'courier_orders';
+          type SubTabKey = 'analytics' | 'gateways' | 'approvals' | 'orders' | 'payouts' | 'merchants' | 'settings' | 'announcements' | 'plans' | 'themes' | 'support' | 'addons' | 'security' | 'broadcast' | 'team' | 'marketplace' | 'taxonomy' | 'logistics' | 'courier_dispatch' | 'courier_orders';
 
           interface NavSubItem {
             id: SubTabKey;
@@ -3527,6 +3528,7 @@ if (m.storeSlug) {
               items: [
                 { id: 'marketplace', label: 'Marketplace Studio', icon: Store },
                 { id: 'orders', label: 'Order Payment Verification', icon: CreditCard },
+                { id: 'payouts', label: 'Payout Requests', icon: Send },
                 { id: 'taxonomy', label: 'Master Categories', icon: FolderTree },
                 { id: 'logistics', label: 'Logistics / Shipping Settings', icon: Truck },
                 { id: 'courier_dispatch', label: 'Courier Dispatch', icon: Truck, badgeColor: 'bg-emerald-500 text-white font-black' },
@@ -4217,6 +4219,9 @@ if (m.storeSlug) {
             </div>
           </div>
         )}
+
+        {/* 2c. VENDOR PAYOUT REQUESTS — TrxID + Accept / Mark as Paid */}
+        {activeSubTab === 'payouts' && <PayoutRequestsPanel />}
 
         {/* 2b. ORDER PAYMENT VERIFICATION — super admin queue */}
         {activeSubTab === 'orders' && (

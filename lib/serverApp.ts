@@ -19806,6 +19806,143 @@ async function sendAdminPaymentAlertEmail(args: {
   return sendEmail({ to: args.to, subject, text, html });
 }
 
+/* ────────────────────────────────────────────────────────────────────────────
+ * ADMIN PAYOUT ALERT — EMAIL + TELEGRAM
+ *
+ * A vendor's withdrawal request must reach the admin with EVERYTHING needed to
+ * pay it: which store (name, slug, id), who to reach (vendor name, phone,
+ * email), the payout method and the recipient bKash / bank number, the amount
+ * and the request reference. Without it the admin had to guess from a Telegram
+ * line, and a bKash request could not be paid at all.
+ *
+ * Both channels are fire-and-forget and independently guarded — a missing email
+ * provider never silences Telegram and vice versa.
+ * ──────────────────────────────────────────────────────────────────────────── */
+function payoutMoney(value: unknown): string {
+  const n = Number(value);
+  const safe = Number.isFinite(n) ? n : 0;
+  return (Math.round(safe * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/** Build the human-readable lines of one payout request (shared by both channels). */
+function payoutAlertLines(request: Record<string, any>): string[] {
+  const method = String(request.method || '—');
+  const account = [request.account_number, request.account_name, request.bank_name]
+    .filter(Boolean)
+    .join(' · ') || '—';
+  return [
+    `Store:        ${request.store_name || request.vendor_name || '—'}`,
+    `Store slug:   ${request.store_slug || '—'}`,
+    `Vendor ID:    ${request.vendor_id || '—'}`,
+    `Vendor:       ${request.vendor_name || '—'}`,
+    `Contact:      ${request.vendor_contact || '—'}${request.vendor_email ? ` / ${request.vendor_email}` : ''}`,
+    `Method:       ${method}`,
+    `Recipient:    ${account}`,
+    `Amount:       ৳${payoutMoney(request.amount_bdt)}`,
+    `Reference ID: ${request.request_number || '—'}`,
+  ];
+}
+
+/** Email the Super Admin the full payout-request details. Never throws. */
+async function sendAdminPayoutAlertEmail(to: string, request: Record<string, any>) {
+  const rows = payoutAlertLines(request);
+  const subject = `Payout request ${request.request_number || ''} — ৳${payoutMoney(request.amount_bdt)} (${request.store_name || request.store_slug || 'store'})`;
+  const text = [
+    'A vendor submitted a payout (withdrawal) request.',
+    '',
+    ...rows,
+    '',
+    'Open Super Admin → Payouts, enter the Transaction ID (TrxID) and click Accept / Mark as Paid.',
+  ].join('\n');
+  const html = `<div style="font-family:system-ui,sans-serif;max-width:600px;margin:0 auto;padding:24px">` +
+    `<h2 style="margin:0 0 12px;font-size:18px">Vendor payout request</h2>` +
+    `<table style="width:100%;border-collapse:collapse;font-size:13px">` +
+    rows.map((line) => {
+      const [label, ...rest] = line.split(':');
+      return `<tr><td style="padding:6px 0;color:#64748b;white-space:nowrap">${escapeHtml(label)}</td>` +
+        `<td style="padding:6px 0;font-weight:700">${escapeHtml(rest.join(':').trim())}</td></tr>`;
+    }).join('') +
+    `</table>` +
+    `<p style="color:#94a3b8;font-size:12px;margin-top:20px">Open Super Admin → Payouts, enter the Transaction ID (TrxID) and click Accept / Mark as Paid.</p>` +
+    `</div>`;
+  return sendEmail({ to, subject, text, html });
+}
+
+/** Who receives admin alerts: platform settings first, then env. */
+async function resolveAdminAlertEmail(): Promise<string> {
+  try {
+    const cfg = await resolveCentralCourierConfig();
+    const fromConfig = String(cfg.notificationEmail || '').trim();
+    if (fromConfig && fromConfig.includes('@') && !isMask(fromConfig)) return fromConfig;
+  } catch { /* fall through to env */ }
+  return telegramEnv('ADMIN_NOTIFICATION_EMAIL') || telegramEnv('ADMIN_EMAIL');
+}
+
+/** Telegram push of one payout request to the Super Admin chat. Never throws. */
+async function sendAdminPayoutAlertTelegram(request: Record<string, any>): Promise<number | null> {
+  try {
+    const tg = await resolveTelegramAlertConfig();
+    if (!tg.botToken || !tg.chatId) return null;
+    const message = [
+      '💸 <b>New Payout Request</b>',
+      '',
+      ...payoutAlertLines(request).map((line) => {
+        const [label, ...rest] = line.split(':');
+        return `${escapeHtmlForTelegram(label)}: <b>${escapeHtmlForTelegram(rest.join(':').trim())}</b>`;
+      }),
+      '',
+      'Reply to this message with the Transaction ID to approve, or use:',
+      `<code>/approve_payout ${escapeHtmlForTelegram(request.request_number || '')} <trx_id></code>`,
+    ].join('\n');
+    const res = await fetch(`https://api.telegram.org/bot${tg.botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: tg.chatId, text: message, parse_mode: 'HTML', disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      console.warn('[Payout] Telegram alert rejected:', { status: res.status, description: data?.description });
+      return null;
+    }
+    return data?.result?.message_id ?? null;
+  } catch (err: any) {
+    console.warn('[Payout] Telegram alert failed:', err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * Tell the Super Admin about a new payout request (email + Telegram).
+ *
+ * Awaited by the route (serverless freezes the process after the response, so
+ * fire-and-forget would silently drop the send), but never fatal: every failure
+ * is logged and reported as `false`.
+ */
+async function notifyAdminAboutPayout(request: Record<string, any>): Promise<{
+  email: boolean;
+  telegram: boolean;
+  to: string | null;
+}> {
+  let email = false;
+  let to: string | null = null;
+  try {
+    const address = await resolveAdminAlertEmail();
+    if (address && address.includes('@')) {
+      to = address;
+      const sent = await sendAdminPayoutAlertEmail(address, request);
+      email = Boolean(sent && sent.ok);
+      if (!email) console.warn('[Payout] admin email alert not delivered:', sent?.error || 'unknown');
+    } else {
+      console.warn('[Payout] admin email alert skipped: no notification email configured');
+    }
+  } catch (err: any) {
+    console.warn('[Payout] admin email alert warning:', err?.message || err);
+  }
+  const messageId = await sendAdminPayoutAlertTelegram(request);
+  return { email, telegram: Boolean(messageId), to };
+}
+
 app.post('/api/admin/marketplace-courier', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
 
@@ -25776,14 +25913,88 @@ app.get('/api/marketplace/vendor-payouts', async (req, res) => {
 app.patch('/api/marketplace/vendor-payouts/:id', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+  // `trx_id` / `transaction_id` are accepted as the payout reference too: the
+  // admin's disburse form labels the field "Transaction ID (TrxID)".
   const result = await updatePayoutStatus(String(req.params.id || ''), {
     status: String(body.status || ''),
-    payout_reference: body.payout_reference ?? body.reference,
+    payout_reference: body.payout_reference ?? body.reference ?? body.trx_id ?? body.trxId ?? body.transaction_id,
     payout_method: body.payout_method ?? body.method,
     notes: body.notes,
   });
   return res.status(result.ok ? 200 : 400).json({ ok: result.ok, payout: result.payout ?? null, error: result.error ?? null });
 });
+
+// ── PAYOUT REQUESTS (vendor withdrawals) ─────────────────────────────────────
+//
+// The admin review / disbursement queue reads every withdrawal request across
+// the platform; a merchant reads its own through GET /api/marketplace/payout-requests.
+app.get('/api/admin/payout-requests', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const result = await listPayoutRequests({
+      vendorId: strParam(req.query.vendor_id ?? req.query.vendorId),
+      storeSlug: strParam(req.query.store_slug ?? req.query.storeSlug),
+      status: strParam(req.query.status),
+      limit: Number(req.query.limit) || 200,
+    });
+    return res.status(200).json({ ok: result.ok, requests: result.requests, summary: result.summary, error: result.error ?? null });
+  } catch (err: any) {
+    console.error('[Server] GET /api/admin/payout-requests error:', err);
+    return res.status(200).json({ ok: false, requests: [], summary: { pending_bdt: 0, paid_bdt: 0 }, error: err?.message || 'Payout requests could not be read.' });
+  }
+});
+
+/**
+ * PUT/PATCH /api/admin/payout-requests/:id — the admin Accept / Mark as Paid.
+ *
+ * The admin enters the Transaction ID (TrxID) and clicks Accept. The request
+ * moves to `Paid`, the TrxID is saved as `payout_reference` AND
+ * `transaction_id`, and the wallet moves the amount from `pending_payout_bdt`
+ * (Pending Payouts) to `lifetime_paid_bdt` (Paid Out) exactly once.
+ *
+ * Accepted bodies:
+ *   { status: 'paid', trx_id: 'ABC123' }        ← the Accept form
+ *   { action: 'accept', transaction_id: '…' }   ← button shortcut
+ *   { status: 'paid' }  → falls back to the saved `save_trx_id`
+ *   { status: 'rejected' | 'cancelled' }        ← returns the hold to available
+ */
+const handlePayoutDecision = async (req: any, res: any) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const trxId = String(
+      body.trx_id ?? body.trxId ?? body.transaction_id ?? body.transactionId ??
+      body.payout_reference ?? body.reference ?? body.save_trx_id ?? '',
+    ).trim();
+    const action = String(body.action || '').trim().toLowerCase();
+    const requestedStatus = String(body.status || (action === 'accept' ? 'paid' : action) || '').trim().toLowerCase();
+    if (!requestedStatus) {
+      return res.status(400).json({ ok: false, request: null, error: 'A status (paid / rejected / approved) is required.' });
+    }
+    const result = await updatePayoutRequest(String(req.params.id || ''), {
+      status: requestedStatus,
+      payout_reference: trxId || undefined,
+      notes: body.notes,
+      processedBy: body.processed_by ?? body.processedBy ?? 'admin',
+    });
+    console.log('[Payout] admin decision', {
+      request: String(req.params.id || ''),
+      status: requestedStatus,
+      trxId: trxId || '(none)',
+      ok: result.ok,
+      error: result.error,
+    });
+    return res.status(result.ok ? 200 : 400).json({ ok: result.ok, request: result.request ?? null, error: result.error ?? null });
+  } catch (err: any) {
+    console.error('[Server] admin payout decision error:', err);
+    return res.status(200).json({ ok: false, request: null, error: err?.message || 'The payout request could not be updated.' });
+  }
+};
+app.patch('/api/admin/payout-requests/:id', handlePayoutDecision);
+app.put('/api/admin/payout-requests/:id', handlePayoutDecision);
+app.post('/api/admin/payout-requests/:id/accept', handlePayoutDecision);
+app.post('/api/admin/payout-requests/:id/reject', handlePayoutDecision);
+app.post('/api/admin/payout-requests/:id/paid', handlePayoutDecision);
 
 // ── COD LEDGER & VENDOR WALLET ───────────────────────────────────────────────
 //
@@ -25917,7 +26128,38 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
       bankName: body.bank_name ?? body.bankName,
       notes: body.notes,
       requestedBy: body.requested_by ?? body.requestedBy,
+      storeName: body.store_name ?? body.storeName,
+      vendorName: body.vendor_name ?? body.vendorName,
+      vendorContact: body.vendor_contact ?? body.vendorContact ?? body.phone,
+      vendorEmail: body.vendor_email ?? body.vendorEmail ?? body.email,
     });
+
+    /*
+     * ── ADMIN NOTIFICATION (email + Telegram) ──────────────────────────────
+     *
+     * Sent from the SERVER with the request document, so the admin always gets
+     * the full detail set (store, contact, method, recipient number, amount,
+     * reference) even when the vendor's dashboard did not send it. The email is
+     * the reliable channel; Telegram is used when configured (env `TELEGRAM_*`
+     * or the Super-Admin settings page). Never fails the request.
+     */
+    let notified: { email: boolean; telegram: boolean; to: string | null } | null = null;
+    if (result.ok && result.request) {
+      try {
+        notified = await notifyAdminAboutPayout(result.request);
+        if (notified.telegram && result.request.request_number) {
+          const db = await getMongoDb(DB_NAME).catch(() => null);
+          if (db) {
+            await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+              { request_number: result.request.request_number },
+              { $set: { admin_notified_at: new Date(), admin_notify: notified, updated_at: new Date() } },
+            ).catch(() => undefined);
+          }
+        }
+      } catch (notifyErr: any) {
+        console.warn('[Payout] admin notification warning:', notifyErr?.message || notifyErr);
+      }
+    }
 
     // ── Telegram alert to Super Admin (fire-and-forget, never fails the request)
     if (result.ok && result.request) {
@@ -25972,6 +26214,7 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
       ok: result.ok,
       request: result.request ?? null,
       wallet: result.wallet ?? null,
+      notified,
       error: result.error ?? null,
     });
   } catch (err: any) {
@@ -25985,8 +26228,9 @@ app.patch('/api/marketplace/payout-requests/:id', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
   const result = await updatePayoutRequest(String(req.params.id || ''), {
-    status: String(body.status || ''),
-    payout_reference: body.payout_reference ?? body.reference,
+    status: String(body.status || (String(body.action || '').toLowerCase() === 'accept' ? 'paid' : '')),
+    payout_reference:
+      body.payout_reference ?? body.reference ?? body.trx_id ?? body.trxId ?? body.transaction_id ?? body.transactionId,
     notes: body.notes,
     processedBy: body.processed_by ?? body.processedBy,
   });

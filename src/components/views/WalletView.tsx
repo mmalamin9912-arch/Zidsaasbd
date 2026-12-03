@@ -89,6 +89,12 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
       const res = await requestPayout({
         vendorId: vendorRef,
         storeSlug,
+        storeName:
+          String((merchant as any)?.storeName || (merchant as any)?.store_name || '') || undefined,
+        vendorName:
+          String((merchant as any)?.ownerName || (merchant as any)?.owner_name || '') || undefined,
+        vendorContact: String((merchant as any)?.phone || '') || undefined,
+        vendorEmail: String((merchant as any)?.email || '') || undefined,
         amountBDT: amount,
         method: form.method,
         accountName: form.accountName || undefined,
@@ -317,6 +323,32 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
                   <p className="text-[10px] text-slate-500 mt-1">Available: {bdt(available)}</p>
                 </div>
 
+                {form.method !== 'Bank Transfer' && (
+                  <>
+                    <div>
+                      <label className="block text-slate-300 font-semibold mb-1">
+                        {form.method} Number (recipient)
+                      </label>
+                      <input
+                        value={form.accountNumber}
+                        onChange={(e) => setForm({ ...form, accountNumber: e.target.value })}
+                        placeholder="e.g. 01712345678"
+                        className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl px-3 py-2 text-white font-mono"
+                      />
+                      <p className="text-[10px] text-slate-500 mt-1">The number the admin will send the money to.</p>
+                    </div>
+                    <div>
+                      <label className="block text-slate-300 font-semibold mb-1">Account Holder Name</label>
+                      <input
+                        value={form.accountName}
+                        onChange={(e) => setForm({ ...form, accountName: e.target.value })}
+                        placeholder="e.g. Rahim Ahmed"
+                        className="w-full bg-[#181B26] border border-[#2E3548] rounded-xl px-3 py-2 text-white"
+                      />
+                    </div>
+                  </>
+                )}
+
                 {form.method === 'Bank Transfer' && (
                   <>
                     <div>
@@ -447,7 +479,9 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
                       </td>
                       <td className="p-3.5 text-right">
                         {req.payout_reference && (
-                          <div className="text-[11px] text-[#D4AF37] font-mono font-bold mb-1">Ref: {req.payout_reference}</div>
+                          <div className="text-[11px] text-[#D4AF37] font-mono font-bold mb-1">
+                            {req.status === 'paid' ? 'TrxID' : 'Ref'}: {req.payout_reference}
+                          </div>
                         )}
                         {req.account_number && (
                           <div className="text-[10px] text-slate-500 truncate max-w-[140px]">{req.account_number}</div>
