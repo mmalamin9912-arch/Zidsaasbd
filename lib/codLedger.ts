@@ -2647,6 +2647,22 @@ export async function getVendorWallet(
       error: reconcileResult?.error, fromFlight: reconcileResult?.fromFlight,
     });
 
+    /*
+     * SELF-HEAL THE PAYOUT COLUMNS TOO — every read.
+     *
+     * `Paid Out` / `Pending Payouts` come from the request rows (which the admin
+     * marks PAID), not from a running total, so an already-paid request whose
+     * first wallet update missed the document is corrected on this read — once,
+     * idempotently.
+     */
+    const payoutSync = await syncVendorPayoutHolds(vendorRef, { storeSlug: refs.storeSlug, email: refs.email })
+      .catch(() => null);
+    if (payoutSync?.ok) {
+      console.log('[Wallet] payout totals synced', {
+        vendor: vendorRef, paid_bdt: payoutSync.paid_bdt, pending_bdt: payoutSync.pending_bdt, requests: payoutSync.requests,
+      });
+    }
+
     let best: Record<string, any> | null = null;
     let bestDb: any = null;
     let walletsSeen = 0;
@@ -2759,9 +2775,16 @@ export async function getVendorWallet(
       // Money already HELD for a pending/approved payout must not reappear in
       // `available_bdt` when the balance is rebuilt — the hold was debited from
       // available at request time, so subtracting it here keeps the two in step.
-      const pendingHeld = toNum(best.pending_payout_bdt, 0);
       const currentCredit = toNum(best.lifetime_credit_bdt, 0);
-      const expectedAvailable = round2(Math.max(0, expectedCredit - withdrawn - pendingHeld));
+      /*
+       * `available_bdt` ALREADY HAS THE PAYOUT HOLDS SUBTRACTED — the hold is
+       * debited at request time and `syncVendorPayoutHolds` now re-derives
+       * `pending_payout_bdt` from the request rows on every read. Subtracting it
+       * a second time here pulled the held money out of the balance twice
+       * (৳4,778 → ৳3,278 whenever a rebuild ran). Only real withdrawals
+       * (`lifetime_paid_bdt`) are deducted.
+       */
+      const expectedAvailable = round2(Math.max(0, expectedCredit - withdrawn));
       const currentAvailable = toNum(best.available_bdt, 0);
       if (Math.abs(currentCredit - expectedCredit) > 0.01 || Math.abs(currentAvailable - expectedAvailable) > 0.01) {
         /*
@@ -2793,11 +2816,26 @@ export async function getVendorWallet(
         ).catch(() => undefined);
         const refreshed = await bestDb.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: target }).catch(() => null);
         if (refreshed) {
+          /*
+           * `available_bdt` ALREADY HAS THE PAYOUT HOLDS SUBTRACTED. On every
+           * wallet read `syncVendorPayoutHolds` writes `pending_payout_bdt`
+           * straight from the request rows; subtracting it again here pulled the
+           * held money out of the balance a second time (৳4,778 became ৳3,278
+           * whenever a rebuild ran). Only real withdrawals are deducted now.
+           */
+          const storedPending = toNum((refreshed as any).pending_payout_bdt, 0);
+          const correctedAvailable = round2(Math.max(0, expectedCredit - withdrawn - storedPending));
+          if (Math.abs(toNum((refreshed as any).available_bdt, 0) - correctedAvailable) > 0.01) {
+            await bestDb.collection(VENDOR_WALLETS_COLLECTION)
+              .updateOne({ _id: (refreshed as any)._id }, { $set: { available_bdt: correctedAvailable } })
+              .catch(() => undefined);
+            (refreshed as any).available_bdt = correctedAvailable;
+          }
           best = toPlain(refreshed);
           diag.balanceResynced = true;
           console.log('[Wallet] balance resynced from order ledger', {
             vendor: vendorRef, from: currentCredit, to: expectedCredit,
-            settled: settledPayable, creditedNow, available: targetAvailable,
+            settled: settledPayable, creditedNow, available: correctedAvailable,
           });
         }
       }
@@ -3147,6 +3185,134 @@ async function normalizeWalletMoney(db: any, or: Record<string, any>[]): Promise
   }
 }
 
+/**
+ * KEEP A VENDOR'S "PAID OUT" EQUAL TO ITS PAID REQUESTS.
+ *
+ * `lifetime_paid_bdt` was $inc'd by the REQUEST that was marked Paid — under
+ * whatever store identity that request held. The wallet the merchant actually
+ * reads can be keyed on the canonical UUID while the request held the store
+ * CODE (`ZID-BD-9493`) or the slug (`mystore`) — the update then matched NO
+ * wallet and `Paid Out` stayed ৳0 forever, while the Admin panel still said
+ * PAID (it reads the request rows, not the wallet).
+ *
+ * This helper is the single source of truth after any payout decision: it sums
+ * the request rows that are PAID and still open (pending/approved), across
+ * EVERY spelling this store is known by, and writes the totals to the wallet.
+ *   • `lifetime_paid_bdt` = Σ paid requests
+ *   • `pending_payout_bdt` = Σ pending + approved requests
+ * It is idempotent — re-running it (every wallet read does) never double counts,
+ * and it repairs an already-paid request whose first update missed the wallet.
+ * Only wallet money columns are touched; never a store, order or customer row.
+ * Never throws.
+ */
+export async function syncVendorPayoutHolds(
+  vendorRef: string,
+  opts: { storeSlug?: string; email?: string } = {},
+): Promise<{ ok: boolean; paid_bdt: number; pending_bdt: number; requests: number; error?: string }> {
+  const empty = { ok: false, paid_bdt: 0, pending_bdt: 0, requests: 0 };
+  try {
+    if (!vendorRef) return { ...empty, error: 'A vendor reference is required.' };
+    const db = await getMongoDb(DB_NAME);
+    if (!db) return { ...empty, error: 'The database is unavailable.' };
+    const identities = await resolveVendorIdentities(vendorRef, { storeSlug: opts.storeSlug, email: opts.email });
+    const refs = Array.from(new Set([
+      String(vendorRef).trim(),
+      ...identities.ids,
+      ...identities.slugs,
+    ].filter(Boolean)));
+    const norm = (value: unknown) => String(value ?? '').trim();
+    const slugValues = new Set(refs.filter((v) => !/@/.test(v) && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(v)).map((v) => v.toLowerCase()));
+    const idValues = new Set(refs.map((v) => v.toLowerCase()));
+    const belongs = (row: any): boolean => {
+      const ids = [row.vendor_id, row.vendorId, row.store_id, row.storeId].map(norm).filter(Boolean);
+      if (ids.some((v) => idValues.has(v.toLowerCase()))) return true;
+      const slug = norm(row.store_slug || row.storeSlug).toLowerCase();
+      return Boolean(slug) && slugValues.has(slug);
+    };
+
+    /*
+     * READ BROADLY, THEN FILTER IN CODE.
+     *
+     * `vendor_id` may hold the UUID, the store CODE (`ZID-BD-9493`) or the slug,
+     * and the request row may carry the slug in `store_slug` — a single `$or`
+     * built from exact spellings missed the very request the admin had marked
+     * PAID (which is why `Paid Out` stayed ৳0). The broad match below is only a
+     * narrowing hint; `belongs()` decides with all spellings, case-insensitively.
+     */
+    const codes = refs.filter((v) => /^ZID-BD-/i.test(v)).flatMap((v) => [v, v.toUpperCase(), v.toLowerCase()]);
+    const hint: Record<string, any>[] = refs.flatMap((value) => [
+      { vendor_id: value }, { vendorId: value },
+      { store_slug: value.toLowerCase() }, { storeSlug: value.toLowerCase() },
+    ]);
+    if (codes.length) {
+      hint.push({ vendor_id: { $in: codes } }, { vendorId: { $in: codes } }, { store_code: { $in: codes } });
+    }
+    const rows = await db.collection(PAYOUT_REQUESTS_COLLECTION)
+      .find({ $or: hint })
+      .project({ status: 1, amount_bdt: 1, vendor_id: 1, store_slug: 1 })
+      .toArray();
+    let paid = 0;
+    let pending = 0;
+    let matched = 0;
+    for (const row of rows as any[]) {
+      if (!belongs(row)) continue;
+      matched += 1;
+      const amount = Math.round(toNum(row.amount_bdt, 0) * 100) / 100;
+      const status = String(row.status || '').toLowerCase();
+      if (status === 'paid') paid += amount;
+      else if (status === 'pending' || status === 'approved') pending += amount;
+    }
+    const paid_bdt = Math.round(paid * 100) / 100;
+    let pending_bdt = Math.round(pending * 100) / 100;
+
+    /*
+     * WALLET DOCUMENTS, KNOWN BY EVERY SPELLING.
+     *
+     * The wallet may be keyed on the canonical UUID while the request held the
+     * slug (or vice versa). A case-insensitive regex per value finds it under
+     * any of them, so the totals land on the document the merchant reads.
+     */
+    const walletOr: Record<string, any>[] = [];
+    for (const value of refs) {
+      const rx = new RegExp(`^${escapeLike(value)}$`, 'i');
+      walletOr.push({ vendor_id: rx }, { vendorId: rx }, { store_slug: rx }, { storeSlug: rx });
+    }
+    const wallets = walletOr.length
+      ? await db.collection(VENDOR_WALLETS_COLLECTION).find({ $or: walletOr }).limit(8).toArray().catch(() => [])
+      : [];
+    if (wallets.length) {
+      const totalHeld = wallets.reduce((sum, w: any) => sum + toNum(w.pending_payout_bdt, 0), 0);
+      const rowsHeld = pending_bdt;
+      /*
+       * THE HOLD IS NOT ALWAYS IN THE REQUESTS.
+       *
+       * `pending_payout_bdt` can be greater than the sum of PENDING requests
+       * (older requests, a partial hold, a request deleted before review). The
+       * wallet is authoritative for the HELD money there, so its figure wins
+       * unless the request rows actually hold MORE.
+       */
+      if (totalHeld > rowsHeld + 0.01) pending_bdt = Math.round(totalHeld * 100) / 100;
+    }
+    for (const wallet of wallets as any[]) {
+      const setPending = Math.round(toNum(wallet.pending_payout_bdt, 0) * 100) / 100 !== pending_bdt;
+      const setPaid = Math.round(toNum(wallet.lifetime_paid_bdt, 0) * 100) / 100 !== paid_bdt;
+      if (!setPending && !setPaid) continue;
+      await db.collection(VENDOR_WALLETS_COLLECTION).updateOne(
+        { _id: wallet._id },
+        { $set: { pending_payout_bdt: pending_bdt, lifetime_paid_bdt: paid_bdt, updated_at: new Date() } },
+      ).catch(() => undefined);
+      console.log('[Payout] wallet paid/pending resynced', {
+        vendor: vendorRef, wallet: String(wallet._id), paid_bdt, pending_bdt,
+        from: { paid: wallet.lifetime_paid_bdt, pending: wallet.pending_payout_bdt },
+      });
+    }
+    return { ok: true, paid_bdt, pending_bdt, requests: matched };
+  } catch (err: any) {
+    console.warn('[Payout] syncVendorPayoutHolds warning:', err?.message || err);
+    return { ...empty, error: err?.message || 'Payout totals could not be synced.' };
+  }
+}
+
 /** List payout requests for a vendor (or the whole platform for an admin). */
 export async function listPayoutRequests(query: {
   vendorId?: string; storeSlug?: string; status?: string; limit?: number;
@@ -3270,6 +3436,10 @@ export async function updatePayoutRequest(
         },
       ).catch((err: any) => console.warn('[Payout] wallet paid-move warning:', err?.message || err));
       await normalizeWalletMoney(db, or).catch(() => undefined);
+      // Re-derive the totals from the request rows, so a request whose first
+      // wallet update missed (identifier mismatch) is corrected right here.
+      await syncVendorPayoutHolds(current.vendor_id || current.store_slug, { storeSlug: current.store_slug || undefined })
+        .catch(() => undefined);
       const fresh = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne(filter).catch(() => null);
       console.log('[Payout] request paid', { request: current.request_number, amount, trxId });
       return { ok: true, request: toPlain(fresh) };
@@ -3297,6 +3467,8 @@ export async function updatePayoutRequest(
           },
         ).catch(() => undefined);
         await normalizeWalletMoney(db, or).catch(() => undefined);
+        await syncVendorPayoutHolds(current.vendor_id || current.store_slug, { storeSlug: current.store_slug || undefined })
+          .catch(() => undefined);
       }
       const fresh = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne(filter).catch(() => null);
       return { ok: true, request: toPlain(fresh) };

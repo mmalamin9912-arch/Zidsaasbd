@@ -19897,7 +19897,25 @@ async function sendAdminPayoutAlertTelegram(request: Record<string, any>): Promi
     const res = await fetch(`https://api.telegram.org/bot${tg.botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: tg.chatId, text: message, parse_mode: 'HTML', disable_web_page_preview: true }),
+      body: JSON.stringify({
+        chat_id: tg.chatId,
+        text: message,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        // One tap = the SAME Paid disbursement the admin panel performs. The
+        // callback data is a short token (`PAY:<request_number>`); the webhook
+        // resolves it and asks for the TrxID if one is not supplied.
+        ...(request.request_number
+          ? {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✅ Accept / Mark as Paid', callback_data: `PAY:${String(request.request_number).slice(0, 48)}` }],
+                [{ text: '❌ Reject', callback_data: `REJ:${String(request.request_number).slice(0, 48)}` }],
+              ],
+            },
+          }
+          : {}),
+      }),
       signal: AbortSignal.timeout(8000),
     });
     const data: any = await res.json().catch(() => null);
@@ -19922,6 +19940,7 @@ async function sendAdminPayoutAlertTelegram(request: Record<string, any>): Promi
 async function notifyAdminAboutPayout(request: Record<string, any>): Promise<{
   email: boolean;
   telegram: boolean;
+  telegram_message_id: number | null;
   to: string | null;
 }> {
   let email = false;
@@ -19939,8 +19958,10 @@ async function notifyAdminAboutPayout(request: Record<string, any>): Promise<{
   } catch (err: any) {
     console.warn('[Payout] admin email alert warning:', err?.message || err);
   }
+  // Telegram is the PRIMARY payout channel (email is the fallback), so the
+  // message id is kept: a reply to that message carries the TrxID.
   const messageId = await sendAdminPayoutAlertTelegram(request);
-  return { email, telegram: Boolean(messageId), to };
+  return { email, telegram: Boolean(messageId), telegram_message_id: messageId, to };
 }
 
 app.post('/api/admin/marketplace-courier', async (req, res) => {
@@ -26143,16 +26164,25 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
      * the reliable channel; Telegram is used when configured (env `TELEGRAM_*`
      * or the Super-Admin settings page). Never fails the request.
      */
-    let notified: { email: boolean; telegram: boolean; to: string | null } | null = null;
+    let notified: { email: boolean; telegram: boolean; telegram_message_id?: number | null; to: string | null } | null = null;
     if (result.ok && result.request) {
       try {
         notified = await notifyAdminAboutPayout(result.request);
-        if (notified.telegram && result.request.request_number) {
+        if (result.request.request_number) {
           const db = await getMongoDb(DB_NAME).catch(() => null);
           if (db) {
             await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
               { request_number: result.request.request_number },
-              { $set: { admin_notified_at: new Date(), admin_notify: notified, updated_at: new Date() } },
+              {
+                $set: {
+                  admin_notified_at: new Date(),
+                  admin_notify: notified,
+                  ...(notified.telegram_message_id
+                    ? { telegram_message_id: notified.telegram_message_id }
+                    : {}),
+                  updated_at: new Date(),
+                },
+              },
             ).catch(() => undefined);
           }
         }
@@ -29550,6 +29580,102 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
     if (!callback && !message) {
       // A plain message/edited_message is acknowledged and ignored.
       return res.status(200).json({ ok: true, ignored: 'no callback or message' });
+    }
+
+    /*
+     * PAYOUT DECISION FROM AN INLINE BUTTON (`callback_query`).
+     *
+     * The alert message carries two buttons: `PAY:<request_number>` and
+     * `REJ:<request_number>`. Accepting calls the SAME `updatePayoutRequest` the
+     * admin panel uses, so `Paid Out`, `Pending Payouts` and the TrxID are
+     * identical whichever channel the admin used.
+     *
+     * If the request has no TrxID yet the admin is asked to reply to the
+     * message with it (a one-line prompt), and that reply is handled by the
+     * message branch below.
+     */
+    if (callback) {
+      const tg = await resolveTelegramWebhookToken();
+      const callbackId = String(callback?.id || '');
+      const data = String(callback?.data || '');
+      const fromChatId = String(callback?.message?.chat?.id ?? '').trim();
+      const fromUserId = String(callback?.from?.id ?? '').trim();
+      const chatOk = !tg.chatId
+        || telegramChatsMatch(fromChatId, tg.chatId)
+        || telegramChatsMatch(fromUserId, tg.chatId);
+      if (!chatOk) {
+        await answerCallbackQuery(tg.token, callbackId, 'This chat is not authorised.', true);
+        return res.status(200).json({ ok: false, error: 'This chat is not authorised.' });
+      }
+
+      const decision = /^(PAY|REJ)[:\s]+(.+)$/i.exec(data);
+      if (!decision) {
+        await answerCallbackQuery(tg.token, callbackId, 'Unknown action.');
+        return res.status(200).json({ ok: true, ignored: 'unknown callback' });
+      }
+      const requestNumber = decision[2].trim();
+      const who = String(
+        [callback?.from?.first_name, callback?.from?.last_name].filter(Boolean).join(' ') ||
+          callback?.from?.username || 'Telegram admin'
+      ).trim();
+      const db = await getMongoDb(DB_NAME).catch(() => null);
+      const requestDoc: any = db
+        ? await db.collection(PAYOUT_REQUESTS_COLLECTION)
+          .findOne({ request_number: requestNumber })
+          .catch(() => null)
+        : null;
+      if (!requestDoc) {
+        await answerCallbackQuery(tg.token, callbackId, 'Payout request not found.', true);
+        return res.status(200).json({ ok: false, error: 'Payout request not found.' });
+      }
+
+      if (decision[1].toUpperCase() === 'REJ') {
+        const rejected = await updatePayoutRequest(requestNumber, {
+          status: 'rejected',
+          notes: `Rejected via Telegram by ${who}`,
+          processedBy: `telegram:${who}`,
+        });
+        await answerCallbackQuery(
+          tg.token, callbackId,
+          rejected.ok ? `Rejected ${requestNumber} — amount returned to available.` : (rejected.error || 'Could not reject.'),
+          !rejected.ok,
+        );
+        return res.status(200).json({ ok: rejected.ok, action: 'rejected', request: rejected.request ?? null });
+      }
+
+      // PAY: the TrxID must be supplied. If the message already has one stored,
+      // use it; otherwise prompt and let the reply carry it.
+      const existingTrx = String(requestDoc.payout_reference || requestDoc.transaction_id || '').trim();
+      if (!existingTrx) {
+        await answerCallbackQuery(tg.token, callbackId, 'Reply to this message with the TrxID to mark it Paid.');
+        if (tg.token && fromChatId) {
+          await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: fromChatId,
+              reply_to_message_id: callback?.message?.message_id,
+              allow_sending_without_reply: true,
+              text: `Enter the Transaction ID (TrxID) for ${requestNumber} (৳${Math.round(toNumeric(requestDoc.amount_bdt, 0) * 100) / 100}) as a reply to this message.`,
+            }),
+            signal: AbortSignal.timeout(8000),
+          }).catch(() => undefined);
+        }
+        return res.status(200).json({ ok: false, action: 'awaiting_trx', requestNumber });
+      }
+
+      const paid = await updatePayoutRequest(requestNumber, {
+        status: 'paid',
+        payout_reference: existingTrx,
+        notes: `Approved via Telegram by ${who}`,
+        processedBy: `telegram:${who}`,
+      });
+      await answerCallbackQuery(
+        tg.token, callbackId,
+        paid.ok ? `Paid ${requestNumber} — ৳${Math.round(toNumeric(requestDoc.amount_bdt, 0) * 100) / 100} moved to Paid Out.` : (paid.error || 'Could not mark Paid.'),
+        !paid.ok,
+      );
+      return res.status(200).json({ ok: paid.ok, action: 'paid', request: paid.request ?? null });
     }
 
     /*
