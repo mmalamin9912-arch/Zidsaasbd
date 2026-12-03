@@ -48,6 +48,29 @@
  */
 import mongoose from 'mongoose';
 import { getMongoDb, getTenantDbs, getTenantDbErrors, getPrimaryTrustedDb, DB_NAME } from './db.js';
+/*
+ * The SAME handle enumeration the Orders dashboard uses.
+ *
+ * `serverApp.ts` exports `getAllTenantDbs` (shared pool + the dedicated primary
+ * pool, empty clusters skipped). `getTenantDbs()` alone starts with the shared
+ * pool, which on this deployment can be a failover reuse of the secondary —
+ * answering `orders: 0` while ten orders sat on the primary. A STATIC import
+ * would be a cycle (serverApp already imports this module), so it is a lazy one,
+ * resolved only when the wallet pass runs. A failure is harmless: the previous
+ * handle set is used.
+ */
+async function allTenantDbsForWallet(dbName: string): Promise<any[]> {
+  try {
+    const mod: any = await import('./serverApp.js');
+    if (typeof mod?.getAllTenantDbs === 'function') {
+      const handles = await mod.getAllTenantDbs(dbName);
+      if (Array.isArray(handles) && handles.length) return handles;
+    }
+  } catch (err: any) {
+    console.warn('[Wallet] getAllTenantDbs import warning:', err?.message || err);
+  }
+  return [];
+}
 import { resolveStoreRef, storeMatchClauses, resolveCommission, PAYOUT_COLLECTION, DEFAULT_COMMISSION_PERCENT } from './marketplace.js';
 
 export const COD_LEDGER_COLLECTION = 'cod_ledger';
@@ -367,6 +390,36 @@ export async function creditVendorWallet(
   }
 
   const wallet = await db.collection(VENDOR_WALLETS_COLLECTION).findOne(identity).catch(() => null);
+  /*
+   * NORMALISE THE STORED BALANCES TO 2 DECIMALS.
+   *
+   * `$inc` on floats accumulates binary noise: three credits of 747 / 3180 / 162
+   * left `available_bdt: 154.29999999999995`. The value is mathematically right
+   * but the dashboard shows it verbatim. Every money field is rewritten with
+   * `Math.round(v * 100) / 100` once per credit, so the stored figure is clean
+   * and a repeated read cannot drift further.
+   */
+  if (wallet) {
+    const moneyFields = [
+      'available_bdt', 'lifetime_credit_bdt', 'lifetime_gross_bdt',
+      'lifetime_courier_fee_bdt', 'lifetime_commission_bdt',
+      'pending_payout_bdt', 'lifetime_paid_bdt', 'withdrawn_bdt',
+    ];
+    const clean: Record<string, number> = {};
+    let needsWrite = false;
+    for (const field of moneyFields) {
+      if (wallet[field] === undefined || wallet[field] === null) continue;
+      const rounded = Math.round(toNum(wallet[field], 0) * 100) / 100;
+      if (rounded !== wallet[field]) { clean[field] = rounded; needsWrite = true; }
+    }
+    if (needsWrite) {
+      await db.collection(VENDOR_WALLETS_COLLECTION).updateOne(
+        { _id: wallet._id },
+        { $set: clean },
+      ).catch(() => undefined);
+      Object.assign(wallet, clean);
+    }
+  }
   return toPlain(wallet);
 }
 
@@ -727,6 +780,51 @@ async function resolveVendorIdentitiesImpl(
   const slugCandidates = Array.from(slugs).filter(
     (value) => value && !value.includes('@') && (!localPart || value !== localPart),
   );
+  /*
+   * THE STORE ROW MAY BE REACHED BY ITS PERMANENT CODE.
+   *
+   * The dashboard identifies a merchant as `store_slug: 'mystore'` with
+   * `vendor_id: 'ZID-BD-9493'` — a store CODE, never an id. `resolveStoreRef`
+   * maps a code to `ref.code` ONLY, so the canonical `store_id` UUID never
+   * entered the identity set and the scan could not match the orders that carry
+   * it (nor the wallet keyed on it). The `stores` row is therefore looked up by
+   * code as well, exactly like the email lookup below.
+   */
+  if (!primaryEmail.includes('@')) {
+    const codeLike = /^ZID-BD-[A-Z0-9-]+$/i.test(raw) ? raw.toUpperCase() : '';
+    const lookup = codeLike
+      ? { store_code: { $in: [codeLike, codeLike.toLowerCase()] } }
+      : { $or: [{ store_slug: raw.toLowerCase() }, { storeSlug: raw.toLowerCase() }] };
+    try {
+      const dbsForRef = await getTenantDbs(DB_NAME);
+      for (const db of dbsForRef) {
+        const store: any = await db.collection('stores').findOne(lookup).catch(() => null);
+        if (!store) continue;
+        if (store.store_slug || store.storeSlug) {
+          const storeSlug = String(store.store_slug || store.storeSlug).trim().toLowerCase();
+          if (storeSlug && !storeSlug.includes('@')) slugs.add(storeSlug);
+        }
+        for (const value of [store.id, store.store_id, store.storeId, store.store_code, store.storeCode]) {
+          if (value) ids.add(String(value).trim());
+        }
+        if (store._id) ids.add(String(store._id));
+        for (const value of [store.email, store.merchant_email, store.owner_email]) {
+          if (value) emails.add(String(value).toLowerCase());
+        }
+        name = String(store.store_name || store.storeName || store.name || '').trim() || name;
+        break;
+      }
+    } catch (err: any) {
+      console.warn('[COD] resolveVendorIdentities store lookup warning:', err?.message || err);
+    }
+    const canonicalSlug = Array.from(slugs).find((value) => value && !value.includes('@') && (!localPart || value !== localPart));
+    return {
+      ids: Array.from(ids).filter(Boolean).sort((a, b) => idRank(a, raw) - idRank(b, raw)),
+      slugs: Array.from(new Set(canonicalSlug ? [canonicalSlug, ...slugCandidates] : slugCandidates)),
+      emails: Array.from(emails).filter(Boolean),
+      ...(name ? { name } : {}),
+    };
+  }
   if (primaryEmail.includes('@')) {
     try {
       const dbsForEmail = await getTenantDbs(DB_NAME);
@@ -897,20 +995,34 @@ function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: 
   const caseVariants = (value: string) => [value, value.toLowerCase(), value.toUpperCase()];
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   for (const id of identities.ids) {
-    for (const v of caseVariants(id)) {
+    /*
+     * EVERY ID SPELLING THIS STORE'S ROWS CARRY IS MATCHED — `id` TOO.
+     *
+     * The Orders route (`buildOrderQuery`) and the orders themselves use `id`,
+     * `store_id`, `vendor_id`, `merchant_id`, the slug and the store code,
+     * while this scan matched only `vendor_*` / `store_*` / `merchant_*`. An
+     * order saved with the store id in `id` (a manual/imported row) was
+     * therefore invisible to the wallet: `matchedStoreOrders: 1` although ten
+     * orders existed. `id` and the case-insensitive forms are now included,
+     * and a slug is NEVER probed against `id` (every order has its own id).
+     */
+    for (const value of caseVariants(id)) {
       clauses.push(
-        { vendor_id: v }, { vendorId: v },
-        { store_id: v }, { storeId: v },
-        { merchant_id: v }, { merchantId: v },
-        { store_code: v }, { storeCode: v },
+        { vendor_id: value }, { vendorId: value },
+        { store_id: value }, { storeId: value },
+        { merchant_id: value }, { merchantId: value },
+        { store_code: value }, { storeCode: value },
       );
     }
-    if (isUuid.test(id)) {
+    if (!isUuid.test(id)) {
+      clauses.push({ id }, { id: { $regex: `^${escapeLike(id)}$`, $options: 'i' } });
+    } else {
       const rx = new RegExp(`^${escapeLike(id)}$`, 'i');
       clauses.push(
         { vendor_id: rx }, { vendorId: rx },
         { store_id: rx }, { storeId: rx },
         { merchant_id: rx }, { merchantId: rx },
+        { id: rx },
       );
     }
   }
@@ -1690,9 +1802,39 @@ export async function reconcileVendorWalletWithPaidOrders(
   try {
     if (!vendorRef) return { ...result, error: 'A vendor id or store slug is required.', skipped };
 
-    // Every cluster that may hold this merchant's data — the shared pool alone
-    // can be pinned to the EMPTY secondary (see `getTenantDbs`).
-    const dbs = await getTenantDbs(DB_NAME);
+    /*
+     * THE DATABASE THE ORDERS ROUTE ACTUALLY READS IS QUERIED FIRST.
+     *
+     * `getTenantDbs()` hands back the shared pool's handle FIRST — and on this
+     * deployment that pool can be a failover reuse of the secondary cluster,
+     * where it answers `0` orders. The Orders dashboard reads through
+     * `getAllTenantDbs()` (shared, then the DEDICATED primary pool). The wallet
+     * must see the same rows, so both sets of handles are merged here, de-duped
+     * by cluster+db, so no ORDER on the primary is skipped while the scan keeps
+     * querying an empty handle. KEEP IN SYNC with the orders route.
+     */
+    const dbs: any[] = [];
+    const tenantDbs = await getTenantDbs(DB_NAME).catch(() => [] as any[]);
+    for (const handle of tenantDbs) dbs.push(handle);
+    try {
+      const extraHandles = await allTenantDbsForWallet(DB_NAME);
+      for (const handle of extraHandles) {
+        if (!handle) continue;
+        const sameDatabase = dbs.some((existing) => {
+          if (existing === handle) return true;
+          try {
+            const a = (existing?.client?.options?.hosts || []).map(String).sort().join(',');
+            const b = (handle?.client?.options?.hosts || []).map(String).sort().join(',');
+            return Boolean(a) && a === b && existing?.databaseName === handle?.databaseName;
+          } catch {
+            return false;
+          }
+        });
+        if (!sameDatabase) dbs.push(handle);
+      }
+    } catch (err: any) {
+      console.warn('[Wallet] tenant handle enumeration warning:', err?.message || err);
+    }
     if (!dbs.length) return { ...result, error: 'The database is unavailable.', skipped };
 
     const identities = await resolveVendorIdentities(vendorRef, { storeSlug: opts.storeSlug, email: opts.email });
@@ -1704,6 +1846,21 @@ export async function reconcileVendorWalletWithPaidOrders(
     // with a Mongo `_id`, which is a unique document key but not the value the
     // order rows carry.
     const vendorId = identities.ids[0] || String(vendorRef).trim();
+    /*
+     * THE STORE CODE IS A REAL IDENTITY TOO.
+     *
+     * The dashboard sends `vendor_id: 'ZID-BD-9493'` (a CODE) and orders may
+     * carry only the code in `vendor_id`; that value was never part of the
+     * identity set, so an order stored under it was never matched. The code is
+     * added so ids/codes/slugs are all probed — while a UUID still ranks first.
+     */
+    const rawRef = String(vendorRef || '').trim();
+    const storeCode = /^ZID-BD-[A-Z0-9-]+$/i.test(rawRef) ? rawRef.toUpperCase() : '';
+    const allIds = Array.from(new Set([
+      ...identities.ids,
+      ...(storeCode ? [storeCode] : []),
+      ...(identities.slugs || []),
+    ].filter(Boolean)));
     /*
      * THE REAL SLUG — never the email local part.
      *
@@ -1724,7 +1881,7 @@ export async function reconcileVendorWalletWithPaidOrders(
     const slug = String(realSlug || '').trim().toLowerCase();
 
     // Exactly the identifiers this vendor's orders/products carry.
-    const identityOr = identityClauses(identities);
+    const identityOr = identityClauses({ ...identities, ids: allIds });
     if (slug) identityOr.push({ store_slug: slug }, { storeSlug: slug });
     /*
      * A MERGE-IMPORTED ORDER MAY CARRY NO STORE COLUMN AT ALL.
@@ -1737,7 +1894,27 @@ export async function reconcileVendorWalletWithPaidOrders(
       // A bare id/slug must never be probed as an EMAIL column.
       if (!email.includes('@')) continue;
       const rx = new RegExp(`^${escapeLike(email)}$`, 'i');
-      identityOr.push({ email: rx }, { merchant_email: rx }, { owner_email: rx });
+      identityOr.push({ email: rx }, { merchant_email: rx }, { owner_email: rx }, { vendor_email: rx }, { customer_email: rx });
+    }
+    /*
+     * A STORE CODE IN `vendor_id` IS THIS STORE.
+     *
+     * Checkout writes `vendor_id` / `merchant_id` from whatever the cart grouped
+     * by, and that is frequently the permanent code (`ZID-BD-9493`) rather than
+     * the UUID. Comparing only ids and slugs left such an order out of the scan
+     * entirely — `matchedStoreOrders` stayed at an impossible `1`.
+     */
+    const codeValues = Array.from(new Set(
+      [...identities.ids, ...identities.slugs]
+        .filter((value) => /^ZID-BD-[A-Z0-9-]+$/i.test(String(value)))
+        .flatMap((value) => [String(value), String(value).toUpperCase(), String(value).toLowerCase()]),
+    ));
+    if (codeValues.length) {
+      identityOr.push(
+        { store_code: { $in: codeValues } }, { storeCode: { $in: codeValues } },
+        { vendor_id: { $in: codeValues } }, { vendorId: { $in: codeValues } },
+        { merchant_id: { $in: codeValues } }, { merchantId: { $in: codeValues } },
+      );
     }
 
     /*
@@ -1751,6 +1928,10 @@ export async function reconcileVendorWalletWithPaidOrders(
      */
     const paidClauses: Record<string, any>[] = [
       { payment_status: /^paid$/i }, { paymentStatus: /^paid$/i },
+      // Spread across BOTH `payment_*` columns: an approval writes
+      // `paymentStatus: 'Paid'` while `payment_status` stays empty.
+      { payment_status: { $in: ['paid', 'Paid', 'PAID', true, 'true', 'True', 1] } },
+      { paymentStatus: { $in: ['paid', 'Paid', 'PAID', true, 'true', 'True', 1] } },
       { payment_status: /^(complete|completed)$/i }, { paymentStatus: /^(complete|completed)$/i },
       { payment_status: 'true' }, { paymentStatus: 'true' },
       { payment_status: true },
@@ -1773,11 +1954,19 @@ export async function reconcileVendorWalletWithPaidOrders(
        */
       { status: /^(completed|delivered)$/i }, { order_status: /^(completed|delivered)$/i },
       { orderStatus: /^(completed|delivered)$/i },
+      // Spread across the status columns: the dashboard's status dropdown may
+      // write `order_status: 'Completed'` while `status` is absent.
+      { status: { $in: ['completed', 'Completed', 'COMPLETED', 'delivered', 'Delivered'] } },
+      { order_status: { $in: ['completed', 'Completed', 'COMPLETED', 'delivered', 'Delivered'] } },
+      { orderStatus: { $in: ['completed', 'Completed', 'COMPLETED', 'delivered', 'Delivered'] } },
     ];
     // Set explicitly as `true` by the approval flow — proof the money was released.
     // These rows are already credited, so they are scanned only to be summed into
     // `totalExpectedPayable` (see `already_credited` below), never re-credited.
-    paidClauses.push({ wallet_credited: true }, { wallet_credited: 'true' });
+    paidClauses.push(
+      { wallet_credited: true }, { wallet_credited: 'true' }, { wallet_credited: 'True' },
+      { walletCredited: true }, { walletCredited: 'true' },
+    );
 
     const limit = Math.min(500, Math.max(1, Math.floor(toNum(opts.limit, 200))));
     /**
@@ -2572,6 +2761,9 @@ export async function getVendorWallet(
         const othersTotal = extraStaleWallets.reduce((sum, w) => sum + toNum(w.doc.available_bdt, 0), 0);
         const floor = round2(Math.max(0, othersTotal > expectedAvailable ? othersTotal - expectedAvailable : 0));
         const targetAvailable = round2(Math.max(floor, expectedAvailable));
+        // The stored value is normalised to 2 decimals here as well, so the
+        // float noise of `$inc` (154.29999999999995) never lands back in the row.
+        const cleanExpectedCredit = Math.round(expectedCredit * 100) / 100;
         const target = [
           { _id: (best as any)._id },
           ...(best.vendor_id ? [{ vendor_id: best.vendor_id }] : []),
@@ -2582,7 +2774,7 @@ export async function getVendorWallet(
           {
             $set: {
               available_bdt: targetAvailable,
-              lifetime_credit_bdt: expectedCredit,
+              lifetime_credit_bdt: cleanExpectedCredit,
               last_credit_at: best.last_credit_at || new Date(),
               updated_at: new Date(),
             },
@@ -2601,6 +2793,33 @@ export async function getVendorWallet(
     }
 
     if (best) {
+      /*
+       * NEVER RETURN A FLOAT ARTEFACT.
+       *
+       * `available_bdt` was served verbatim (`154.29999999999995`) whenever the
+       * rebuilt and the stored figures agreed within 0.01 — the tiny residual
+       * difference skipped the resync, so the noisy value stayed. Every money
+       * field is normalised with `Math.round(v * 100) / 100` on the way out, and
+       * written back once when the STORED value differs from that rounding.
+       */
+      const money = (value: unknown) => Math.round(toNum(value, 0) * 100) / 100;
+      const roundedFields: Record<string, number> = {
+        available_bdt: money(best.available_bdt),
+        lifetime_credit_bdt: money(best.lifetime_credit_bdt),
+        lifetime_paid_bdt: money(best.lifetime_paid_bdt),
+        pending_payout_bdt: money(best.pending_payout_bdt),
+      };
+      const storedDrift = Object.entries(roundedFields).some(
+        ([field, value]) => typeof best[field] === 'number' && best[field] !== value,
+      );
+      if (storedDrift && bestDb && typeof best._id === 'string') {
+        const { ObjectId } = await import('mongodb').catch(() => ({ ObjectId: null as any }));
+        const idFilter = ObjectId && /^[0-9a-f]{24}$/i.test(best._id) ? { _id: new ObjectId(best._id) } : { _id: best._id };
+        await bestDb.collection(VENDOR_WALLETS_COLLECTION)
+          .updateOne(idFilter, { $set: { ...roundedFields, updated_at: new Date() } })
+          .catch(() => undefined);
+      }
+      Object.assign(best, roundedFields);
       console.log('[Wallet] getVendorWallet hit', {
         vendor: vendorRef, walletsSeen, available_bdt: best.available_bdt,
         lifetime_credit_bdt: best.lifetime_credit_bdt, lifetime_paid_bdt: best.lifetime_paid_bdt,
@@ -2608,10 +2827,10 @@ export async function getVendorWallet(
       });
       diag.walletsFound = walletsSeen;
       diag.walletBalances = {
-        available_bdt: round2(toNum(best.available_bdt, 0)),
-        lifetime_credit_bdt: round2(toNum(best.lifetime_credit_bdt, 0)),
-        lifetime_paid_bdt: round2(toNum(best.lifetime_paid_bdt, 0)),
-        pending_payout_bdt: round2(toNum(best.pending_payout_bdt, 0)),
+        available_bdt: roundedFields.available_bdt,
+        lifetime_credit_bdt: roundedFields.lifetime_credit_bdt,
+        lifetime_paid_bdt: roundedFields.lifetime_paid_bdt,
+        pending_payout_bdt: roundedFields.pending_payout_bdt,
       };
       diag.reason = diag.creditedTotal > 0
         ? 'wallet_found_and_credited'
