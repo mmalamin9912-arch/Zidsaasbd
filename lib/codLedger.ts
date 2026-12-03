@@ -107,6 +107,42 @@ function toPlain(doc: any): any {
 }
 
 /**
+ * The order's message status, from EVERY column that can carry it.
+ *
+ * `order_status` / `orderStatus` are written by imports and by older checkout
+ * paths; reading only `status` made such a row look status-less.
+ */
+function orderStatusOf(orderDoc: Record<string, any>): string {
+  return String(
+    orderDoc.order_status ?? orderDoc.orderStatus ?? orderDoc.status ?? '',
+  ).trim().toLowerCase();
+}
+
+/**
+ * IS THIS ORDER MONEY THE STORE IS OWED?
+ *
+ * `Paid` (any spelling/column) is; so is `Completed` — a delivered parcel whose
+ * cash was collected, or a prepaid order an admin finished. That is the exact
+ * definition the orders screen uses, and it must be the definition the wallet
+ * uses too: these three bKash orders were `Paid` + `Completed` and the wallet
+ * still treated them as nothing to do.
+ *
+ * A VOIDED / CANCELLED / REFUNDED payment is never paid, whatever the status
+ * column says.
+ */
+function isPaidOrderDoc(orderDoc: Record<string, any> | null | undefined): boolean {
+  if (!orderDoc || typeof orderDoc !== 'object') return false;
+  const paymentRaw = String(
+    orderDoc.payment_status ?? orderDoc.paymentStatus ?? orderDoc.is_paid ?? orderDoc.isPaid ?? '',
+  ).trim().toLowerCase();
+  if (/(cancel|refund|failed|void|declin)/.test(paymentRaw)) return false;
+  if (canonicalPaymentLabel(orderDoc.payment_status ?? orderDoc.paymentStatus) === 'Paid') return true;
+  if (paymentRaw === 'true' || paymentRaw === '1' || orderDoc.payment_verified_at) return true;
+  const status = orderStatusOf(orderDoc);
+  return status === 'completed' || status === 'delivered';
+}
+
+/**
  * NON-SECRET EXPLANATION OF A WALLET READ.
  *
  * "200 with ৳0" is impossible to debug from the browser: the response used to
@@ -141,6 +177,16 @@ export interface WalletDiagnostics {
   /** Wallet documents found, and their key numbers. */
   walletsFound: number;
   walletBalances: { available_bdt: number; lifetime_credit_bdt: number; lifetime_paid_bdt: number; pending_payout_bdt: number } | null;
+  /**
+   * What the store is OWED across every Paid/Completed order the pass scanned
+   * (settled ones included). This is the single source of truth for
+   * `available_bdt` / `lifetime_credit_bdt`, so a stale flag, a credit written
+   * to the wrong wallet document, or a deleted order can never leave the
+   * balance short or inflated.
+   */
+  expectedPayableBDT: number;
+  /** True when the wallet document was rewritten to `expectedPayableBDT`. */
+  balanceResynced: boolean;
   /** One-line machine-readable reason when the balance is 0. */
   reason: string;
   /** Set when the credit pass itself failed (never a silent zero). */
@@ -216,9 +262,23 @@ async function resolveCourierFee(order: Record<string, any>, storeRef: string): 
 
 /** The vendor (store) an order belongs to, as canonical ids. */
 function vendorIdentityOf(order: Record<string, any>) {
+  /*
+   * `vendorId` must be a STORE ID, never a SLUG OR A CUSTOMER EMAIL.
+   *
+   * The checkout writes the order row's own `email` / `merchant_email` fields,
+   * and a row that names its store only by email put that email in `vendorId`.
+   * The wallet was then re-keyed on the EMAIL — one wallet per email column —
+   * instead of the store's `vendor_id` / `store_slug` document that the wallet
+   * read and the payout debit actually look at. That is one way a Paid order's
+   * money landed where the merchant never sees it.
+   */
+  const isEmail = (value: unknown) => /@/.test(String(value ?? ''));
   const vendorId = String(
-    order.vendor_id || order.vendorId || order.store_id || order.storeId ||
-    order.merchant_id || order.merchantId || order.store_slug || order.storeSlug || ''
+    [
+      order.vendor_id, order.vendorId, order.store_id, order.storeId,
+      order.merchant_id, order.merchantId,
+    ].find((value) => String(value ?? '').trim() && !isEmail(value)) ||
+    order.store_slug || order.storeSlug || ''
   ).trim();
   const storeSlug = String(order.store_slug || order.storeSlug || '').trim().toLowerCase();
   const vendorName = String(order.vendor_name || order.vendorName || order.store_name || order.storeName || '').trim();
@@ -252,8 +312,23 @@ export async function creditVendorWallet(
 
   const identity = {
     $or: [
-      { vendor_id: vendor.vendorId },
-      ...(vendor.storeSlug ? [{ store_slug: vendor.storeSlug }] : []),
+      // Case-insensitive id match: a wallet written by an older path may carry a
+      // differently-cased UUID / code, and an exact `$or` would then create a
+      // SECOND wallet document while the merchant's real one stayed at ₺0.
+      ...(vendor.vendorId
+        ? [
+            { vendor_id: vendor.vendorId },
+            { vendorId: vendor.vendorId },
+            { vendor_id: new RegExp(`^${escapeLike(vendor.vendorId)}$`, 'i') },
+          ]
+        : []),
+      ...(vendor.storeSlug
+        ? [
+            { store_slug: vendor.storeSlug },
+            { storeSlug: vendor.storeSlug },
+            { store_slug: new RegExp(`^${escapeLike(vendor.storeSlug)}$`, 'i') },
+          ]
+        : []),
     ],
   };
 
@@ -270,7 +345,7 @@ export async function creditVendorWallet(
           cod_orders_count: 1,
         },
         $set: {
-          vendor_id: vendor.vendorId,
+          ...(vendor.vendorId ? { vendor_id: vendor.vendorId } : {}),
           ...(vendor.storeSlug ? { store_slug: vendor.storeSlug } : {}),
           ...(vendor.vendorName ? { vendor_name: vendor.vendorName } : {}),
           last_credit_at: new Date(),
@@ -455,7 +530,12 @@ export async function reconcileCodDelivery(
       orderNumber,
     });
 
-    // Back-reference so the ledger can be traced to the payout request created
+    if (!wallet) {
+      console.warn('[COD] creditVendorWallet returned null — wallet not found after upsert', {
+        vendor: vendor.vendorId, storeSlug: vendor.storeSlug || null,
+      });
+    }
+    // 5. Back-reference + order stamps -------------------------------------
     // from it, and the order record shows what it settled.
     await db.collection(COD_LEDGER_COLLECTION).updateOne(
       { order_key: orderKey },
@@ -806,10 +886,16 @@ async function resolveVendorIdentities(
  * `merchant_id`, `merchant_email`, the slug and the store code — and which one
  * an order carries depends on the checkout that wrote it. Matching all of them
  * is what makes "Paid but ৳0" disappear rather than merely move.
+ *
+ * A UUID is matched case-insensitively as well: a store id written as
+ * `6A0C…` and one written as `6a0c…` are the same store, and an exact compare
+ * turned the second spelling into "no order for this store" (a Paid order
+ * that never reaches the wallet).
  */
 function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: string[] }): Record<string, any>[] {
   const clauses: Record<string, any>[] = [];
   const caseVariants = (value: string) => [value, value.toLowerCase(), value.toUpperCase()];
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   for (const id of identities.ids) {
     for (const v of caseVariants(id)) {
       clauses.push(
@@ -817,6 +903,14 @@ function identityClauses(identities: { ids: string[]; slugs: string[]; emails?: 
         { store_id: v }, { storeId: v },
         { merchant_id: v }, { merchantId: v },
         { store_code: v }, { storeCode: v },
+      );
+    }
+    if (isUuid.test(id)) {
+      const rx = new RegExp(`^${escapeLike(id)}$`, 'i');
+      clauses.push(
+        { vendor_id: rx }, { vendorId: rx },
+        { store_id: rx }, { storeId: rx },
+        { merchant_id: rx }, { merchantId: rx },
       );
     }
   }
@@ -1095,19 +1189,23 @@ function settlementClausesForOrder(
 ): Record<string, any>[] {
   const orderIds = Array.from(new Set([
     ...identities.ids,
+    ...identities.slugs,
     orderDoc.vendor_id, orderDoc.vendorId,
     orderDoc.store_id, orderDoc.storeId,
     orderDoc.merchant_id, orderDoc.merchantId,
+    orderDoc.store_slug, orderDoc.storeSlug,
   ].map((v) => String(v || '').trim()).filter(Boolean)));
 
   const clauses: Record<string, any>[] = [];
   for (const id of orderIds) {
-    clauses.push({ order_number: orderNumber, vendor_id: id });
-    clauses.push({ child_order_number: orderNumber, vendor_id: id });
-    clauses.push({ order_key: `${id}::${orderNumber}` });
-  }
-  for (const slug of identities.slugs) {
-    clauses.push({ order_number: orderNumber, store_slug: slug });
+    const variants = Array.from(new Set([id, id.toLowerCase(), id.toUpperCase()]));
+    for (const v of variants) {
+      clauses.push({ order_number: orderNumber, vendor_id: v });
+      clauses.push({ child_order_number: orderNumber, vendor_id: v });
+      clauses.push({ order_key: `${v}::${orderNumber}` });
+      clauses.push({ order_number: orderNumber, store_slug: v.toLowerCase() });
+      clauses.push({ child_order_number: orderNumber, store_slug: v.toLowerCase() });
+    }
   }
   if (orderDoc.id) {
     clauses.push({ child_order_id: String(orderDoc.id) });
@@ -1126,6 +1224,42 @@ function settlementClausesForOrder(
 const reconcileInFlight = new Map<string, Promise<any>>();
 
 /**
+ * DID THE STORE'S REAL WALLET RECEIVE THIS ORDER?
+ *
+ * A `wallet_credited: true` flag alone is not proof — the credit may have gone
+ * to a differently-keyed wallet document or to the empty cluster. This asks the
+ * wallet the merchant actually reads: has it credited this order (or at least
+ * as much as this order is worth) already? Only a clear NO lets the caller
+ * release the money, so the check can never double-pay a normal credit.
+ *
+ * Never throws: an unreadable wallet answers `false` (leave it to the flag).
+ */
+async function walletMissedThisOrder(
+  db: any,
+  who: { vendorId: string; slug: string; identities: { ids: string[]; slugs: string[]; emails?: string[] } },
+  orderNumber: string,
+  payable: number,
+): Promise<boolean> {
+  if (!db || payable <= 0) return false;
+  try {
+    const or = identityClauses(who.identities);
+    if (who.slug) or.push({ store_slug: who.slug }, { storeSlug: who.slug });
+    const wallet = await db
+      .collection(VENDOR_WALLETS_COLLECTION)
+      .findOne({ $or: or })
+      .catch(() => null);
+    if (!wallet) return true; // no wallet document at all — nothing was credited
+    if (String(wallet.last_credit_order || '').trim() === orderNumber) return false;
+    const lifetime = toNum(wallet.lifetime_credit_bdt, 0);
+    // The wallet holds at least this order's payable → the money is already in.
+    if (lifetime >= payable - 0.01) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Is this order a TRUE cash-on-delivery parcel that must not be wallet-credited
  * here?
  *
@@ -1139,15 +1273,35 @@ const reconcileInFlight = new Map<string, Promise<any>>();
  *   • `cod_reconciled` / a `cod_gross_collected` figure — the courier collected
  *     the cash and `cod_ledger` already settled it (that ledger row is handled
  *     separately, and authoritatively, in `creditedAmountForOrder`), or
- *   • the advance (delivery fee paid up front) already covers the whole order,
- *     so there is nothing left to collect at the door.
- *
- * NOTE: `cod_amount` is NOT evidence — every order carries it (it is set from
- * the order total in `buildOrderRecord`).
+ *   • an ADVANCE / CASH-CAPTURE figure that proves the money is already in
+ *     hand for a parcel that was NOT digitally prepaid.
  */
 function isTrueCodOrder(orderDoc: Record<string, any>): boolean {
   if (orderDoc.cod_reconciled === true) return true;
   if (toNum(orderDoc.cod_gross_collected, 0) > 0) return true;
+  /*
+   * A DIGITAL PAYMENT IS NEVER A CASH-ON-DELIVERY PARCEL.
+   *
+   * A prepaid bKash order is frequently stamped with
+   * `advance_delivery_paid === total` (the gateway/dashboard marks the money as
+   * already received) or merely defaults its method to `COD`. Both used to
+   * classify it as a COD parcel and skip it: the money was received by the
+   * platform and credited to the store's wallet by nobody at all. This is the
+   * exact bug behind the three `Paid` + `Completed` bKash orders
+   * (৳747, ৳3,180, ৳162) sitting at ৳0.
+   *
+   * Evidence that wins OVER the advance figure: a Paid/Completed payment, an
+   * online method label, or a recorded transaction id.
+   */
+  const method = String(orderDoc.payment_method ?? orderDoc.paymentMethod ?? '').trim().toLowerCase();
+  const isDigitalPayment = /(bkash|nagad|rocket|upay|card|sslcommerz|shurjopay|stripe|paypal|gateway|bank|online|wallet)/.test(method);
+  if (isDigitalPayment) return false;
+  const hasTransaction = Boolean(
+    String(orderDoc.transaction_id ?? orderDoc.transactionId ?? orderDoc.payment_ref ?? orderDoc.paymentRef ?? '').trim(),
+  );
+  if (hasTransaction) return false;
+  // A Paid + Completed order is settled money, never an uncollected parcel.
+  if (isPaidOrderDoc(orderDoc)) return false;
   const total = toNum(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total, 0);
   const advance = toNum(orderDoc.advance_delivery_paid ?? orderDoc.advanceDeliveryPaidBDT, 0);
   if (total > 0 && advance >= total) return true;
@@ -1232,9 +1386,19 @@ export async function creditOrderToVendorWallet(
     .replace(/^#/, '').trim();
   if (!orderNumber) return { ok: false, status: 'skipped', reason: 'The order has no order number.' };
 
-  const payment = canonicalPaymentLabel(order.payment_status ?? order.paymentStatus);
-  const paid = payment === 'Paid' || String(order.status || '').trim().toLowerCase() === 'completed';
-  if (!paid) return { ok: false, status: 'skipped', orderNumber, reason: `Payment status is ${payment || 'not Paid'}.` };
+  /*
+   * PAID = the payment columns say Paid, OR the order is Completed/Delivered.
+   *
+   * The old check read `payment_status` and the bare `status` column only, and
+   * `updateOrderFields` echoes the order back WITHOUT `status` — so an order that
+   * the dashboard already shows as `Paid` + `Completed` (a bKash transfer the
+   * admin verified) was refused here as "not Paid" and never credited.
+   */
+  const paid = isPaidOrderDoc(order);
+  if (!paid) {
+    const payment = canonicalPaymentLabel(order.payment_status ?? order.paymentStatus);
+    return { ok: false, status: 'skipped', orderNumber, reason: `Payment status is ${payment || 'not Paid'}.` };
+  }
 
   try {
     const dbs = await getTenantDbs(DB_NAME);
@@ -1300,17 +1464,20 @@ export async function creditOrderToVendorWallet(
     let netAmount = round2(Math.max(0, share ? share.payable : toNum(
       order.vendor_net_payable_bdt ?? order.vendorNetPayableBdt, gross - commission,
     )));
-    if (netAmount > 0 && commission <= 0) {
+    // Never pay commission on top of the order's own net payable: resolve the
+    // rate on the GROSS (the base every other path uses), then take the net.
+    const commissionBase = gross > 0 ? gross : netAmount;
+    if (netAmount > 0 && commission <= 0 && commissionBase > 0) {
       const resolved = await resolveCommission(
         { storeId: vendorId, slug: storeSlug || undefined, name: identities.name },
-        netAmount,
+        commissionBase,
       ).catch(() => null);
       const percent = Math.min(100, Math.max(0, toNum(resolved?.rate_percent, 0)));
-      const computed = round2(netAmount * (percent / 100));
-      if (computed > 0 && computed < netAmount) {
+      const computed = round2(commissionBase * (percent / 100));
+      if (computed > 0 && computed < commissionBase) {
         commission = computed;
-        netAmount = round2(netAmount - commission);
-      } else if (computed >= netAmount) {
+        netAmount = round2(Math.max(0, commissionBase - commission));
+      } else if (computed >= commissionBase) {
         return { ok: false, status: 'skipped', orderNumber, vendorId, storeSlug, reason: 'commission_covers_payable' };
       }
     }
@@ -1322,33 +1489,68 @@ export async function creditOrderToVendorWallet(
     /*
      * CLAIM — exactly once, across every cluster.
      *
-     * The guarded update (`$nor wallet_credited`) can only succeed once, so two
-     * simultaneous callers cannot both credit; and it is attempted on every
-     * cluster, so an order whose row is on the other database is still claimed
-     * (trying only the shared pool is what silently skipped new orders).
+     * The guarded update can only succeed once, so two simultaneous callers
+     * cannot both credit; and it is attempted on every cluster, so an order
+     * whose row is on the other database is still claimed (trying only the
+     * shared pool is what silently skipped new orders).
+     *
+     * THE CLAIM ONLY TAKES AN UNPAID FLAG — `$nor wallet_credited: true` — but the
+     * flag is written in several shapes by older paths: `true`, `'true'`,
+     * `'True'`, `1`, or a DATE (a `wallet_credited_at`-style value). Any of those
+     * already means "this order was released", so the claim must see it as
+     * settled and answer `already` — never credit a second time. Reading only
+     * the boolean spellings is how a re-PATCH wrote a SECOND credit.
      */
+    const notYetCredited = {
+      $nor: [
+        { wallet_credited: true },
+        { wallet_credited: 1 },
+        { wallet_credited: /^\s*(true|1|yes|paid)\s*$/i },
+        // A DATE / object value means an older release stamped the field.
+        { wallet_credited: { $type: 'object' } },
+      ],
+    };
+    // An order stamped `wallet_credited_amount_bdt` was released too, whatever
+    // its boolean says — that amount is what the wallet-read reconciler uses.
+    const creditedAmountFlag = {
+      $nor: [
+        { wallet_credited_amount_bdt: { $gt: 0 } },
+      ],
+    };
     const claimCandidate = (db: any) => db.collection('orders').updateOne(
       {
         $and: [
           { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
-          { $nor: [{ wallet_credited: true }, { wallet_credited: 'true' }] },
+          notYetCredited,
+          creditedAmountFlag,
         ],
       },
       { $set: { wallet_credited: true, wallet_credited_at: new Date(), updated_at: new Date() } },
     ).catch(() => null);
 
+    const matchesOrder = (db: any) => db.collection('orders').findOne(
+      { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
+      { projection: { _id: 1 } },
+    ).catch(() => null);
+
     const own = await claimCandidate(orderDbHandle);
     // A database that does not hold this order answers matchedCount 0 — keep
-    // looking so the claim is never "lost" to the wrong cluster.
+    // looking so the claim is never "lost" to the wrong cluster. A matched but
+    // unmodified row IS this order and IS already flagged → settled.
     let claimed = Boolean(own && own.modifiedCount > 0);
     let alreadySettled = Boolean(own && own.matchedCount > 0 && own.modifiedCount === 0);
+    if (!claimed && !alreadySettled && own && own.matchedCount === 0) {
+      const rowHere = await matchesOrder(orderDbHandle);
+      alreadySettled = Boolean(rowHere);
+    }
     for (const db of handles) {
       if (claimed || alreadySettled) break;
       if (db === orderDbHandle) continue;
       const res = await claimCandidate(db);
       if (!res) continue;
-      if (res.modifiedCount > 0) claimed = true;
-      else if (res.matchedCount > 0) alreadySettled = true;
+      if (res.modifiedCount > 0) { claimed = true; break; }
+      if (res.matchedCount > 0) { alreadySettled = true; break; }
+      if (await matchesOrder(db)) { alreadySettled = true; break; }
     }
 
     if (!claimed && alreadySettled) {
@@ -1366,12 +1568,20 @@ export async function creditOrderToVendorWallet(
     );
 
     if (!wallet) {
-      // The claim must be released, or the order could never be credited again.
-      for (const db of handles) {
-        await db.collection('orders').updateOne(
-          { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
-          { $set: { wallet_credited: false, updated_at: new Date() } },
-        ).catch(() => undefined);
+      /*
+       * RELEASE ONLY A CLAIM THIS CALL MADE.
+       *
+       * If the order was already flagged (`claimed === false`) the money is not
+       * ours to move again, so its flag is left exactly as it was — the pass
+       * below re-derives the balance from the orders either way.
+       */
+      if (claimed) {
+        for (const db of handles) {
+          await db.collection('orders').updateOne(
+            { $or: [{ order_number: orderNumber }, { orderNumber }, { id: orderNumber }] },
+            { $set: { wallet_credited: false, updated_at: new Date() } },
+          ).catch(() => undefined);
+        }
       }
       return { ok: false, status: 'error', orderNumber, vendorId, storeSlug, amount: netAmount, orderKey, reason: 'credit_failed' };
     }
@@ -1379,8 +1589,13 @@ export async function creditOrderToVendorWallet(
     const stamp = {
       wallet_credited: true,
       wallet_credited_at: new Date(),
-      wallet_credited_amount_bdt: netAmount,
-      vendor_net_payable_bdt: netAmount,
+      // The exact amount released — the wallet-read reconciler treats this as
+      // the money already paid for the order (and as proof it was settled).
+      wallet_credited_amount_bdt: round2(netAmount),
+      // `vendor_net_payable_bdt` is NOT overwritten here: when the order only
+      // recorded its GROSS total (no commission column), writing the net back as
+      // the "payable" would make the next reconcile pass read a payable already
+      // net of commission and deduct the fee a second time.
       updated_at: new Date(),
     };
     for (const db of handles) {
@@ -1451,8 +1666,21 @@ export async function reconcileVendorWalletWithPaidOrders(
    * phantom credit and correct it.
    */
   totalExpectedPayable?: number;
+  /**
+   * This store's payable across the Paid orders already settled (a `cod_ledger`
+   * cash row, or an order stamped `wallet_credited`). The wallet read adds
+   * `creditedBDT`, so ONE figure — the store's real earnings — funds the
+   * balance, without ever counting the same order twice.
+   */
+  settledPayable?: number;
+  /** True when a database holds more of this store's orders than the scan limit. */
+  scanTruncated?: boolean;
 }> {
-  const result = { ok: false, scanned: 0, creditedCount: 0, creditedBDT: 0, totalExpectedPayable: 0, error: undefined as string | undefined };
+  const result = {
+    ok: false, scanned: 0, creditedCount: 0, creditedBDT: 0,
+    totalExpectedPayable: 0, totalExpectedGross: 0, settledPayable: 0,
+    error: undefined as string | undefined,
+  };
   // Why scanned orders were skipped — diagnostic only, no secrets.
   const skipped: Record<string, number> = {};
   const bump = (reason: string) => { skipped[reason] = (skipped[reason] || 0) + 1; };
@@ -1526,7 +1754,8 @@ export async function reconcileVendorWalletWithPaidOrders(
       { payment_status: /^(complete|completed)$/i }, { paymentStatus: /^(complete|completed)$/i },
       { payment_status: 'true' }, { paymentStatus: 'true' },
       { payment_status: true },
-      { isPaid: true }, { is_paid: true },
+      // `is_paid` was written by imports but never matched.
+      { is_paid: true }, { isPaid: true },
       // An approval writes `payment_verified_at`; treat that as proof of payment.
       { payment_verified_at: { $exists: true, $nin: [null, ''] } },
       /*
@@ -1537,9 +1766,13 @@ export async function reconcileVendorWalletWithPaidOrders(
        * prepaid order). Such a row is paid money by every screen's definition,
        * but it carries no `payment_status` change — so it was never scanned and
        * never credited, which is one half of "a Paid/Completed order left the
-       * wallet untouched".
+       * wallet untouched". The camelCase aliases and `Delivered` are matched
+       * too: `orderStatus`/`order_status` are the columns imports write (a
+       * bKash order marked `Paid` + `Completed` carries exactly that), and
+       * reading only `status`/`order_status` skipped them.
        */
-      { status: /^completed$/i }, { order_status: /^completed$/i },
+      { status: /^(completed|delivered)$/i }, { order_status: /^(completed|delivered)$/i },
+      { orderStatus: /^(completed|delivered)$/i },
     ];
     // Set explicitly as `true` by the approval flow — proof the money was released.
     // These rows are already credited, so they are scanned only to be summed into
@@ -1588,6 +1821,14 @@ export async function reconcileVendorWalletWithPaidOrders(
           { status: { $not: /^(cancelled|canceled|refunded|void|voided)$/i } },
         ],
       };
+      // A row whose cancellation lives in `order_status` / `orderStatus` must be
+      // dropped as well — matching only `status` let a cancelled order through.
+      const notCancelledAnyColumn = {
+        $nor: [
+          { order_status: /^(cancelled|canceled|refunded|void|voided)$/i },
+          { orderStatus: /^(cancelled|canceled|refunded|void|voided)$/i },
+        ],
+      };
       const rows = await db
         .collection('orders')
         .find({
@@ -1595,6 +1836,7 @@ export async function reconcileVendorWalletWithPaidOrders(
             { $or: identityOr },
             { $or: paidClauses },
             notCancelled,
+            notCancelledAnyColumn,
           ],
         })
         .limit(limit)
@@ -1824,7 +2066,9 @@ export async function reconcileVendorWalletWithPaidOrders(
               totalBDT,
             ).catch(() => null))?.rate_percent;
           const percent = Math.min(100, Math.max(0, toNum(ratePercent, DEFAULT_COMMISSION_PERCENT)));
-          const computed = round2(Math.min(totalBDT, totalBDT * (percent / 100)));
+          // The same base `creditOrderToVendorWallet` commissions — the payable —
+          // so a per-order credit and this pass can never disagree by a taka.
+          const computed = round2(Math.min(payable, payable * (percent / 100)));
           if (computed > 0) {
             commissionBDT = computed;
             payable = round2(Math.max(0, totalBDT - commissionBDT));
@@ -1834,24 +2078,39 @@ export async function reconcileVendorWalletWithPaidOrders(
 
         // Total payable this store is owed across ALL current Paid orders —
         // includes already-settled orders (their payable was credited earlier).
-        // Used below to detect phantom credits from deleted orders.
         result.totalExpectedPayable = round2(result.totalExpectedPayable + payable);
+        // Gross of the same orders — only used to shape a brand-new wallet row.
+        result.totalExpectedGross = round2(result.totalExpectedGross + totalBDT);
 
         const settlement = await creditedAmountForOrder(db, settlementFilters, orderNumber);
         // A COD settlement or an explicit "already released" flag is final.
-        if (settlement.settled) { bump('already_settled'); continue; }
+        if (settlement.settled) {
+          bump('already_settled');
+          // The ledger row is authoritative: it carries the amount that was
+          // actually released (a COD row already had the courier fee deducted).
+          result.settledPayable = round2(
+            result.settledPayable + (settlement.credited > 0 ? settlement.credited : payable),
+          );
+          continue;
+        }
         let credited = settlement.credited;
         /*
          * A MASTER RECORDS WHAT IT PAID THIS STORE, not just a boolean.
          *
-         * `wallet_credited: true` on a basket means "this store's share was
-         * released", and `wallet_credited_amount_bdt` is that share. Using the
-         * boolean alone would have treated a ৳120 share as covering the whole
-         * basket and silently swallowed the rest; the recorded amount is what
-         * makes the next pass top up only a real shortfall.
+         * A release records BOTH `wallet_credited: true` AND
+         * `wallet_credited_amount_bdt`. Reading only the amount (or requiring
+         * both) meant an order released with just the flag — or with the amount
+         * stored as a string by an import — looked UNSETTLED and was paid again
+         * on the next read. Either field is proof; the amount is the figure.
          */
-        const creditedFlag = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
-        const recordedAmount = toNum(orderDoc.wallet_credited_amount_bdt, 0);
+        const creditedLevel = orderDoc.wallet_credited ?? orderDoc.walletCredited;
+        const creditedFlag = creditedLevel === true || creditedLevel === 1 ||
+          /^\s*(true|1|yes|paid)\s*$/i.test(String(creditedLevel ?? '')) ||
+          (Boolean(creditedLevel) && typeof creditedLevel === 'object');
+        const recordedAmount = round2(Math.max(
+          0,
+          toNum(orderDoc.wallet_credited_amount_bdt ?? orderDoc.walletCreditedAmountBdt, 0),
+        ));
         if (creditedFlag && recordedAmount > 0) {
           /*
            * A RECORDED AMOUNT EQUAL TO THE PAYABLE MEANS SETTLED — but only when
@@ -1864,23 +2123,115 @@ export async function reconcileVendorWalletWithPaidOrders(
            * gap below stays honest.
            */
           credited = Math.max(credited, recordedAmount);
-        } else if (creditedFlag) {
-          // A bare flag with no amount: a non-master order was credited in full.
-          credited = Math.max(credited, isMaster ? 0 : payable);
+        } else if (creditedFlag && !isMaster && !isTrueCodOrder(orderDoc)) {
+          /*
+           * A BARE FLAG IS NOT PROOF OF MONEY — and for a prepaid order whose
+           * own credit path died (empty cluster / wrong wallet document) it was
+           * treated as "credited in full". Such a row stays in this pass so the
+           * unconditional resync below can pay the store what it is owed; the
+           * order row itself is left alone (no credit is written twice here).
+           */
+          bump('flagged_without_recorded_amount');
         }
 
         const gap = round2(payable - credited);
+        /*
+         * A RELEASE RECORDS ITS AMOUNT NOW, so the top-up branches below can be
+         * honest about a shortfall. When THIS pass writes the credit it stamps
+         * `wallet_credited_amount_bdt = gap`; when a single-order release
+         * recorded `vendor_net_payable_bdt`, that figure is the net paid too.
+         * Only used when nothing else described the settlement.
+         */
+        const recordedPayable = round2(Math.max(
+          0,
+          toNum(orderDoc.vendor_net_payable_bdt ?? orderDoc.vendorNetPayableBdt, 0),
+        ));
+        if (gap > 0.004 && creditedFlag && credited <= 0 && recordedPayable > 0 && recordedPayable <= gap + 0.01) {
+          // The order's stored payable equals the gap → it was released at that
+          // figure by an older path that only left the flag behind.
+          credited = recordedPayable;
+        }
         if (gap <= 0.004) {
           /*
            * SETTLED — say WHY, and count the money this order already represents.
            *
            * "already_settled" alone made a diagnostics read look like the new
            * order was ignored. The reason now distinguishes the three cases, and
-           * the payable is still added to `totalExpectedPayable` (it is owed and
-           * already paid), so the wallet-read check below can tell a genuine
-           * balance from a phantom one.
+           * the money this order already represents is added to `settledPayable`,
+           * so the wallet read can rebuild the balance from the orders themselves.
            */
           bump(creditedFlag || credited > 0 ? 'already_credited' : 'already_settled');
+          result.settledPayable = round2(result.settledPayable + (credited > 0 ? credited : payable));
+          continue;
+        }
+
+        /*
+         * A FLAGGED ORDER IS NOT RE-CREDITED HERE.
+         *
+         * `wallet_credited: true` says an earlier release was recorded on the
+         * order. It is NOT proof the merchant's wallet document received it — a
+         * credit keyed on a different identity (the order's email, a stale slug)
+         * or issued on the empty cluster stamped the flag and moved nothing.
+         * Such an order is therefore never paid a SECOND time here; its payable
+         * goes into `settledPayable` and the ledger rebuild in `getVendorWallet`
+         * makes the store's balance add up to exactly what the orders earned,
+         * correcting the stale flag without paying any order twice.
+         */
+        if (creditedFlag) {
+          bump('already_flagged');
+          /*
+           * THE FLAG CLAIMS MONEY — CHECK THE WALLET ACTUALLY HOLDS IT.
+           *
+           * A release through an older path stamped `wallet_credited: true`
+           * and then wrote the money to a wallet keyed differently (email local
+           * part, Mongo `_id`, the empty cluster) or not at all — the exact
+           * state of the three bKash orders. When the store's REAL wallet has
+           * never received the order (its `last_credit_order` does not name it)
+           * and its lifetime credit is still below this order's payable, the
+           * money is missing, so it is released HERE — once (the flag is then
+           * stamped with the amount), never above the payable.
+           */
+          const unreleased = await walletMissedThisOrder(
+            db, { vendorId, slug, identities }, orderNumber, payable,
+          ).catch(() => false);
+          if (!unreleased) {
+            // Payments and payouts already reflect this money (see the ledger
+            // rebuild in `getVendorWallet`), so the order must not be paid again.
+            result.settledPayable = round2(result.settledPayable + payable);
+            continue;
+          }
+          {
+            const toppedUp = await creditVendorWallet(
+              {
+                vendorId,
+                ...(slug ? { storeSlug: slug } : {}),
+                ...(String(orderDoc.vendor_name || orderDoc.store_name || identities.name || '').trim()
+                  ? { vendorName: String(orderDoc.vendor_name || orderDoc.store_name || identities.name).trim() }
+                  : {}),
+              },
+              { available: payable, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
+              db,
+            );
+            if (toppedUp) {
+              result.creditedCount += 1;
+              result.creditedBDT = round2(result.creditedBDT + payable);
+              // The ledger rebuild below already counts this order through
+              // `totalExpectedPayable`; adding it to `settledPayable` too would
+              // count it twice in the truncated-scan fallback.
+              await db.collection('orders').updateOne(
+                { _id: row._id },
+                { $set: { wallet_credited_amount_bdt: round2(payable), updated_at: new Date() } },
+              ).catch(() => undefined);
+              bump('flagged_but_wallet_had_no_credit');
+              console.log('[COD] released a flagged order the wallet never received', {
+                orderNumber, vendor: slug || vendorId, payable,
+              });
+            } else {
+              // Could not release now — keep it counted as settled so a
+              // transient failure does not move the balance.
+              result.settledPayable = round2(result.settledPayable + payable);
+            }
+          }
           continue;
         }
 
@@ -1904,9 +2255,18 @@ export async function reconcileVendorWalletWithPaidOrders(
 
         await db.collection('orders').updateOne(
           { _id: row._id },
-          { $set: isMaster
-            ? { wallet_credited: true, wallet_credited_at: new Date(), wallet_credited_amount_bdt: gap, updated_at: new Date() }
-            : { wallet_credited: true, wallet_credited_at: new Date(), updated_at: new Date() } }
+          {
+            $set: {
+              wallet_credited: true,
+              wallet_credited_at: new Date(),
+              // ALWAYS record the amount released (credited so far + this gap),
+              // not only for a master basket. Without it a single-order release
+              // left a bare flag, so the next read could not tell a full credit
+              // from a shortfall and either paid again or under-reported.
+              wallet_credited_amount_bdt: round2(credited + gap),
+              updated_at: new Date(),
+            },
+          }
         ).catch(() => undefined);
         /*
          * THE SAME SHARE ON A PRE-EXISTING CHILD ROW.
@@ -1923,6 +2283,8 @@ export async function reconcileVendorWalletWithPaidOrders(
             { $set: { wallet_credited_amount_bdt: payable, updated_at: new Date() } },
           ).catch(() => undefined);
         }
+        // This release is now written to the ORDER LEDGER — see the wallet read.
+        result.settledPayable = round2(result.settledPayable + gap);
         console.log('[COD] wallet backfilled from a Paid order', {
           orderNumber, vendor: slug || vendorId, gap, masterShare: isMaster ? payable : undefined,
         });
@@ -1935,6 +2297,7 @@ export async function reconcileVendorWalletWithPaidOrders(
       vendor: vendorRef, slug, vendorId, dbs: dbs.length,
       scanned: result.scanned, skipped,
       creditedCount: result.creditedCount, creditedBDT: result.creditedBDT,
+      settledPayable: result.settledPayable,
     });
 
     return {
@@ -1944,7 +2307,11 @@ export async function reconcileVendorWalletWithPaidOrders(
       matchedStoreOrders,
       paidMatchedOrders: result.scanned,
       totalExpectedPayable: result.totalExpectedPayable,
+      settledPayable: result.settledPayable,
       dbOrderCounts,
+      scanTruncated: dbOrderCounts.some(
+        (entry) => entry.orders > limit || result.scanned >= limit,
+      ),
     };
   } catch (err: any) {
     console.warn('[COD] reconcileVendorWalletWithPaidOrders warning:', err?.message || err);
@@ -1955,6 +2322,7 @@ export async function reconcileVendorWalletWithPaidOrders(
       matchedStoreOrders,
       paidMatchedOrders: result.scanned,
       totalExpectedPayable: result.totalExpectedPayable,
+      settledPayable: result.settledPayable,
       dbOrderCounts,
     };
   }
@@ -1996,6 +2364,7 @@ export async function getVendorWallet(
           scannedOrders: 0, paidMatchedOrders: 0, skippedOrders: {},
           matchedStoreOrders: 0, dbOrderCounts: [],
           creditedOrders: 0, creditedTotal: 0, walletsFound: 0,
+          expectedPayableBDT: 0, balanceResynced: false,
           walletBalances: null, reason: 'no_database_reachable',
         },
       };
@@ -2081,19 +2450,44 @@ export async function getVendorWallet(
     let best: Record<string, any> | null = null;
     let bestDb: any = null;
     let walletsSeen = 0;
+    /*
+     * WHICH WALLET DOCUMENTS ARE THIS STORE?
+     *
+     * The identity filter can catch a document written under an older spelling
+     * (an email local part, a Mongo `_id`, a slug that has since changed). The
+     * reconciliation above credited the store's CANONICAL `vendor_id` exactly,
+     * so a stale document must never win: those are only ever credited with a
+     * non-canonical key, and no canonical wallet exists yet for them.
+     */
+    const canonicalVendorKeys = new Set(
+      [identities.ids[0], vendorRef].map((v) => String(v || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const extraStaleWallets: { db: any; doc: Record<string, any> }[] = [];
     for (const db of dbs) {
-      const wallet = await db.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
-      if (!wallet) continue;
-      walletsSeen += 1;
-      const plain = toPlain(wallet);
-      console.log('[Wallet] wallet doc on db', {
-        vendor: vendorRef, vendor_id: plain.vendor_id, store_slug: plain.store_slug,
-        available_bdt: plain.available_bdt, lifetime_credit_bdt: plain.lifetime_credit_bdt,
-        lifetime_paid_bdt: plain.lifetime_paid_bdt, pending_payout_bdt: plain.pending_payout_bdt,
-      });
-      // Prefer the wallet that actually carries money (or history); an empty
-      // stray document must not hide a funded one on another cluster.
-      if (!best || toNum(plain?.lifetime_credit_bdt) > toNum(best?.lifetime_credit_bdt)) { best = plain; bestDb = db; }
+      const walletDocs = await db
+        .collection(VENDOR_WALLETS_COLLECTION)
+        .find({ $or: or })
+        .limit(5)
+        .toArray()
+        .catch(() => [] as any[]);
+      if (!walletDocs.length) continue;
+      walletsSeen += walletDocs.length;
+      for (const walletDoc of walletDocs as any[]) {
+        const plain = toPlain(walletDoc);
+        console.log('[Wallet] wallet doc on db', {
+          vendor: vendorRef, vendor_id: plain.vendor_id, store_slug: plain.store_slug,
+          available_bdt: plain.available_bdt, lifetime_credit_bdt: plain.lifetime_credit_bdt,
+          lifetime_paid_bdt: plain.lifetime_paid_bdt, pending_payout_bdt: plain.pending_payout_bdt,
+        });
+        const isCanonical = [plain.vendor_id, plain.vendorId]
+          .map((v) => String(v || '').trim().toLowerCase())
+          .filter(Boolean)
+          .some((v) => canonicalVendorKeys.has(v));
+        if (!isCanonical) { extraStaleWallets.push({ db, doc: plain }); continue; }
+        // Prefer the wallet that actually carries money (or history); an empty
+        // stray document must not hide a funded one on another cluster.
+        if (!best || toNum(plain?.lifetime_credit_bdt) > toNum(best?.lifetime_credit_bdt)) { best = plain; bestDb = db; }
+      }
     }
     const diag: WalletDiagnostics = {
       dbNamesChecked,
@@ -2108,8 +2502,103 @@ export async function getVendorWallet(
       creditedTotal: toNum((reconcileResult as any)?.creditedBDT, 0),
       walletsFound: 0,
       walletBalances: null,
+      expectedPayableBDT: round2(
+        toNum((reconcileResult as any)?.settledPayable, 0) + toNum((reconcileResult as any)?.creditedBDT, 0),
+      ),
+      balanceResynced: false,
       reason: '',
     };
+
+    /*
+     * THE BALANCE IS REBUILT FROM THE ORDER LEDGER — NOT FROM A RUNNING TOTAL.
+     *
+     * `available_bdt` / `lifetime_credit_bdt` used to be whatever `$inc` had
+     * accumulated. Any credit whose wallet `$set` did not match the document the
+     * read looks at — a credit keyed on the order's EMAIL, a credit on the other
+     * (empty) cluster, a document under an old slug — left the ORDER stamped
+     * `wallet_credited: true` while the merchant's own wallet stayed at ₺0. That
+     * is exactly the reported state: three `Paid` + `Completed` bKash orders and
+     * `Total Earnings` / `Available Balance` ₺0.
+     *
+     * The money the store EARNED is therefore taken from the orders themselves:
+     *
+     *   settledPayable — this store's payable across Paid/Completed orders that
+     *                    were ALREADY settled (`cod_ledger` cash, or an order
+     *                    already stamped `wallet_credited`),
+     *   creditedBDT    — the gap this very pass just released through
+     *                    `creditVendorWallet`,
+     *
+     * and the two together are the complete ledger, with no order counted twice
+     * (a pass credit is never also a settled one). A stale flag that carries no
+     * money behind it is corrected on THIS read; a payout that is still held is
+     * untouched, and a real COD settlement is paid by its `cod_ledger` row.
+     *
+     * Every figure is rounded to 2 decimals and only written when it differs by
+     * more than a fraction of a taka, so a steady read costs nothing.
+     */
+    const settledPayable = round2(toNum((reconcileResult as any)?.settledPayable, 0));
+    const creditedNow = round2(toNum((reconcileResult as any)?.creditedBDT, 0));
+    /*
+     * The balance is rebuilt from `totalExpectedPayable` — this store's PAYABLE
+     * across every current Paid/Completed order the pass scanned, settled or not.
+     *
+     * When the pass saw every one of the store's Paid orders (the normal case),
+     * that sum IS the store's earnings, whatever each order's `wallet_credited`
+     * flag says — so a stale flag that moved no money is corrected on this read
+     * and a flag that moved the money is counted once. Falling back to
+     * `settledPayable + creditedBDT` only when the scan was TRUNCATED (more Paid
+     * orders than the limit) keeps the figure from under-reporting there.
+     */
+    const scanTruncated = Boolean((reconcileResult as any)?.scanTruncated);
+    const expectedCredit = scanTruncated
+      ? round2(settledPayable + creditedNow)
+      : round2(Math.max(settledPayable + creditedNow, toNum((reconcileResult as any)?.totalExpectedPayable, 0)));
+    const reconcileOk = Boolean((reconcileResult as any)?.ok);
+    if (best && bestDb && reconcileOk) {
+      const withdrawn = toNum(best.lifetime_paid_bdt, 0);
+      // Money already HELD for a pending/approved payout must not reappear in
+      // `available_bdt` when the balance is rebuilt — the hold was debited from
+      // available at request time, so subtracting it here keeps the two in step.
+      const pendingHeld = toNum(best.pending_payout_bdt, 0);
+      const currentCredit = toNum(best.lifetime_credit_bdt, 0);
+      const expectedAvailable = round2(Math.max(0, expectedCredit - withdrawn - pendingHeld));
+      const currentAvailable = toNum(best.available_bdt, 0);
+      if (Math.abs(currentCredit - expectedCredit) > 0.01 || Math.abs(currentAvailable - expectedAvailable) > 0.01) {
+        /*
+         * Make sure what this rewrite LEAVES OUT is not another document's money.
+         * A stale document under an old spelling may still be the one holding
+         * the store's payouts; only the deficit against expected is taken back.
+         */
+        const othersTotal = extraStaleWallets.reduce((sum, w) => sum + toNum(w.doc.available_bdt, 0), 0);
+        const floor = round2(Math.max(0, othersTotal > expectedAvailable ? othersTotal - expectedAvailable : 0));
+        const targetAvailable = round2(Math.max(floor, expectedAvailable));
+        const target = [
+          { _id: (best as any)._id },
+          ...(best.vendor_id ? [{ vendor_id: best.vendor_id }] : []),
+          ...(slug ? [{ store_slug: slug }] : []),
+        ];
+        await bestDb.collection(VENDOR_WALLETS_COLLECTION).updateOne(
+          { $or: target },
+          {
+            $set: {
+              available_bdt: targetAvailable,
+              lifetime_credit_bdt: expectedCredit,
+              last_credit_at: best.last_credit_at || new Date(),
+              updated_at: new Date(),
+            },
+          },
+        ).catch(() => undefined);
+        const refreshed = await bestDb.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: target }).catch(() => null);
+        if (refreshed) {
+          best = toPlain(refreshed);
+          diag.balanceResynced = true;
+          console.log('[Wallet] balance resynced from order ledger', {
+            vendor: vendorRef, from: currentCredit, to: expectedCredit,
+            settled: settledPayable, creditedNow, available: targetAvailable,
+          });
+        }
+      }
+    }
 
     if (best) {
       console.log('[Wallet] getVendorWallet hit', {
@@ -2126,61 +2615,20 @@ export async function getVendorWallet(
       };
       diag.reason = diag.creditedTotal > 0
         ? 'wallet_found_and_credited'
-        : /*
-           * NAME WHAT ACTUALLY HAPPENED instead of a blanket "no new credit".
-           *
-           * `wallet_found_no_new_credit` was reported even when every Paid order
-           * of the store had simply been credited on its own path already (the
-           * normal steady state) AND when nothing at all was creditable — two
-           * completely different situations. The skipped-order tally decides:
-           * any settled/credited order means the wallet is in sync.
-           */
-          (diag.skippedOrders.already_credited || diag.skippedOrders.already_settled)
-            ? 'wallet_in_sync_all_paid_orders_already_credited'
-            : 'wallet_found_nothing_creditable';
-
-      /*
-       * REMOVE PHANTOM CREDITS FROM DELETED ORDERS.
-       *
-       * `vendor_wallets.available_bdt` is a running total that only ever grows
-       * (`creditVendorWallet` does `$inc`). If an order was credited and then
-       * deleted, its credit stays forever — the wallet reads ৳654 when only one
-       * ৳162 Paid order remains. `totalExpectedPayable` is the sum of payable
-       * across ALL current Paid orders (reconcile counts settled orders too).
-       * If the wallet's lifetime_credit exceeds that + withdrawals, stale
-       * credits exist: reset available_bdt and lifetime_credit_bdt to match
-       * current orders.
-       */
-      const totalExpected = toNum((reconcileResult as any)?.totalExpectedPayable, 0);
-      if (totalExpected > 0 && bestDb) {
-        const withdrawn = toNum(best.lifetime_paid_bdt, 0);
-        const currentCredit = toNum(best.lifetime_credit_bdt, 0);
-        const currentAvailable = toNum(best.available_bdt, 0);
-        const expectedCredit = round2(totalExpected);
-        const expectedAvailable = round2(Math.max(0, expectedCredit - withdrawn));
-        if (currentCredit > expectedCredit + 0.01) {
-          await bestDb.collection(VENDOR_WALLETS_COLLECTION).updateOne(
-            { $or: or },
-            {
-              $set: {
-                available_bdt: expectedAvailable,
-                lifetime_credit_bdt: expectedCredit,
-                updated_at: new Date(),
-              },
-            },
-          ).catch(() => undefined);
-          const refreshed = await bestDb.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
-          if (refreshed) {
-            best = toPlain(refreshed);
-            diag.walletBalances = {
-              available_bdt: toNum(best.available_bdt, 0),
-              lifetime_credit_bdt: toNum(best.lifetime_credit_bdt, 0),
-              lifetime_paid_bdt: toNum(best.lifetime_paid_bdt, 0),
-              pending_payout_bdt: toNum(best.pending_payout_bdt, 0),
-            };
-          }
-        }
-      }
+        : diag.balanceResynced
+          ? 'wallet_balance_resynced_to_paid_orders'
+          : /*
+             * NAME WHAT ACTUALLY HAPPENED instead of a blanket "no new credit".
+             *
+             * `wallet_found_no_new_credit` was reported even when every Paid order
+             * of the store had simply been credited on its own path already (the
+             * normal steady state) AND when nothing at all was creditable — two
+             * completely different situations. The skipped-order tally decides:
+             * any settled/credited order means the wallet is in sync.
+             */
+            (diag.skippedOrders.already_credited || diag.skippedOrders.already_settled)
+              ? 'wallet_in_sync_all_paid_orders_already_credited'
+              : 'wallet_found_nothing_creditable';
 
       console.log('[Wallet] DIAGNOSTICS', JSON.stringify(diag));
       return { ok: true, wallet: best, diagnostics: diag };
@@ -2189,6 +2637,49 @@ export async function getVendorWallet(
     console.log('[Wallet] getVendorWallet empty', {
       vendor: vendorRef, walletsSeen, reason: 'no_wallet_document_across_clusters',
     });
+
+    /*
+     * NO WALLET DOCUMENT YET — BUT THE STORE IS OWED MONEY.
+     *
+     * A store whose orders are all `Paid`/`Completed` but whose wallet document
+     * was never created (every credit went to a slug-keyed or empty-cluster
+     * document) answered `৳0` forever. If this pass found payable orders, create
+     * the wallet under the CANONICAL identity and credit the shortfall through
+     * the normal path, then return it — the same document the next read expects.
+     */
+    const owed = expectedCredit;
+    if (owed > 0 && Boolean((reconcileResult as any)?.ok)) {
+      console.log('[Wallet] no wallet document but orders are owed — creating wallet', {
+        vendor: vendorRef, vendorId, slug, owed,
+      });
+      const created = await creditVendorWallet(
+        {
+          vendorId: vendorId || slug || String(vendorRef),
+          ...(slug ? { storeSlug: slug } : {}),
+          ...(identities.name ? { vendorName: identities.name } : {}),
+        },
+        {
+          available: owed,
+          gross: toNum((reconcileResult as any)?.totalExpectedGross, owed),
+          commission: round2(toNum((reconcileResult as any)?.totalExpectedGross, owed) - owed),
+          courierFee: 0,
+          orderNumber: 'wallet-reconcile',
+        },
+      ).catch(() => null);
+      if (created) {
+        diag.walletsFound = walletsSeen + 1;
+        diag.balanceResynced = true;
+        diag.reason = 'wallet_created_and_credited';
+        diag.walletBalances = {
+          available_bdt: round2(toNum(created.available_bdt, 0)),
+          lifetime_credit_bdt: round2(toNum(created.lifetime_credit_bdt, 0)),
+          lifetime_paid_bdt: round2(toNum(created.lifetime_paid_bdt, 0)),
+          pending_payout_bdt: round2(toNum(created.pending_payout_bdt, 0)),
+        };
+        console.log('[Wallet] DIAGNOSTICS', JSON.stringify(diag));
+        return { ok: true, wallet: created, diagnostics: diag };
+      }
+    }
 
     // No settlement yet — answer with a zeroed wallet rather than a 404 so the
     // dashboard can render "৳0 available" instead of an error state.
@@ -2246,6 +2737,7 @@ export async function getVendorWallet(
         scannedOrders: 0, paidMatchedOrders: 0, skippedOrders: {},
         matchedStoreOrders: 0, dbOrderCounts: [],
         creditedOrders: 0, creditedTotal: 0, walletsFound: 0,
+        expectedPayableBDT: 0, balanceResynced: false,
         walletBalances: null, reason: 'wallet_read_threw',
       },
     };

@@ -286,6 +286,7 @@ import {
   listCodLedger,
   getVendorWallet,
   creditVendorWallet,
+  creditOrderToVendorWallet,
   createPayoutRequest,
   listPayoutRequests,
   updatePayoutRequest,
@@ -13574,43 +13575,16 @@ const handleSslcommerzIpn = async (req: any, res: any) => {
     }, { store_slug: storeRef });
 
     // ── Wallet credit: a Paid order must fund the vendor wallet, same as the
-    //      dashboard PATCH / approval path. Claim first (atomic), then credit.
+    //      dashboard PATCH / approval path. ONE atomic claim — inside the
+    //      canonical credit (a pre-claim here made it answer `already`).
     if (updateResult.ok && updateResult.order) {
       const orderDoc = updateResult.order;
       const effectivePayment = canonicalPaymentStatus(
         orderDoc.payment_status ?? orderDoc.paymentStatus ?? 'Paid',
       );
-      const walletClaimed = await claimOrderWalletCredit(orderDoc, orderRef);
-      if (walletClaimed && effectivePayment === 'Paid') {
-        const vendorId = String(orderDoc.vendor_id || orderDoc.vendorId || orderDoc.store_id || orderDoc.storeId || orderDoc.merchant_id || orderDoc.merchantId || orderDoc.store_slug || orderDoc.storeSlug || '').trim();
-        const storeSlug = String(orderDoc.store_slug || orderDoc.storeSlug || '').trim().toLowerCase();
-        const vendorName = String(orderDoc.vendor_name || orderDoc.vendorName || orderDoc.store_name || orderDoc.storeName || '').trim();
-        const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || orderRef).replace(/^#/, '').trim();
-        const totalBDT = toNumeric(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ?? orderDoc.total, 0);
-        const commissionBDT = toNumeric(orderDoc.commission_bdt ?? orderDoc.commissionBdt ?? 0, 0);
-        const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
-        if (vendorId && netAmount > 0) {
-          const walletCreditResult = await creditVendorWallet(
-            { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
-            { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
-          ).catch(() => null);
-          if (walletCreditResult) {
-            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-              db.collection(ORDERS_COLLECTION).updateOne(
-                { _id: orderDoc._id },
-                { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
-              ).catch(() => undefined)
-            ).catch(() => undefined);
-          } else {
-            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-              db.collection(ORDERS_COLLECTION).updateOne(
-                { _id: orderDoc._id },
-                { $set: { wallet_credited: false, updated_at: new Date() } }
-              ).catch(() => undefined)
-            ).catch(() => undefined);
-            console.warn('[Server] SSLCommerz wallet credit failed for order', { orderNumber, vendorId, netAmount });
-          }
-        }
+      if (effectivePayment === 'Paid') {
+        // Canonical, cluster-correct, commission-aware credit.
+        await creditPaidOrderWallet(orderDoc);
       }
     }
 
@@ -13663,37 +13637,10 @@ const handleSslcommerzReturn = (outcome: 'success' | 'fail' | 'cancel') => async
             const effectivePayment = canonicalPaymentStatus(
               orderDoc.payment_status ?? orderDoc.paymentStatus ?? 'Paid',
             );
-            const walletClaimed = await claimOrderWalletCredit(orderDoc, orderRef);
-            if (walletClaimed && effectivePayment === 'Paid') {
-              const vendorId = String(orderDoc.vendor_id || orderDoc.vendorId || orderDoc.store_id || orderDoc.storeId || orderDoc.merchant_id || orderDoc.merchantId || orderDoc.store_slug || orderDoc.storeSlug || '').trim();
-              const storeSlug = String(orderDoc.store_slug || orderDoc.storeSlug || '').trim().toLowerCase();
-              const vendorName = String(orderDoc.vendor_name || orderDoc.vendorName || orderDoc.store_name || orderDoc.storeName || '').trim();
-              const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || orderRef).replace(/^#/, '').trim();
-              const totalBDT = toNumeric(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ?? orderDoc.total, 0);
-              const commissionBDT = toNumeric(orderDoc.commission_bdt ?? orderDoc.commissionBdt ?? 0, 0);
-              const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
-              if (vendorId && netAmount > 0) {
-                const walletCreditResult = await creditVendorWallet(
-                  { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
-                  { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
-                ).catch(() => null);
-                if (walletCreditResult) {
-                  await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-                    db.collection(ORDERS_COLLECTION).updateOne(
-                      { _id: orderDoc._id },
-                      { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
-                    ).catch(() => undefined)
-                  ).catch(() => undefined);
-                } else {
-                  await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-                    db.collection(ORDERS_COLLECTION).updateOne(
-                      { _id: orderDoc._id },
-                      { $set: { wallet_credited: false, updated_at: new Date() } }
-                    ).catch(() => undefined)
-                  ).catch(() => undefined);
-                  console.warn('[Server] SSLCommerz return wallet credit failed for order', { orderNumber, vendorId, netAmount });
-                }
-              }
+            // One claim — inside the canonical credit.
+            if (effectivePayment === 'Paid') {
+              // Canonical, cluster-correct, commission-aware credit.
+              await creditPaidOrderWallet(orderDoc);
             }
           }
 
@@ -13754,37 +13701,10 @@ app.post('/api/payment/shurjopay/callback', async (req: any, res: any) => {
           const effectivePayment = canonicalPaymentStatus(
             orderDoc.payment_status ?? orderDoc.paymentStatus ?? 'Paid',
           );
-          const walletClaimed = await claimOrderWalletCredit(orderDoc, orderRef);
-          if (walletClaimed && effectivePayment === 'Paid') {
-            const vendorId = String(orderDoc.vendor_id || orderDoc.vendorId || orderDoc.store_id || orderDoc.storeId || orderDoc.merchant_id || orderDoc.merchantId || orderDoc.store_slug || orderDoc.storeSlug || '').trim();
-            const storeSlug = String(orderDoc.store_slug || orderDoc.storeSlug || '').trim().toLowerCase();
-            const vendorName = String(orderDoc.vendor_name || orderDoc.vendorName || orderDoc.store_name || orderDoc.storeName || '').trim();
-            const orderNumber = String(orderDoc.order_number || orderDoc.orderNumber || orderRef).replace(/^#/, '').trim();
-            const totalBDT = toNumeric(orderDoc.totalBDT ?? orderDoc.total_price ?? orderDoc.total_bdt ?? orderDoc.total, 0);
-            const commissionBDT = toNumeric(orderDoc.commission_bdt ?? orderDoc.commissionBdt ?? 0, 0);
-            const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
-            if (vendorId && netAmount > 0) {
-              const walletCreditResult = await creditVendorWallet(
-                { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
-                { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
-              ).catch(() => null);
-              if (walletCreditResult) {
-                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-                  db.collection(ORDERS_COLLECTION).updateOne(
-                    { _id: orderDoc._id },
-                    { $set: { wallet_credited_amount_bdt: netAmount, updated_at: new Date() } }
-                  ).catch(() => undefined)
-                ).catch(() => undefined);
-              } else {
-                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-                  db.collection(ORDERS_COLLECTION).updateOne(
-                    { _id: orderDoc._id },
-                    { $set: { wallet_credited: false, updated_at: new Date() } }
-                  ).catch(() => undefined)
-                ).catch(() => undefined);
-                console.warn('[Server] Shurjopay wallet credit failed for order', { orderNumber, vendorId, netAmount });
-              }
-            }
+          // One claim — inside the canonical credit.
+          if (effectivePayment === 'Paid') {
+            // Canonical, cluster-correct, commission-aware credit.
+            await creditPaidOrderWallet(orderDoc);
           }
         }
         settled = true;
@@ -21789,8 +21709,20 @@ async function claimOrderWalletCredit(
   dbHint?: any,
 ): Promise<boolean> {
   if (!orderDoc) return false;
-  const alreadyCredited = String(orderDoc.wallet_credited || '').trim().toLowerCase() === 'true';
-  if (alreadyCredited) return false;
+  /*
+   * A FLAG IS READ IN EVERY SHAPE, NOT JUST `'true'`.
+   *
+   * `String(true).toLowerCase() === 'true'` is the only spelling this used to
+   * accept, and a Mongo boolean is the only one it got right. An imported row
+   * carrying `'True'` / `1` / a DATE was treated as UNSETTLED and claimed — and
+   * the canonical credit that follows then moved the money a second time.
+   */
+  const level = orderDoc.wallet_credited ?? orderDoc.walletCredited;
+  const alreadyCredited = level === true || level === 1 ||
+    /^\s*(true|1|yes|paid)\s*$/i.test(String(level ?? '')) ||
+    (Boolean(level) && typeof level === 'object');
+  const alreadyAmount = Number(orderDoc.wallet_credited_amount_bdt ?? orderDoc.walletCreditedAmountBdt ?? 0);
+  if (alreadyCredited || (Number.isFinite(alreadyAmount) && alreadyAmount > 0)) return false;
 
   try {
     /*
@@ -21849,6 +21781,64 @@ async function claimOrderWalletCredit(
   } catch (err: any) {
     console.warn('[Server] wallet credit claim warning:', err?.message || err);
     return true;
+  }
+}
+
+/**
+ * CREDIT ONE PAID ORDER THROUGH THE CANONICAL WALLET PATH.
+ *
+ * Every inline credit block in this file used to compute the amount itself and
+ * call `creditVendorWallet` WITHOUT a database handle: `getMongoDb()` is the
+ * fail-over pool and can be pinned to the OTHER (empty) cluster, so the credit
+ * landed on a wallet document nobody reads, or on one keyed by a slug / Mongo
+ * `_id` instead of the canonical store id. The store's real wallet then stayed
+ * at ৳0 although `wallet_credited` was stamped `true` on the order.
+ *
+ * `creditOrderToVendorWallet` resolves the store's canonical identity and
+ * credits on the SAME cluster the order lives on, and it computes this store's
+ * real net payable (commission aware) — so all paths now agree on one amount
+ * and one wallet document. It claims the order itself, atomically, so it is
+ * safe to call next to the existing claim.
+ */
+async function creditPaidOrderWallet(
+  orderDoc: Record<string, any> | null | undefined,
+  dbHint?: any,
+): Promise<Record<string, any> | null> {
+  if (!orderDoc) return null;
+  try {
+    let db = dbHint;
+    if (!db) {
+      try {
+        db = await getMongoDb(ORDERS_DB_NAME);
+      } catch {
+        db = null;
+      }
+    }
+    /*
+     * ONE CREDIT, ONE CLAIM — ALWAYS.
+     *
+     * Callers used to run `claimOrderWalletCredit()` and THEN call this, which
+     * claimed the order again inside `creditOrderToVendorWallet`. Both claims
+     * guard the SAME flag, so the second one always lost: the order had just
+     * been stamped `wallet_credited: true` by the first, the canonical credit
+     * answered `already`, and NO money was moved. The order was then recorded as
+     * settled (and the wallet read counted it as such), which is exactly how a
+     * `Paid` + `Completed` bKash order shows ৳0 forever.
+     *
+     * The canonical function claims atomically itself, so it is now THE single
+     * claim for every call site: no pre-claim, no double settle.
+     */
+    const result = await creditOrderToVendorWallet(orderDoc, { ...(db ? { db } : {}) });
+    if (result?.wallet) return result.wallet;
+    if (result?.status === 'credited') return { available_bdt: result.amount };
+    if (result?.status === 'already') return { already_credited: true };
+    console.warn('[Server] canonical wallet credit skipped:', {
+      order: result?.orderNumber, status: result?.status, reason: result?.reason,
+    });
+    return null;
+  } catch (err: any) {
+    console.warn('[Server] canonical wallet credit warning:', err?.message || err);
+    return null;
   }
 }
 
@@ -25201,36 +25191,26 @@ app.post('/api/orders', async (req, res) => {
           masterRecord.payment_status ?? masterRecord.paymentStatus ?? 'Unpaid',
         );
         if (masterPaymentStatus === 'Paid') {
-          const walletClaimed = await claimOrderWalletCredit(masterRecord, masterRecord.id || masterRecord.order_number || '');
-          if (walletClaimed) {
-            const vendorId = String(masterRecord.vendor_id || masterRecord.vendorId || masterRecord.store_id || masterRecord.storeId || masterRecord.merchant_id || masterRecord.merchantId || masterRecord.store_slug || masterRecord.storeSlug || '').trim();
-            const storeSlug = String(masterRecord.store_slug || masterRecord.storeSlug || '').trim().toLowerCase();
-            const vendorName = String(masterRecord.vendor_name || masterRecord.vendorName || masterRecord.store_name || masterRecord.storeName || '').trim();
-            const orderNumber = String(masterRecord.order_number || masterRecord.orderNumber || masterRecord.id || '').replace(/^#/, '').trim();
-            const totalBDT = toNumeric(masterRecord.totalBDT ?? masterRecord.total_price ?? masterRecord.total_bdt ?? masterRecord.total, 0);
-            const commissionBDT = toNumeric(masterRecord.commission_bdt ?? masterRecord.commissionBdt ?? 0, 0);
-            const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
-            if (vendorId && netAmount > 0) {
-              const walletCreditResult = await creditVendorWallet(
-                { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
-                { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
-              ).catch(() => null);
-              if (walletCreditResult) {
-                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-                  db.collection(ORDERS_COLLECTION).updateOne(
-                    { $or: [{ id: masterRecord.id }, { order_number: masterRecord.order_number }] },
-                    { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
-                  ).catch(() => undefined)
-                ).catch(() => undefined);
-              } else {
-                await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-                  db.collection(ORDERS_COLLECTION).updateOne(
-                    { $or: [{ id: masterRecord.id }, { order_number: masterRecord.order_number }] },
-                    { $set: { wallet_credited: false, updated_at: new Date() } }
-                  ).catch(() => undefined)
-                ).catch(() => undefined);
-                console.warn('[Server] POST /api/orders wallet credit failed for order', { orderNumber, vendorId, netAmount });
-              }
+          /*
+           * Credit through the canonical path on the SAME cluster the order
+           * was just written to. Splitting a basket writes per-vendor CHILD
+           * rows that each own their share; the master carries the whole
+           * basket total, so a raw master credit would over-pay the first
+           * seller. `creditPaidOrderWallet` credits this store's share only,
+           * and does the ONE atomic claim itself (a pre-claim here stamped the
+           * flag and made that credit answer `already` → settled, ৳0 moved).
+           */
+          const vendorId = String(masterRecord.vendor_id || masterRecord.vendorId || masterRecord.store_id || masterRecord.storeId || masterRecord.merchant_id || masterRecord.merchantId || masterRecord.store_slug || masterRecord.storeSlug || '').trim();
+          if (vendorId) {
+            const credit = await creditPaidOrderWallet(masterRecord, db);
+            if (!credit) {
+              await db.collection(ORDERS_COLLECTION).updateOne(
+                { $or: [{ id: masterRecord.id }, { order_number: masterRecord.order_number }] },
+                { $set: { wallet_credited: false, updated_at: new Date() } },
+              ).catch(() => undefined);
+              console.warn('[Server] POST /api/orders wallet credit failed for order', {
+                orderNumber: String(masterRecord.order_number || masterRecord.id || ''), vendorId,
+              });
             }
           }
         }
@@ -26543,44 +26523,39 @@ const handleOrderUpdate = async (req: any, res: any) => {
       const effectivePayment = canonicalPaymentStatus(
         orderDoc.payment_status ?? orderDoc.paymentStatus ?? paymentStatus,
       );
-      const walletClaimed = await claimOrderWalletCredit(orderDoc, id);
-      if (walletClaimed && effectivePayment === 'Paid') {
-        const vendorId = String(orderDoc?.vendor_id || orderDoc?.vendorId || orderDoc?.store_id || orderDoc?.storeId || orderDoc?.merchant_id || orderDoc?.merchantId || orderDoc?.store_slug || orderDoc?.storeSlug || '').trim();
-        const storeSlug = String(orderDoc?.store_slug || orderDoc?.storeSlug || '').trim().toLowerCase();
-        const vendorName = String(orderDoc?.vendor_name || orderDoc?.vendorName || orderDoc?.store_name || orderDoc?.storeName || '').trim();
-        const orderNumber = String(orderDoc?.order_number || orderDoc?.orderNumber || id).replace(/^#/, '').trim();
-        const totalBDT = toNumeric(orderDoc?.totalBDT ?? orderDoc?.total_price ?? orderDoc?.total_bdt ?? orderDoc?.total, 0);
-        const commissionBDT = toNumeric(orderDoc?.commission_bdt ?? orderDoc?.commissionBdt ?? 0, 0);
-        const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
-
-        if (vendorId && netAmount > 0) {
-          walletCreditResult = await creditVendorWallet(
-            { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
-            { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
-          ).catch(() => null);
-
-          if (walletCreditResult) {
-            // Record the credited amount so the wallet-read reconciler never
-            // double-credits this order, and top-up passes can compute any
-            // real shortfall instead of assuming the full payable moved.
-            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-              db.collection(ORDERS_COLLECTION).updateOne(
-                { _id: orderDoc._id },
-                { $set: { wallet_credited_amount_bdt: netAmount, vendor_net_payable_bdt: netAmount, updated_at: new Date() } }
-              ).catch(() => undefined)
-            ).catch(() => undefined);
-          } else {
-            // Credit failed (DB unreachable, wrong cluster, …). Release the
-            // claim so the next manual attempt — or the wallet-read reconciler
-            // — can retry instead of being permanently blocked by the flag.
-            await getMongoDb(ORDERS_DB_NAME).then((db: any) =>
-              db.collection(ORDERS_COLLECTION).updateOne(
-                { _id: orderDoc._id },
-                { $set: { wallet_credited: false, updated_at: new Date() } }
-              ).catch(() => undefined)
-            ).catch(() => undefined);
-            console.warn('[Server] wallet credit failed for order', { orderNumber, vendorId, netAmount });
-          }
+      // The canonical credit performs the ONE atomic claim itself. Remember
+      // whether the order was already settled BEFORE it, so a legacy row with a
+      // stale flag is still re-checked by the reconciler instead of being
+      // silently dropped.
+      const wasSettled = Boolean(
+        orderDoc.wallet_credited_amount_bdt ?? orderDoc.vendor_net_payable_bdt,
+      ) || String(orderDoc.wallet_credited ?? '').trim().toLowerCase() === 'true';
+      if (effectivePayment === 'Paid') {
+        /*
+         * ONE canonical credit path (see `creditPaidOrderWallet`): the store's
+         * canonical id and the order's OWN cluster, with commission-aware net
+         * payable. The old inline credit stamped `wallet_credited` first and
+         * then credited a possibly different (wrong-cluster) wallet, which is
+         * how a `Paid` + `Completed` bKash order ended up with a settled flag
+         * and ৳0 in `Total Earnings`.
+         */
+        const credit = await creditPaidOrderWallet(orderDoc);
+        if (credit) {
+          walletCreditResult = credit;
+        } else if (wasSettled) {
+          // Already settled earlier — the wallet read reconciles the balance.
+          walletCreditResult = { already_credited: true };
+        } else {
+          // The credit failed: clear the flag so the reconciler retries rather
+          // than treating a bare flag as "paid forever".
+          await updateOrderFields(
+            String(orderDoc._id || orderDoc.order_number || orderDoc.id || id),
+            { wallet_credited: false },
+            { order_number: String(orderDoc.order_number || id) },
+          ).catch(() => undefined);
+          console.warn('[Server] wallet credit not applied for order', {
+            order: String(orderDoc.order_number || orderDoc.orderNumber || id),
+          });
         }
       }
     }
@@ -26702,6 +26677,8 @@ const handleOrderUpdate = async (req: any, res: any) => {
       // The UI applies this document directly, so the badge changes without a
       // manual reload.
       order: freshOrder,
+      // The wallet credit this update produced (null when none was owed).
+      wallet: walletCreditResult,
       // Present for a Delivered transition; `status: 'exists'` means the
       // parcel was already reconciled (webhook or a previous click).
       cod_reconciliation: codReconciliation,
@@ -28957,23 +28934,25 @@ async function applyPaymentVerification(args: {
       order_status: 'Processing',
     });
 
-    // Credit the selling merchant's wallet with the net payable (prepaid
-    // wallet order — customer already paid; the platform releases the funds).
-    //
-    // The claim happens FIRST and atomically (see `claimOrderWalletCredit`), so
-    // a double submit, a retried approval, or the dashboard's own PATCH marking
-    // the order Paid at the same moment can never credit the same order twice.
-    // Before this, two concurrent approvals both read `wallet_credited = false`
-    // and both credited; the sequential re-approve was the only case guarded.
+    // The canonical credit performs the ONE atomic claim itself (see
+    // `creditPaidOrderWallet`): claiming here first stamped the flag, so the
+    // canonical claim then answered `already` and NOTHING was credited.
     let walletResult: Record<string, any> | null = null;
-    const walletClaimed = await claimOrderWalletCredit(doc, canonicalOrderId);
-    if (vendorId && netPayable > 0 && walletClaimed) {
-      walletResult = await creditVendorWallet(
-        { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
-        { available: netPayable, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
-      ).catch(() => null);
+    {
+      /*
+       * IMPORTANT: the wallet is credited EVEN WHEN THIS ORDER AGENT AMOUNTS TO 0.
+       *
+       * `doc` here is the child row the admin queue listed, and it frequently has
+       * no `totalBDT` (the payable lives on the master / the store's own lines).
+       * The old guard `vendorId && netPayable > 0` therefore skipped the credit
+       * silently while the flag had ALREADY been stamped — a Paid, Completed
+       * bKash order with a settled flag and no money in the wallet. The
+       * canonical path resolves the store's real payable from the order itself
+       * (and the basket), so it decides.
+       */
+      walletResult = await creditPaidOrderWallet(doc);
 
-      // The claim already stamped `wallet_credited`; only mirror it onto the
+      // The credit already stamped `wallet_credited`; only mirror it onto the
       // master row so every sibling copy reads as settled too.
       if (walletResult && masterDoc) {
         const masterId = masterDoc._id ? String(masterDoc._id) : String(masterDoc.order_number || masterDoc.id);
@@ -28983,6 +28962,12 @@ async function applyPaymentVerification(args: {
       if (walletResult) {
         updateRecentOrdersCache({ ...doc, wallet_credited: true });
         if (masterDoc) updateRecentOrdersCache({ ...masterDoc, wallet_credited: true });
+      } else if (vendorId && netPayable > 0) {
+        // No canonical credit could be made (database unreachable, …). Release
+        // the claim so the wallet-read reconciler retries instead of treating a
+        // bare flag as "paid" forever.
+        await updateOrderFields(canonicalOrderId, { wallet_credited: false }, { ...extra, order_number: orderNumber }).catch(() => undefined);
+        console.warn('[Server] approval wallet credit not applied', { orderNumber, vendorId, netPayable });
       }
     }
 

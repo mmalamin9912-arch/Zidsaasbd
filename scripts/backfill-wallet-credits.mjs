@@ -5,11 +5,15 @@
  *   MONGODB_URI="mongodb://..." node scripts/backfill-wallet-credits.mjs
  *
  * Safety rules:
- *   • Skips COD orders (settled via cod_ledger on delivery — already idempotent).
+ *   • Skips a TRUE COD parcel (settled via cod_ledger on delivery — already
+ *     idempotent). A bKash/online order that merely defaults to 'COD' is NOT
+ *     skipped; otherwise the very orders this script exists for are missed.
  *   • Skips orders whose order_number already has a cod_ledger row (already settled).
- *   • Skips orders already carrying wallet_credited: true (already processed).
+ *   • Skips orders already settled by EITHER marker: `wallet_credited` or a
+ *     recorded `wallet_credited_amount_bdt` (so a re-run never pays twice).
  *   • Skips orders with no vendor_id or zero net amount.
- *   • Never throws — logs errors per order and continues.
+ *   • Never throws — logs errors per order and continues. Keep it READ-ONLY on
+ *     every other order/customer/product record.
  */
 import dotenv from 'dotenv';
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
@@ -65,10 +69,9 @@ async function main() {
           ],
         },
         {
-          $or: [
-            { wallet_credited: { $ne: true } },
-            { wallet_credited: { $exists: false } },
-          ],
+          // Not settled by EITHER marker: the flag or a recorded amount.
+          wallet_credited: { $nin: [true, 'true', 'True', 1] },
+          wallet_credited_amount_bdt: { $not: { $gte: 0.01 } },
         },
       ],
     },
@@ -104,10 +107,6 @@ async function main() {
     const vendorName = String(order.vendor_name || order.vendorName || order.store_name || order.storeName || '').trim();
     const storeRef = storeSlug || vendorId;
 
-    // Skip COD orders — their wallet credit happens via cod_ledger on delivery.
-    const paymentMethod = String(order.payment_method || order.paymentMethod || '').toLowerCase();
-    if (paymentMethod.includes('cod') || paymentMethod.includes('cash')) { skipped += 1; continue; }
-
     // Skip if already settled in the COD ledger for this vendor+order.
     if (storeRef && settledOrderKeys.has(`${vendorId}::${orderNumber}`)) { skipped += 1; continue; }
 
@@ -116,20 +115,40 @@ async function main() {
     const netAmount = round2(Math.max(0, totalBDT - commissionBDT));
     if (!vendorId || netAmount <= 0) { skipped += 1; continue; }
 
+    /*
+     * COD IS SETTLED BY cod_ledger ON DELIVERY — BUT A PREPAID-ISH COD ORDER IS NOT.
+     * `buildOrderRecord` defaults the label to 'COD' when checkout sends none, so a
+     * bKash / verified order commonly LOOKS like a COD parcel. A parcel is a real
+     * COD one only when the courier actually collected cash (cod_reconciled /
+     * cod_gross_collected) and the method is not a digital one; otherwise the
+     * money came in online and this script must credit it.
+     */
+    const paymentMethod = String(order.payment_method || order.paymentMethod || '').toLowerCase();
+    const digital = /(bkash|nagad|rocket|upay|card|sslcommerz|shurjopay|stripe|paypal|gateway|bank|online|wallet)/.test(paymentMethod);
+    const cashCollected = order.cod_reconciled === true || toNum(order.cod_gross_collected, 0) > 0;
+    if (!digital && cashCollected && (paymentMethod.includes('cod') || paymentMethod.includes('cash') || !paymentMethod)) {
+      skipped += 1; continue;
+    }
+
     const result = await creditVendorWallet(
       { vendorId, ...(storeSlug ? { storeSlug } : {}), ...(vendorName ? { vendorName } : {}) },
       { available: netAmount, gross: totalBDT, commission: commissionBDT, courierFee: 0, orderNumber },
     ).catch((e) => ({ ok: false, error: e?.message || e }));
 
-    if (!result || !result.ok) {
+    if (!result) {
       errors += 1;
-      console.error(`  [ERR] ${orderNumber} (${vendorId}): ${result?.error || 'credit failed'}`);
+      console.error(`  [ERR] ${orderNumber} (${vendorId}): credit failed`);
       continue;
     }
 
     await db.collection('orders').updateOne(
       { _id: order._id },
-      { $set: { wallet_credited: true, wallet_credited_at: new Date(), wallet_credited_by: 'backfill' } },
+      { $set: {
+        wallet_credited: true,
+        wallet_credited_at: new Date(),
+        wallet_credited_amount_bdt: netAmount,
+        wallet_credited_by: 'backfill',
+      } },
     ).catch(() => undefined);
 
     credited += 1;

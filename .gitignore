@@ -17,6 +17,9 @@ _grep.cjs
 _show.cjs
 _show.js
 _head.txt
+# Temporary scratch files (one-off diagnostics / simulation scripts).
+.tmp-*
+scripts/.tmp-*
 clean_checkout_defaults.cjs
 clean_fallbacks.cjs
 patch.js
