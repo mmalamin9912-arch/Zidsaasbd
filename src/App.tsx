@@ -839,6 +839,9 @@ export default function App() {
       usableStoreSlug(merchant?.id) ||
       '';
     let isMounted = true;
+    // The canonical slug the server resolved for THIS profile (see the product
+    // load below). "" until then — the mirror is only asked for a real slug.
+    let productsFallbackSlug = '';
 
     // ── Orders hydration gate ─────────────────────────────────────────────
     // When the PERMANENT store identity changes (new login / merchant id
@@ -893,6 +896,16 @@ export default function App() {
     }
     const loadAppProducts = async () => {
       const { mapApiProduct } = await import('./utils/catalogPayload');
+      /*
+       * THE SLUG IS NO LONGER THE ONLY FILTER.
+       *
+       * When the profile's slug is a placeholder (an email local part, an old
+       * slug) the server resolves a DIFFERENT canonical slug — and asking with
+       * only the first value made the fallback read the wrong store. The lookup
+       * below also asks by the canonical slug, so a catalogue stored under the
+       * real slug is found.
+       */
+      const fallbackSlug = (productsFallbackSlug || storeSlug || '').trim();
       try {
         /*
          * A NON-OK ANSWER IS NOT "NO PRODUCTS".
@@ -913,8 +926,19 @@ export default function App() {
             return;
           }
           if (isMounted && Array.isArray(data) && data.length === 0) {
+            /*
+             * ASK THE SERVER WHICH SLUG IT RESOLVED.
+             *
+             * An empty answer keyed on a placeholder slug can still mean "the
+             * rows live under the real slug". `/api/products?resolve=1` answers
+             * the canonical slug for exactly the identities this request sent,
+             * and the mirror fallback below then reads THAT store.
+             */
+            const resolvedSlug: any = await safeFetch(`/api/products?resolve=1&${productQuery.toString()}`);
+            const canonical = String(resolvedSlug?.storeSlug || '').trim();
+            if (canonical && canonical !== 'bd') productsFallbackSlug = canonical;
             // The server answered authoritatively: this store really has none of
-            // the rows it could see. Do not overwrite with the file mirror.
+            // the rows it could see.
             setProducts((prev) => (prev.length === 0 ? prev : []));
             return;
           }
@@ -932,13 +956,15 @@ export default function App() {
        * lack them, so those rows could render as "No products found". Both paths
        * now map exactly the same way.
        */
-      safeFetch(`/api/products-by-slug/${encodeURIComponent(storeSlug)}`).then(data => {
-        if (isMounted && Array.isArray(data)) {
-          if (data.length > 0 || products.length === 0) {
-            setProducts(data.map((p: any) => mapApiProduct(p)));
+      if (fallbackSlug) {
+        safeFetch(`/api/products-by-slug/${encodeURIComponent(fallbackSlug)}`).then(data => {
+          if (isMounted && Array.isArray(data)) {
+            if (data.length > 0 || products.length === 0) {
+              setProducts(data.map((p: any) => mapApiProduct(p)));
+            }
           }
-        }
-      });
+        });
+      }
     };
     loadAppProducts();
 

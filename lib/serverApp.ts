@@ -6114,6 +6114,13 @@ async function resolveStoreIdentity(rawRef: string): Promise<StoreIdentity> {
   try {
     const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
     if (isConfigured && !mongoResolved) {
+      /*
+       * NO PER-REF CACHE HERE — this lookup must not go stale in BOTH
+       * directions. It was cached for 60s, so a store row created (or fixed)
+       * in that window resolved to nothing, and every product/order row of
+       * the store became invisible to the dashboard. The probe is bounded by
+       * `supabaseFetch`'s own 2s timeout, which is what the cache existed for.
+       */
       const filter = isUuidLike(ref)
         ? `id=eq.${encodeURIComponent(ref)}`
         : STORE_CODE_RE.test(ref)
@@ -6256,7 +6263,19 @@ async function resolveStoreRefsWithCache(
     return hit.value;
   }
   const value = await resolveStoreRefs(key);
-  storeRefCache.set(key, { at: Date.now(), value });
+  /*
+   * A MISS IS NOT CACHED FOR LONG — AND A HIT IS ONLY REUSED WHEN IT RESOLVED
+   * THE SAME SPELLING.
+   *
+   * Caching a miss for 15s meant a store whose `stores` row was being written
+   * (or whose lookup briefly failed) stayed "not found" while the merchant
+   * fixed it, and every product/order request in that window filtered on a raw
+   * ref that matches nothing. Only a SUCCESSFUL resolution is cached now; a
+   * miss is simply retried on the next request.
+   */
+  if (value.storeId || value.storeCode || value.slug !== key) {
+    storeRefCache.set(key, { at: Date.now(), value });
+  }
   // Keep the map small; entries are cheap and self-expiring.
   if (storeRefCache.size > 500) {
     const oldest = Array.from(storeRefCache.entries()).sort((a, b) => a[1].at - b[1].at)[0];
@@ -6940,6 +6959,23 @@ app.get('/api/products', async (req, res) => {
     // The canonical slug decides which rows are "this store"; fall back to the
     // caller's own first ref rather than the placeholder 'bd'.
     const storeSlug = Array.from(resolvedRefs).find((s) => s && s !== 'default') || 'bd';
+    /*
+     * `?resolve=1` — ANSWER THE CANONICAL SLUG ONLY.
+     *
+     * The dashboard's profile can carry a placeholder slug (an email local
+     * part, a stale/renamed slug) while every product row is stored under the
+     * store's REAL slug. The client asks this once and then reads the mirror for
+     * the resolved value, which is what restores the catalogue instead of an
+     * empty "No products found" screen. No product data is returned here.
+     */
+    if (String(req.query.resolve ?? '') === '1') {
+      return res.status(200).json({
+        storeSlug,
+        storeIds: Array.from(resolvedStoreIds),
+        storeCodes: Array.from(resolvedStoreCodes),
+        refs: Array.from(resolvedRefs),
+      });
+    }
     if (process.env.PRODUCTS_DEBUG === '1') {
       console.log('[PRODUCTS-DEBUG] resolvedRefs=', JSON.stringify([...resolvedRefs]), 'storeSlug=', storeSlug, 'raw=', rawSlugOriginal, 'allStoreRefs=', JSON.stringify(allStoreRefs));
     }
@@ -7041,6 +7077,19 @@ app.get('/api/products', async (req, res) => {
           // Legacy rows may carry the slug in a different casing (`MyStore`).
           { store_slug: { $regex: `^${escapeStoreRefRegex(storeSlug)}$`, $options: 'i' } },
           { storeSlug: { $regex: `^${escapeStoreRefRegex(storeSlug)}$`, $options: 'i' } },
+          /*
+           * VENDOR ATTRIBUTION COLUMNS — the same ones `/api/orders` matches.
+           *
+           * A product can name its store ONLY by `vendor_id` / `seller_id` /
+           * `merchant_id` (checkout/manual/imported rows, and every row written
+           * by a path that resolved the store to its UUID or CODE while the
+           * dashboard polls with the slug). Without these clauses such a row
+           * was invisible to the merchant's own Products page while it stayed
+           * in the catalogue — exactly "No products found for this store yet"
+           * with four published products in `products`.
+           */
+          { vendor_id: storeSlug }, { vendorId: storeSlug },
+          { seller_id: storeSlug }, { sellerId: storeSlug },
         ];
         // The ALIAS the caller sent (an email local part, an older slug, …) is
         // queried too, so a row written before the store was renamed still loads.
@@ -7068,13 +7117,40 @@ app.get('/api/products', async (req, res) => {
             { storeSlug: slugRef },
             { store_slug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
             { storeSlug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
+            // A row attributed only to its seller still belongs to this store.
+            { vendor_id: slugRef }, { vendorId: slugRef },
+            { seller_id: slugRef }, { sellerId: slugRef },
           );
         }
         for (const idRef of resolvedStoreIds) {
-          mongoOr.push({ store_id: idRef }, { storeId: idRef }, { merchant_id: idRef }, { merchantId: idRef });
+          mongoOr.push(
+            { store_id: idRef }, { storeId: idRef },
+            { merchant_id: idRef }, { merchantId: idRef },
+            { vendor_id: idRef }, { vendorId: idRef },
+            { seller_id: idRef }, { sellerId: idRef },
+          );
         }
         for (const codeRef of resolvedStoreCodes) {
-          mongoOr.push({ store_code: codeRef }, { storeCode: codeRef });
+          mongoOr.push(
+            { store_code: codeRef }, { storeCode: codeRef },
+            { vendor_id: codeRef }, { vendorId: codeRef },
+            { seller_id: codeRef }, { sellerId: codeRef },
+          );
+        }
+        /*
+         * THE CODE THE DASHBOARD SENDS (`ZID-BD-9493`) — AS A CODE *AND* AS A
+         * VENDOR ATTRIBUTION VALUE. Product rows written by checkout often
+         * carry the code in `vendor_id` while their `store_code` column is
+         * empty, so matching only `store_code` missed them.
+         */
+        for (const supplied of refCandidates) {
+          if (!STORE_CODE_RE.test(supplied)) continue;
+          const codeVariants = [supplied, supplied.toUpperCase(), supplied.toLowerCase()];
+          mongoOr.push(
+            { store_code: { $in: codeVariants } }, { storeCode: { $in: codeVariants } },
+            { vendor_id: { $in: codeVariants } }, { vendorId: { $in: codeVariants } },
+            { seller_id: { $in: codeVariants } }, { sellerId: { $in: codeVariants } },
+          );
         }
         // If the original was a UUID or store_code, also match by those keys directly.
         if (isUuidLike(rawSlugOriginal)) mongoOr.push({ store_id: rawSlugOriginal }, { storeId: rawSlugOriginal });
@@ -7104,6 +7180,54 @@ app.get('/api/products', async (req, res) => {
         if (mongoProds.length > 0) {
           prods = mongoProds.map(normalizeMongoProduct);
         }
+        /*
+         * A SECOND, WIDER PASS WHEN THE FIRST FOUND NOTHING.
+         *
+         * Rows written by older imports carry the seller under a column this
+         * route never probed (`sellerId`, `owner_id`, `vendor_code`, or the
+         * store's own `_id`). They are real, published rows of THIS store —
+         * matching them is exact and store-scoped, so it can never pull in
+         * another merchant's catalogue, and it is what turns "No products found
+         * for this store yet" back into the merchant's list.
+         */
+        if (!prods.length) {
+          const wideOr: any[] = [];
+          const wideValues = Array.from(new Set([
+            ...refCandidates,
+            ...resolvedRefs,
+            ...resolvedStoreIds,
+            ...resolvedStoreCodes,
+          ].map((v) => String(v || '').trim()).filter((v) => v && v !== 'default')));
+          for (const value of wideValues) {
+            const lower = value.toLowerCase();
+            const rx = new RegExp(`^${escapeStoreRefRegex(value)}$`, 'i');
+            wideOr.push(
+              { seller_id: value }, { sellerId: value }, { seller_id: rx }, { sellerId: rx },
+              { owner_id: value }, { ownerId: value },
+              { vendor_code: lower }, { vendorCode: lower },
+              { merchant_email: lower }, { owner_email: lower },
+            );
+          }
+          if (wideOr.length) {
+            const seenWide = new Set<string>();
+            for (const catalogDb of catalogDbs) {
+              const rows = await (catalogDb.collection('products') as any)
+                .find({ $or: wideOr }).toArray().catch(() => []);
+              for (const row of Array.isArray(rows) ? rows : []) {
+                const key = String(row?.id ?? row?._id ?? '');
+                if (key && seenWide.has(key)) continue;
+                if (key) seenWide.add(key);
+                mongoProds.push(row);
+              }
+            }
+            if (mongoProds.length > 0) {
+              prods = mongoProds.map(normalizeMongoProduct);
+              console.log('[Server] GET /api/products matched by a wider store identity', {
+                store: storeSlug, count: prods.length,
+              });
+            }
+          }
+        }
       } catch (mongoErr) {
         console.warn('[Server] GET /api/products MongoDB query warning:', mongoErr);
       }
@@ -7129,13 +7253,23 @@ app.get('/api/products', async (req, res) => {
               { storeSlug: slugRef },
               { store_slug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
               { storeSlug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
+              { vendor_id: slugRef }, { vendorId: slugRef },
+              { seller_id: slugRef }, { sellerId: slugRef },
             );
           }
           for (const idRef of resolvedStoreIds) {
-            primaryOr.push({ store_id: idRef }, { storeId: idRef }, { merchant_id: idRef }, { merchantId: idRef });
+            primaryOr.push(
+              { store_id: idRef }, { storeId: idRef },
+              { merchant_id: idRef }, { merchantId: idRef },
+              { vendor_id: idRef }, { vendorId: idRef },
+              { seller_id: idRef }, { sellerId: idRef },
+            );
           }
           for (const codeRef of resolvedStoreCodes) {
-            primaryOr.push({ store_code: codeRef }, { storeCode: codeRef });
+            primaryOr.push(
+              { store_code: codeRef }, { storeCode: codeRef },
+              { vendor_id: codeRef }, { vendorId: codeRef },
+            );
           }
           const mongoProds = await (primaryDb.collection('products') as any)
             .find(primaryOr.length > 0 ? { $or: primaryOr } : { store_slug: storeSlug })
@@ -7525,10 +7659,30 @@ const handleProductUpsert = async (req: any, res: any) => {
     await writeStorePayload(payload);
 
     // 3b. MongoDB persistence
+    //
+    // THE WRITE IS VERIFIED. A silent upsert failure (a disconnected shared
+    // pool, a transient driver error) used to be only a `console.warn` while the
+    // route still answered `ok: true` — the merchant saw "saved", the product
+    // landed in the local file mirror only, and the very next Products load said
+    // "No products found for this store yet" because MongoDB is the
+    // authoritative source. The result is now checked on EVERY reachable
+    // cluster and the answer reports whether a durable row exists.
     await connectToMongoDB();
+    let persisted = false;
+    let persistError: string | null = null;
+    const writeTargets: any[] = [];
+    try {
+      for (const handle of await getAllTenantDbs()) {
+        if (handle && !writeTargets.includes(handle)) writeTargets.push(handle);
+      }
+    } catch { /* fall back to the shared pool only */ }
     if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+      if (!writeTargets.includes(mongoose.connection.db)) writeTargets.push(mongoose.connection.db);
+    }
+    const resolvedStoreId = storeId || await resolveStoreIdBySlug(store_slug).catch(() => null);
+    for (const db of writeTargets) {
       try {
-        await mongoose.connection.db.collection('products').updateOne(
+        await db.collection('products').updateOne(
           { id: product.id },
           {
             $set: {
@@ -7538,14 +7692,19 @@ const handleProductUpsert = async (req: any, res: any) => {
               ...sanitizeMongoPatch(product),
               store_slug: store_slug,
               storeSlug: store_slug,
-              ...(storeId ? { store_id: storeId } : {}),
+              // The canonical identity is written on EVERY row, so a reader that
+              // only knows one spelling (slug, UUID or code) can still find it.
+              ...(resolvedStoreId ? { store_id: resolvedStoreId, storeId: resolvedStoreId } : {}),
+              ...(resolvedStoreId ? { vendor_id: resolvedStoreId, merchant_id: resolvedStoreId } : {}),
               ...(String(body.store_code || body.storeCode || '') ? { store_code: String(body.store_code || body.storeCode) } : {}),
             }
           },
           { upsert: true }
         );
-      } catch (mongoErr) {
-        console.warn('[Server] POST /api/products MongoDB upsert warning:', mongoErr);
+        persisted = true;
+      } catch (mongoErr: any) {
+        persistError = mongoErr?.message || String(mongoErr);
+        console.warn('[Server] POST /api/products MongoDB upsert warning:', mongoErr?.message || mongoErr);
       }
     }
 
@@ -7614,6 +7773,10 @@ const handleProductUpsert = async (req: any, res: any) => {
       ok: true,
       success: true,
       product,
+      // `persisted: false` lets the dashboard warn instead of pretending the
+      // product is safe when MongoDB (the authoritative source) did not take it.
+      persisted,
+      ...(persistError ? { persistError } : {}),
     });
   } catch (err: any) {
     console.error('[Server] POST /api/products error:', err);
