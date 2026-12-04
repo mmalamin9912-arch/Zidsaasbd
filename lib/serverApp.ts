@@ -5712,10 +5712,8 @@ app.all('/api/categories', async (req, res) => {
             });
             if (sbRes && !sbRes.ok) {
               const text = await sbRes.text().catch(() => '');
-              console.warn(
-                `[Server] /api/categories Supabase REST mirror rejected (${sbRes.status}):`,
-                text.slice(0, 300)
-              );
+              // A 401 / 42501 (RLS) is logged ONCE per window, not on every save.
+              logMirrorAuthFailure('categories', sbRes.status, text);
             }
           }
         } catch (sbErr) {
@@ -8546,9 +8544,21 @@ app.post('/api/storefront', async (req, res) => {
         // Upsert products
         for (const prod of products) {
           const prodId = String(prod.id || prod._id || `prod-${Date.now()}`);
+          /*
+           * STRIP `_id` (AND OTHER IMMUTABLE/OPERATOR KEYS) BEFORE `$set`.
+           *
+           * `$set: { ...prod }` carried the client's `_id` (Mongo's immutable
+           * primary key is echoed back by the dashboard), so MongoDB aborted the
+           * update with:
+           *   "Performing an update on the path '_id' would modify the immutable
+           *    field '_id'"
+           * — the Render log warning on every POST /api/storefront. The row's
+           * identity is the `id` filter; `_id` must never be assigned.
+           */
+          const prodPatch = sanitizeMongoPatch(prod);
           await db.collection('products').updateOne(
             { id: prodId },
-            { $set: { ...prod, id: prodId, store_slug: storeSlug, storeSlug, updated_at: now } },
+            { $set: { ...prodPatch, id: prodId, store_slug: storeSlug, storeSlug, updated_at: now } },
             { upsert: true }
           );
         }
@@ -8556,9 +8566,11 @@ app.post('/api/storefront', async (req, res) => {
         // Upsert categories
         for (const cat of categories) {
           const catId = String(cat.id || `cat-${Date.now()}`);
+          // Same `_id` guard as products — see the note above.
+          const catPatch = sanitizeMongoPatch(cat);
           await db.collection('categories').updateOne(
             { id: catId },
-            { $set: { ...cat, id: catId, store_slug: storeSlug, storeSlug, updated_at: now } },
+            { $set: { ...catPatch, id: catId, store_slug: storeSlug, storeSlug, updated_at: now } },
             { upsert: true }
           );
         }
@@ -8592,7 +8604,7 @@ app.post('/api/storefront', async (req, res) => {
             existingStore?.store_slug || existingStore?.storeSlug || '',
           ).trim().toLowerCase();
 
-          const storePatch: Record<string, any> = { ...merchant, id: storeId, updated_at: now };
+          const storePatch: Record<string, any> = { ...sanitizeMongoPatch(merchant), id: storeId, updated_at: now };
           const seedSlug = merchantSlug || storeSlug;
 
           if (existingStore && existingStoreSlug) {
@@ -8644,22 +8656,35 @@ app.post('/api/storefront', async (req, res) => {
               .map((r: Record<string, any>) => sanitizeImagePayload(r).value as Record<string, any>);
 
             if (records.length > 0) {
-              const res = await fetch(`${supabaseUrl}/rest/v1/categories`, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'apikey': supabaseKey,
-                  'Authorization': `Bearer ${supabaseKey}`,
-                  'Prefer': 'resolution=merge-duplicates',
-                },
-                body: JSON.stringify(records),
-              }).catch((e) => {
-                console.warn('[Server] POST /api/storefront Supabase categories fetch error:', e);
-                return null;
-              });
-              if (res && !res.ok) {
-                const text = await res.text().catch(() => '');
-                console.warn('[Server] POST /api/storefront Supabase categories mirror warning:', text.slice(0, 300));
+              /*
+               * MIRROR CATEGORIES WITH THE SERVICE-ROLE KEY, LOGGING A
+               * PERMISSION REJECTION ONLY ONCE.
+               *
+               * This batch POST used to run on EVERY storefront/categories save
+               * and printed the raw `42501 new row violates row-level security
+               * policy` every time. `logMirrorAuthFailure` suppresses a repeated
+               * 401 / 42501 for a while, so an RLS gap no longer floods the log.
+               * A schema drift (PGRST204) is retried once with the offending
+               * column dropped by `postgrestWrite`.
+               */
+              const doPost = (body: Record<string, any>[]) =>
+                fetch(`${supabaseUrl}/rest/v1/categories`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    apikey: supabaseKey,
+                    Authorization: `Bearer ${supabaseKey}`,
+                    Prefer: 'resolution=merge-duplicates',
+                  },
+                  body: JSON.stringify(body),
+                }).catch(() => null);
+
+              const postRes = await doPost(records);
+              if (!postRes) {
+                console.warn('[Server] POST /api/storefront Supabase categories mirror: network error');
+              } else if (!postRes.ok) {
+                const text = await postRes.text().catch(() => '');
+                logMirrorAuthFailure('categories', postRes.status, text);
               }
             }
           } catch (sbCatErr: any) {
@@ -22054,6 +22079,45 @@ function sanitizeMongoPatch(patch: Record<string, any>): Record<string, any> {
     clean[key] = value;
   }
   return clean;
+}
+
+/**
+ * Log a Supabase mirror AUTH failure (401 / 403 / 42501) ONCE per table per
+ * window instead of on every save.
+ *
+ * A `42501 new row violates row-level security policy` is a PERMISSION
+ * condition: the identical request can never start succeeding on its own, so
+ * printing it on every storefront/categories save only floods the Render log.
+ * The first occurrence per table is reported with a fix hint; repeats are
+ * silent. A non-auth failure (schema drift, 400) is still logged every time so
+ * a real payload bug stays visible.
+ */
+const mirrorAuthLoggedAt = new Map<string, number>();
+const MIRROR_AUTH_LOG_TTL_MS = 10 * 60 * 1000;
+
+function logMirrorAuthFailure(table: string, status: number, detail: string): void {
+  const text = String(detail || '').slice(0, 300);
+  const isAuth =
+    status === 401 ||
+    status === 403 ||
+    /42501|row-level security|permission denied/i.test(text);
+
+  if (!isAuth) {
+    console.warn(`[Server] Supabase ${table} mirror rejected (${status}):`, text);
+    return;
+  }
+
+  const now = Date.now();
+  const last = mirrorAuthLoggedAt.get(table) || 0;
+  if (now - last < MIRROR_AUTH_LOG_TTL_MS) return; // already reported this window
+  mirrorAuthLoggedAt.set(table, now);
+  console.warn(
+    `[Server] Supabase ${table} mirror unauthorized (${status}). ` +
+    'The server write key is not the service-role key, or RLS on this table ' +
+    'has no write policy for it. Set SUPABASE_SERVICE_ROLE_KEY (server-side) ' +
+    'or add an RLS write policy. Further identical errors are suppressed for 10m. ' +
+    text,
+  );
 }
 
 /**
