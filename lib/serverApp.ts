@@ -1209,6 +1209,70 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
   return next(err);
 });
 
+/*
+ * robots.txt + sitemap.xml — SERVED EXPLICITLY, NEVER THROUGH THE SPA.
+ *
+ * Neither file existed, so `/robots.txt` fell through the SPA catch-all and
+ * answered the app's HTML. Google Search Console then read that as
+ * "blocked by robots.txt" and refused to fetch the site. These routes answer
+ * real text/xml for crawlers (they run before the static/SPA fallback), and
+ * the public files in /public are the same content for static hosting.
+ */
+function siteOrigin(req: express.Request): string {
+  const configured = String(
+    process.env.PUBLIC_SITE_URL || process.env.SITE_URL || process.env.APP_URL || ''
+  ).trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || 'zid-marketplace.onrender.com';
+  return `${proto}://${host}`;
+}
+
+app.get('/robots.txt', (req, res) => {
+  const origin = siteOrigin(req);
+  res.type('text/plain').send(
+    [
+      'User-agent: *',
+      'Allow: /',
+      '',
+      '# App / private surfaces — never index these',
+      'Disallow: /api/',
+      'Disallow: /admin',
+      'Disallow: /super-admin',
+      'Disallow: /dashboard',
+      'Disallow: /login',
+      'Disallow: /signin',
+      'Disallow: /register',
+      'Disallow: /signup',
+      'Disallow: /checkout',
+      '',
+      `Sitemap: ${origin}/sitemap.xml`,
+      '',
+    ].join('\n')
+  );
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  const origin = siteOrigin(req);
+  const urls = [
+    { loc: `${origin}/`, changefreq: 'daily', priority: '1.0' },
+    { loc: `${origin}/marketplace`, changefreq: 'daily', priority: '0.9' },
+    { loc: `${origin}/pricing`, changefreq: 'weekly', priority: '0.6' },
+    { loc: `${origin}/landing`, changefreq: 'weekly', priority: '0.6' },
+  ];
+  const body =
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    urls
+      .map(
+        (u) =>
+          `  <url>\n    <loc>${u.loc}</loc>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>\n`
+      )
+      .join('') +
+    '</urlset>\n';
+  res.type('application/xml').send(body);
+});
+
 const STORE_FILE = path.join(process.cwd(), 'local-store.json');
 
 const defaultStorePayload = {
