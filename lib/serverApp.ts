@@ -6420,6 +6420,18 @@ async function resolveStoreRefs(ref: string): Promise<{ slug: string; storeId?: 
         { _id: clean },
       ];
       if (isUuidLike(clean)) orClauses.push({ id: clean }, { _id: clean }, { store_id: clean });
+      /*
+       * OBJECTID `_id` MATCH.
+       *
+       * `mystore`'s store row carries its identity on Mongo's `_id`
+       * (`6acfd031…`, a 24-hex ObjectId). `{ _id: clean }` compares an ObjectId
+       * against a STRING and can never match, so resolving by that ObjectId
+       * returned the raw value and its products were invisible. A valid 24-hex
+       * ref is therefore also queried as an ObjectId.
+       */
+      if (/^[0-9a-fA-F]{24}$/.test(clean)) {
+        try { orClauses.push({ _id: new mongoose.Types.ObjectId(clean) }); } catch { /* not a valid ObjectId */ }
+      }
       for (const storeDb of storeDbs) {
         let doc: any = null;
         try {
@@ -6429,7 +6441,10 @@ async function resolveStoreRefs(ref: string): Promise<{ slug: string; storeId?: 
         }
         if (!doc) continue;
         slug = String(doc.store_slug || doc.storeSlug || clean).toLowerCase();
-        if (isUuidLike(String(doc.id || doc._id || ''))) storeId = String(doc.id || doc._id);
+        const rawStoreId = String(doc.id || doc._id || '');
+        // Accept the ObjectId as a usable store identity too (not only a UUID),
+        // so product rows keyed by it are matched below.
+        if (rawStoreId) storeId = rawStoreId;
         if (doc.store_code) storeCode = String(doc.store_code);
         return { slug, storeId, storeCode };
       }
@@ -7217,6 +7232,33 @@ app.get('/api/products', async (req, res) => {
         // If the original was a UUID or store_code, also match by those keys directly.
         if (isUuidLike(rawSlugOriginal)) mongoOr.push({ store_id: rawSlugOriginal }, { storeId: rawSlugOriginal });
         if (STORE_CODE_RE.test(rawSlugOriginal)) mongoOr.push({ store_code: rawSlugOriginal }, { storeCode: rawSlugOriginal });
+        /*
+         * OBJECTID IDENTITIES (`6acfd031…`).
+         *
+         * A product row can be attributed to its store by the store's Mongo
+         * ObjectId — in `store_id` (a string) OR as the row's own `_id`-style
+         * FK — and the dashboard sends that ObjectId as `store_slug`. Nothing
+         * above matched it (`store_id` was only filled for UUID-shaped refs), so
+         * `mystore`'s products stayed invisible. Every supplied 24-hex ref is
+         * now matched as a string FK and, defensively, as an ObjectId FK.
+         */
+        for (const supplied of refCandidates) {
+          if (!/^[0-9a-fA-F]{24}$/.test(String(supplied))) continue;
+          mongoOr.push(
+            { store_id: supplied }, { storeId: supplied },
+            { merchant_id: supplied }, { merchantId: supplied },
+            { vendor_id: supplied }, { vendorId: supplied },
+            { seller_id: supplied }, { sellerId: supplied },
+            { owner_id: supplied }, { ownerId: supplied },
+          );
+        }
+        for (const idRef of resolvedStoreIds) {
+          if (!/^[0-9a-fA-F]{24}$/.test(String(idRef))) continue;
+          try {
+            const oid = new mongoose.Types.ObjectId(String(idRef));
+            mongoOr.push({ store_id: oid }, { storeId: oid }, { vendor_id: oid }, { vendorId: oid });
+          } catch { /* not a valid ObjectId */ }
+        }
         // If the caller passed a custom domain, match domain fields too.
         const lowerOrig = rawSlugOriginal.toLowerCase();
         if (lowerOrig.includes('.')) {
@@ -7991,9 +8033,42 @@ app.get('/api/option-templates', async (req, res) => {
     const memTemplates = optionTemplateStore.has(storeSlug) ? [...optionTemplateStore.get(storeSlug)] : [];
     const payload = await readStorePayload();
     const fileTemplates = Array.isArray(payload.optionTemplates) ? [...payload.optionTemplates] : [];
+    /*
+     * READ MONGODB TOO. POST/PUT/DELETE write the merchant's templates to the
+     * `option_templates` collection, but this GET only ever read memory + the
+     * local JSON payload — which on Render/serverless is EMPTY. So saved presets
+     * vanished on reload while the rows sat in MongoDB. The collection is
+     * consulted here (both clusters) and merged in by id, scoped to the store
+     * (rows saved without a store keep working too, so nothing is lost).
+     */
+    const mongoTemplates: any[] = [];
+    try {
+      await connectToMongoDB();
+      const dbCandidates: any[] = [];
+      if (mongoose.connection.readyState === 1 && mongoose.connection.db) dbCandidates.push(mongoose.connection.db);
+      for (const tenantDb of await getAllTenantDbs().catch(() => [] as any[])) {
+        if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
+        if (tenantDb && !dbCandidates.includes(tenantDb)) dbCandidates.push(tenantDb);
+      }
+      const storeFilter = storeSlug && storeSlug !== 'bd'
+        ? { $or: [{ store_slug: storeSlug }, { storeSlug: storeSlug }, { store_slug: { $exists: false } }, { store_slug: 'bd' }] }
+        : {};
+      for (const db of dbCandidates) {
+        try {
+          const rows = await (db.collection('option_templates') as any).find(storeFilter).toArray();
+          if (Array.isArray(rows)) mongoTemplates.push(...rows);
+        } catch (readErr: any) {
+          console.warn('[Server] GET /api/option-templates cluster read warning:', readErr?.message || readErr);
+        }
+      }
+    } catch (dbErr: any) {
+      console.warn('[Server] GET /api/option-templates MongoDB warning:', dbErr?.message || dbErr);
+    }
     const merged = new Map<string, any>();
-    for (const t of fileTemplates) { if (t && t.id) merged.set(t.id, t); }
-    for (const t of memTemplates) { if (t && t.id) merged.set(t.id, t); }
+    // Precedence (low → high): file, mongo, in-memory (newest write wins).
+    for (const t of fileTemplates) { if (t && t.id) merged.set(String(t.id), t); }
+    for (const t of mongoTemplates) { if (t && t.id) merged.set(String(t.id), t); }
+    for (const t of memTemplates) { if (t && t.id) merged.set(String(t.id), t); }
     return res.json({ ok: true, templates: Array.from(merged.values()) });
   } catch (err: any) {
     console.error('[Server] GET /api/option-templates error:', err);

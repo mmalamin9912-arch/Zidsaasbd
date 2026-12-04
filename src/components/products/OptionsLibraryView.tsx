@@ -17,16 +17,47 @@ export const OptionsLibraryView: React.FC = () => {
   // Fetch option templates from API on mount
   useEffect(() => {
     let isMounted = true;
+    /*
+     * RESOLVE THE STORE SLUG ROBUSTLY.
+     *
+     * `window.location.href.split('/')[4]` is empty for `/dashboard/mystore`
+     * (the href splits to ['', 'https:', '', 'host', 'dashboard', 'mystore']),
+     * so the request went to `store_slug=bd` and returned NO templates — which
+     * the old code then wrote over the defaults, blanking the library.
+     */
+    const pathSegments = window.location.pathname.split('/').filter(Boolean);
+    const dashboardIdx = pathSegments.indexOf('dashboard');
+    const slug =
+      (dashboardIdx >= 0 ? pathSegments[dashboardIdx + 1] : '') ||
+      pathSegments[0] ||
+      'bd';
     const fetchOptionTemplates = async () => {
       try {
-        const res = await fetch('/api/option-templates?store_slug=' + (window.location.href.split('/')[4] || 'bd'));
-        if (res.ok) {
-          const data = await res.json();
-          if (data.ok && Array.isArray(data.templates)) {
-            setOptions(data.templates as VariantOptionPreset[]);
-          }
+        const res = await fetch('/api/option-templates?store_slug=' + encodeURIComponent(slug));
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        /*
+         * NEVER WIPE THE PRESETS ON AN EMPTY / FAILED ANSWER.
+         *
+         * The defaults above are the built-in presets. A response with no
+         * templates array (an error, a 401/500, or a store that has never saved
+         * one) must NOT replace them with `[]` — that is why the library showed
+         * the defaults, then cleared out a moment after opening. Only a genuine,
+         * non-empty list replaces the state, and the merchant's own saved
+         * templates are merged on top by id.
+         */
+        if (data?.ok && Array.isArray(data.templates) && data.templates.length > 0) {
+          setOptions((current) => {
+            const merged = new Map<string, VariantOptionPreset>();
+            for (const preset of current) if (preset?.id) merged.set(preset.id, preset);
+            for (const preset of data.templates as VariantOptionPreset[]) {
+              if (preset?.id) merged.set(preset.id, preset);
+            }
+            return Array.from(merged.values());
+          });
         }
       } catch (err) {
+        // Keep the in-memory defaults — a network hiccup must not blank the tab.
         console.warn('[OptionsLibrary] Failed to fetch templates:', err);
       } finally {
         if (isMounted) setIsLoading(false);
