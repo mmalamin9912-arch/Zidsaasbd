@@ -8,8 +8,6 @@ import {
   isVendorOwnedCategory,
   makeCategorySlug,
 } from '../../lib/categorySync';
-import { upsertCategoryToSupabase, toSafeBigIntId } from '../../utils/catalogPayload';
-import { fetchKnownColumns, mirrorWriteRefusedReason } from '../../../lib/supabaseSchema';
 import { readAndDownscaleImage } from '../../utils/imageUtils';
 import SafeImage from '../SafeImage';
 import {  useToast } from '../ToastProvider';
@@ -289,7 +287,8 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
     return () => controller.abort();
   }, [storeSlug]);
 
-  // Persist reordered categories sequence to localStorage and direct Supabase upsert
+  // Persist reordered categories sequence to localStorage; the Supabase mirror
+  // happens server-side inside POST /api/categories (see below).
   useEffect(() => {
     /*
      * PERSISTENCE CONTRACT
@@ -316,18 +315,15 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
       method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }, body: JSON.stringify({ categories: persistent }),
     }).catch(() => undefined);
 
-    // Upsert each vendor category directly to Supabase (best-effort background mirror)
-    if (persistent.length > 0) {
-      for (const cat of persistent) {
-        try {
-          void upsertCategoryToSupabase(cat, storeSlug).catch((err) => {
-            console.warn('Background category Supabase upsert non-blocking warning:', err);
-          });
-        } catch (catSyncErr) {
-          console.warn('Category sync skipped (non-blocking):', catSyncErr);
-        }
-      }
-    }
+    /*
+     * SUPABASE MIRROR IS SERVER-SIDE ONLY.
+     *
+     * The per-row direct browser upserts that ran here used the public key and
+     * answered `42501 new row violates row-level security policy` for EVERY
+     * category on every render/reorder. POST /api/categories above already
+     * mirrors the rows into Supabase server-side with the service-role key, so
+     * nothing extra is needed in the browser.
+     */
   }, [categories]);
 
   /*
@@ -612,39 +608,15 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
       console.warn('Delete category API warning:', e);
     }
 
-    try {
-      // Supabase mirror, gated exactly like the category mirror:
-      //   • the deployed `categories` table has no `parent_id` column at all, so
-      //     that reset could only ever answer 400 (`42703`);
-      //   • RLS refuses the browser key every write, so the delete answered 401.
-      // MongoDB `/api/categories` above is the authoritative delete, so the
-      // mirror only runs when the columns exist AND the table is not already
-      // known to refuse writes.
-      if (!mirrorWriteRefusedReason('categories')) {
-        const { supabase, supabaseUrl, supabaseAnonKey } = await import('../../lib/supabase');
-        if (supabase) {
-          const columns = await fetchKnownColumns(supabaseUrl, supabaseAnonKey, 'categories');
-          const hasParentId = !columns || columns.some((c) => c.toLowerCase() === 'parent_id');
-          const safeNumericId = toSafeBigIntId(catId);
-          if (safeNumericId !== null && hasParentId) {
-            try {
-              const { error: updateErr } = await supabase.from('categories').update({ parent_id: null }).eq('parent_id', safeNumericId);
-              if (updateErr) console.warn('Supabase category parent_id reset skipped (non-blocking):', updateErr.message);
-            } catch (updateErr) {
-              console.warn('Supabase category parent_id reset skipped (non-blocking):', updateErr);
-            }
-            try {
-              const { error: delErr } = await supabase.from('categories').delete().eq('id', safeNumericId);
-              if (delErr) console.warn('Supabase category direct delete skipped (non-blocking):', delErr.message);
-            } catch (delErr) {
-              console.warn('Supabase category direct delete skipped (non-blocking):', delErr);
-            }
-          }
-        }
-      }
-    } catch (sbErr) {
-      console.warn('Supabase category direct delete warning (non-blocking):', sbErr);
-    }
+    /*
+     * SUPABASE DELETE IS SERVER-SIDE ONLY.
+     *
+     * A direct browser delete here used the public key and answered 401 /
+     * 42501 (RLS refuses it) — one red row per delete. `/api/categories`
+     * (DELETE) above already removes the row from Mongo AND mirrors the delete
+     * into Supabase with the service-role key, so nothing extra is needed in
+     * the browser.
+     */
 
     // Remove category and assign children to null parent in UI state immediately
     setCategories(prev => 

@@ -301,22 +301,13 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         console.warn('[ProductsView] API save warning:', apiErrorMsg);
       }
 
-      // 3. Direct Supabase insert — best-effort MIRROR, deliberately fire-and-forget.
+      // 3. Supabase mirror — SERVER-SIDE ONLY.
       //
-      // MongoDB is authoritative and the /api/products call above already wrote
-      // there. Awaiting this second network round-trip *before* updating the UI
-      // was pure added latency on the merchant's critical path: the modal stayed
-      // open while a mirror they never asked for finished. Kicking it off without
-      // awaiting lets the success toast and list update land immediately.
-      //
-      // The mirror goes through `upsertProductToSupabase`, which sends ONLY the
-      // columns the deployed `products` table has and skips the write entirely
-      // while Row Level Security makes the public key read-only. The previous
-      // inline `insert([payload])` sent the whole dashboard payload (`title`,
-      // `priceBDT`, `status`, …) and answered 400 PGRST204 on every save.
-      void upsertProductToSupabase(payload, activeStoreSlug).catch((e: any) => {
-        console.warn('[ProductsView] Supabase mirror skipped:', e?.message || e);
-      });
+      // The /api/products POST above already mirrors this row into Supabase with
+      // the service-role key (RLS bypasses), so no browser write is attempted.
+      // The call is kept (await-free, best-effort) so the success path is
+      // unchanged.
+      void upsertProductToSupabase().catch(() => undefined);
 
       // 4. Update UI State immediately after the authoritative write.
       const updatedProduct = mapApiProduct({

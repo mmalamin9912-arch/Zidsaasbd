@@ -1,12 +1,4 @@
-import {
-  buildCategoryMirrorPayload,
-  buildProductMirrorPayload,
-  fetchKnownColumns,
-  mirrorWriteRefusedReason,
-  rememberMirrorWriteRefusal,
-  restrictToKnownColumns,
-  toSafeBigIntId,
-} from '../../lib/supabaseSchema';
+import { toSafeBigIntId } from '../../lib/supabaseSchema';
 
 export { toSafeBigIntId };
 
@@ -298,95 +290,38 @@ export async function postCatalogJson(url: string, body: unknown): Promise<{ ok:
   }
 }
 
-export async function upsertProductToSupabase(productData: any, storeSlugInput?: string): Promise<{ ok: boolean; error?: string }> {
-  const storeSlug = String(storeSlugInput || productData.storeSlug || productData.store_slug || 'bd').toLowerCase().trim() || 'bd';
-  const name = String(productData.name || productData.title || 'Untitled Product').trim();
-  const price = Number(productData.price ?? productData.priceBDT ?? 0) || 0;
-  const stock_quantity = Number(productData.stock ?? productData.stock_quantity ?? productData.quantity ?? 0) || 0;
-  const category = productData.category || 'General';
-  const image_url = String(productData.image || productData.imageUrl || productData.image_url || '');
-
-  // Minimal row, restricted to the columns the deployed `products` table
-  // actually has (`id, name, store_slug, price, stock_quantity, category,
-  // image_url, created_at`). It used to carry `title`, `priceBDT`, `status`,
-  // `sku`, `category_id`, … — every one of those is absent, and PostgREST
-  // rejects the WHOLE request with a 400 (PGRST204) for a single unknown key.
-  const source = {
-    id: productData.id ? String(productData.id) : newCatalogId(),
-    name,
-    price,
-    stock_quantity,
-    category,
-    image_url,
-    store_slug: storeSlug || 'bd'
-  };
-
-  // Ask the table for its REAL column set first (ONE request, cached) and keep
-  // only the keys it has, so the mirror can never 400 on an unknown column.
-  // A table that already answered 401 is not asked again (see
-  // `rememberMirrorWriteRefusal`).
-  const { supabaseUrl, supabaseAnonKey, supabase } = await import('../lib/supabase');
-  const refused = mirrorWriteRefusedReason('products');
-  if (refused) return { ok: false, error: refused };
-
-  const columns = await fetchKnownColumns(supabaseUrl, supabaseAnonKey, 'products');
-  const record = buildProductMirrorPayload(restrictToKnownColumns(source, columns), columns);
-  if (Object.keys(record).length === 0) {
-    return { ok: false, error: 'Supabase products mirror skipped: nothing to write.' };
-  }
-
-  try {
-    if (!supabase) return { ok: false, error: 'Supabase client unavailable.' };
-    const { error } = await supabase.from('products').insert([record]);
-    if (!error) return { ok: true };
-    console.warn('[catalogPayload] Supabase product mirror skipped:', error.message);
-    const status = (error as any)?.status;
-    if (status === 401 || status === 403) rememberMirrorWriteRefusal('products', status, error.message);
-    return { ok: false, error: error.message };
-  } catch (e: any) {
-    return { ok: false, error: e?.message || 'Supabase client error' };
-  }
+/**
+ * PRODUCT SUPABASE MIRROR — SERVER-SIDE ONLY.
+ *
+ * This used to INSERT the product into Supabase straight from the browser with
+ * the public key. Migration 0016 enables Row Level Security on `products` with
+ * no client INSERT policy, so every call answered 401 / 42501
+ * ("new row violates row-level security policy") and filled the console on
+ * every save.
+ *
+ * The authoritative save is POST /api/products (MongoDB), and that SAME route
+ * already mirrors the row into Supabase server-side with the service-role key
+ * (see lib/serverApp.ts, `POST /api/products` → `buildProductMirrorPayload`).
+ * Nothing is left for the browser to do: callers keep their await/catch
+ * behaviour, the call simply resolves immediately.
+ */
+export async function upsertProductToSupabase(): Promise<{ ok: true }> {
+  return { ok: true };
 }
 
-export async function upsertCategoryToSupabase(category: any, storeSlugInput?: string): Promise<void> {
-  const slug = String(storeSlugInput || category?.storeSlug || category?.store_slug || 'bd').toLowerCase().trim();
-
-  // Only the ACTIVE tenant slug is written. MongoDB `/api/categories` remains the
-  // authoritative write; this is a best-effort mirror that MUST NEVER block or reject.
-  //
-  // Two conditions made this mirror unusable on the deployed project and filled
-  // the browser console on every `/dashboard/<store>` load:
-  //   1. Introspection probed ~20 candidate columns in parallel; the table only
-  //      has id/name/slug/store_slug/created_at, so 17 of them answered 400.
-  //   2. The upsert targeted `on_conflict=id`. Row Level Security denies ALL
-  //      inserts for the browser key, so the request could only ever answer 401 —
-  //      once for EVERY category, on EVERY reorder/render.
-  // Both are avoided now: the column set comes from ONE read, and the write is
-  // not attempted again while the table is known to refuse it.
-  try {
-    const refused = mirrorWriteRefusedReason('categories');
-    if (refused) return;
-
-    const { supabaseUrl, supabaseAnonKey, supabase } = await import('../lib/supabase');
-
-    // Build the row ONLY from columns the table REALLY has — an unknown key
-    // rejects the whole request with a 400 (PGRST204).
-    const columns = await fetchKnownColumns(supabaseUrl, supabaseAnonKey, 'categories');
-    const payload = buildCategoryMirrorPayload(category, slug, columns);
-    if (!payload.id) {
-      // Missing or invalid ID — skip Supabase mirror silently
-      return;
-    }
-    const record = restrictToKnownColumns(payload, columns);
-    if (Object.keys(record).length === 0) return;
-
-    if (!supabase) return;
-    const { error } = await supabase.from('categories').insert([record]);
-    if (!error) return;
-    const status = (error as any)?.status;
-    if (status === 401 || status === 403) rememberMirrorWriteRefusal('categories', status, error.message);
-    console.warn('Supabase category mirror skipped:', error.message);
-  } catch (e) {
-    console.warn('Supabase category mirror unavailable (non-blocking):', e);
-  }
+/**
+ * CATEGORY SUPABASE MIRROR — SERVER-SIDE ONLY.
+ *
+ * This used to INSERT the category into Supabase straight from the browser with
+ * the public key. RLS on `categories` has no client INSERT policy, so every
+ * call answered `42501 new row violates row-level security policy` — once per
+ * category, on every render/reorder (the exact console warning).
+ *
+ * POST /api/categories already mirrors every vendor row into Supabase
+ * server-side with the service-role key (`buildCategoryMirrorPayload` inside
+ * lib/serverApp.ts), so the browser work is redundant. Kept as an async no-op
+ * so existing callers/catches stay intact.
+ */
+export async function upsertCategoryToSupabase(): Promise<void> {
+  return;
 }
