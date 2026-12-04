@@ -26564,17 +26564,37 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
           const tg = await resolveTelegramAlertConfig();
           if (!tg.botToken || !tg.chatId) return;
           const reqDoc = result.request;
+          const amountLabel = Math.round(toNumeric(reqDoc.amount_bdt, 0) * 100) / 100;
+          /*
+           * PAYOUT ALERT — every detail the admin needs to disburse, plus ONE
+           * button that starts the TrxID-FIRST flow.
+           *
+           * Workflow (matches the Admin panel): the admin taps
+           * "Enter TrxID & Accept", the bot asks for the TrxID, and only after
+           * the TrxID comes back is the request marked Paid. Keeping the amount,
+           * method and the recipient account in the message is what lets the
+           * admin pay FIRST and then record the reference.
+           */
+          const recipientLines: string[] = [];
+          const acctName = String(reqDoc.account_name || reqDoc.accountName || reqDoc.payout_account_name || '').trim();
+          const acctNumber = String(reqDoc.account_number || reqDoc.accountNumber || reqDoc.payout_account_number || reqDoc.mobile_number || reqDoc.phone || '').trim();
+          const bankName = String(reqDoc.bank_name || reqDoc.bankName || '').trim();
+          if (acctName) recipientLines.push(`👤 Recipient: <b>${escapeHtmlForTelegram(acctName)}</b>`);
+          if (bankName) recipientLines.push(`🏦 Bank: ${escapeHtmlForTelegram(bankName)}`);
+          if (acctNumber) recipientLines.push(`🔢 Account: <code>${escapeHtmlForTelegram(acctNumber)}</code>`);
+
           const message = [
             '💸 <b>Payout Request</b>',
             '',
-            `🏪 Store: <b>${escapeHtmlForTelegram(reqDoc.vendor_name || 'Unknown Store')}</b>`,
+            `🏪 Store: <b>${escapeHtmlForTelegram(reqDoc.vendor_name || reqDoc.store_name || 'Unknown Store')}</b>`,
             `🔗 Slug: <code>${escapeHtmlForTelegram(String(reqDoc.store_slug || '—'))}</code>`,
-            `💰 Amount: <b>৳${Math.round(toNumeric(reqDoc.amount_bdt, 0) * 100) / 100}</b>`,
+            ...recipientLines,
+            `💰 Amount: <b>৳${amountLabel}</b>`,
             `🏧 Method: <b>${escapeHtmlForTelegram(reqDoc.method || '—')}</b>`,
-            `🆔 Request ID: <code>${escapeHtmlForTelegram(reqDoc.request_number || '')}</code>`,
+            `🆔 Payout Ref: <code>${escapeHtmlForTelegram(reqDoc.request_number || '')}</code>`,
             `👤 Vendor ID: <code>${escapeHtmlForTelegram(String(reqDoc.vendor_id || '—'))}</code>`,
             '',
-            'Reply to this message with the Transaction ID to approve, or use:',
+            'Tap the button to enter the TrxID and accept, or reply with:',
             `<code>/approve_payout ${escapeHtmlForTelegram(reqDoc.request_number || '')} <txn_id></code>`,
           ].join('\n');
 
@@ -26586,6 +26606,12 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
               text: message,
               parse_mode: 'HTML',
               disable_web_page_preview: true,
+              reply_markup: {
+                inline_keyboard: [[
+                  { text: '🔐 Enter TrxID & Accept', callback_data: `PAY:${reqDoc.request_number || ''}` },
+                  { text: '✖ Reject', callback_data: `REJ:${reqDoc.request_number || ''}` },
+                ]],
+              },
             }),
             signal: AbortSignal.timeout(8000),
           });
@@ -29974,7 +30000,7 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
         return res.status(200).json({ ok: false, error: 'This chat is not authorised.' });
       }
 
-      const decision = /^(PAY|REJ)[:\s]+(.+)$/i.exec(data);
+      const decision = /^(PAY|REJ|CONFIRM_PAY|CANCEL_PAY)[:\s]+(.+)$/i.exec(data);
       if (!decision) {
         await answerCallbackQuery(tg.token, callbackId, 'Unknown action.');
         return res.status(200).json({ ok: true, ignored: 'unknown callback' });
@@ -30009,39 +30035,128 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
         return res.status(200).json({ ok: rejected.ok, action: 'rejected', request: rejected.request ?? null });
       }
 
-      // PAY: the TrxID must be supplied. If the message already has one stored,
-      // use it; otherwise prompt and let the reply carry it.
-      const existingTrx = String(requestDoc.payout_reference || requestDoc.transaction_id || '').trim();
-      if (!existingTrx) {
-        await answerCallbackQuery(tg.token, callbackId, 'Reply to this message with the TrxID to mark it Paid.');
-        if (tg.token && fromChatId) {
-          await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              chat_id: fromChatId,
-              reply_to_message_id: callback?.message?.message_id,
-              allow_sending_without_reply: true,
-              text: `Enter the Transaction ID (TrxID) for ${requestNumber} (৳${Math.round(toNumeric(requestDoc.amount_bdt, 0) * 100) / 100}) as a reply to this message.`,
-            }),
-            signal: AbortSignal.timeout(8000),
-          }).catch(() => undefined);
+      // CONFIRM_PAY: admin already sent the TrxID; now they confirm to mark Paid.
+      if (decision[1].toUpperCase() === 'CONFIRM_PAY') {
+        const pendingDoc: any = db ? await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne({ request_number: requestNumber }).catch(() => null) : null;
+        const pendingTrx = String(pendingDoc?.telegram_pending_trx || '').trim();
+        if (!pendingTrx) {
+          await answerCallbackQuery(tg.token, callbackId, 'No TrxID pending. Tap "Enter TrxID & Accept" first.', true);
+          return res.status(200).json({ ok: false, error: 'No pending TrxID.' });
         }
-        return res.status(200).json({ ok: false, action: 'awaiting_trx', requestNumber });
+        const confirmed = await updatePayoutRequest(requestNumber, {
+          status: 'paid',
+          payout_reference: pendingTrx,
+          notes: `Approved via Telegram by ${who}`,
+          processedBy: `telegram:${who}`,
+        });
+        // Clear the pending state regardless of outcome.
+        if (db) {
+          await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+            { request_number: requestNumber },
+            {
+              $unset: { telegram_pending_step: '', telegram_pending_trx: '', telegram_pending_chat_id: '', telegram_pending_at: '' },
+              $set: { updated_at: new Date() },
+            },
+          ).catch(() => undefined);
+        }
+        // Stamp the original alert message as Approved.
+        try {
+          if (pendingDoc?.telegram_message_id && tg.token && tg.chatId) {
+            await editTelegramMessage(tg.token, tg.chatId, pendingDoc.telegram_message_id, {
+              text: [
+                '✅ <b>Payout APPROVED</b>',
+                '',
+                `🆔 Request ID: <code>${escapeHtmlForTelegram(pendingDoc.request_number || '')}</code>`,
+                `💰 Amount: <b>৳${Math.round(toNumeric(pendingDoc.amount_bdt, 0) * 100) / 100}</b>`,
+                `🏧 Method: <b>${escapeHtmlForTelegram(pendingDoc.method || '—')}</b>`,
+                `🔐 Txn ID: <code>${escapeHtmlForTelegram(pendingTrx)}</code>`,
+                `📅 ${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC`,
+                `🖐 By: ${escapeHtmlForTelegram(who)} (Telegram)`,
+              ].join('\n'),
+              reply_markup: { inline_keyboard: [] },
+            }).catch((err: any) => console.warn('[TelegramWebhook] edit payout message warning:', err?.message || err));
+          }
+        } catch { /* edit failures are non-fatal */ }
+        void appendAuditLog({
+          adminUser: `Telegram: ${who}`,
+          action: `Approved payout ${pendingDoc?.request_number || requestNumber} via Telegram (Txn: ${pendingTrx})`,
+          targetEntity: pendingDoc?.request_number || requestNumber,
+          severity: 'Info',
+        }).catch(() => undefined);
+        await answerCallbackQuery(
+          tg.token, callbackId,
+          confirmed.ok ? `Paid ${requestNumber} — ৳${Math.round(toNumeric(pendingDoc?.amount_bdt || 0, 0) * 100) / 100} moved to Paid Out.` : (confirmed.error || 'Could not mark Paid.'),
+          !confirmed.ok,
+        );
+        return res.status(200).json({ ok: confirmed.ok, action: 'paid', request: confirmed.request ?? null });
       }
 
-      const paid = await updatePayoutRequest(requestNumber, {
-        status: 'paid',
-        payout_reference: existingTrx,
-        notes: `Approved via Telegram by ${who}`,
-        processedBy: `telegram:${who}`,
-      });
-      await answerCallbackQuery(
-        tg.token, callbackId,
-        paid.ok ? `Paid ${requestNumber} — ৳${Math.round(toNumeric(requestDoc.amount_bdt, 0) * 100) / 100} moved to Paid Out.` : (paid.error || 'Could not mark Paid.'),
-        !paid.ok,
-      );
-      return res.status(200).json({ ok: paid.ok, action: 'paid', request: paid.request ?? null });
+      // CANCEL_PAY: drop the pending TrxID and return to idle.
+      if (decision[1].toUpperCase() === 'CANCEL_PAY') {
+        if (db) {
+          await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+            { request_number: requestNumber },
+            {
+              $unset: { telegram_pending_step: '', telegram_pending_trx: '', telegram_pending_chat_id: '', telegram_pending_at: '' },
+              $set: { updated_at: new Date() },
+            },
+          ).catch(() => undefined);
+        }
+        await answerCallbackQuery(tg.token, callbackId, 'Payout confirmation cancelled.');
+        return res.status(200).json({ ok: true, action: 'cancelled', requestNumber });
+      }
+
+      // PAY: TrxID-first, then Accept. If a TrxID is already stored, mark Paid
+      // straight away (same as the Admin panel). Otherwise persist a pending
+      // "awaiting TrxID" state on the request doc and ask the admin to send
+      // the TrxID as a plain message.
+      const existingTrx = String(requestDoc.payout_reference || requestDoc.transaction_id || '').trim();
+      if (existingTrx) {
+        const paid = await updatePayoutRequest(requestNumber, {
+          status: 'paid',
+          payout_reference: existingTrx,
+          notes: `Approved via Telegram by ${who}`,
+          processedBy: `telegram:${who}`,
+        });
+        await answerCallbackQuery(
+          tg.token, callbackId,
+          paid.ok ? `Paid ${requestNumber} — ৳${Math.round(toNumeric(requestDoc.amount_bdt, 0) * 100) / 100} moved to Paid Out.` : (paid.error || 'Could not mark Paid.'),
+          !paid.ok,
+        );
+        return res.status(200).json({ ok: paid.ok, action: 'paid', request: paid.request ?? null });
+      }
+
+      // No TrxID yet: enter the TrxID-first flow. Record the pending state so
+      // the admin's next plain message (the TrxID) is recognised.
+      if (db) {
+        await db.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+          { request_number: requestNumber },
+          {
+            $set: {
+              telegram_pending_step: 'awaiting_trx',
+              telegram_pending_chat_id: fromChatId || fromUserId || '',
+              telegram_pending_at: new Date(),
+              updated_at: new Date(),
+            },
+          },
+        ).catch(() => undefined);
+      }
+
+      if (tg.token && fromChatId) {
+        await fetch(`https://api.telegram.org/bot${tg.token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: fromChatId,
+            reply_to_message_id: callback?.message?.message_id,
+            allow_sending_without_reply: true,
+            text: `Enter the Transaction ID (TrxID) for ${requestNumber} (৳${Math.round(toNumeric(requestDoc.amount_bdt, 0) * 100) / 100}).\nReply with just the TrxID, e.g. \`YOUR-TRX-ID-HERE\`.`,
+          }),
+          signal: AbortSignal.timeout(8000),
+        }).catch(() => undefined);
+      }
+      await answerCallbackQuery(tg.token, callbackId, 'TrxID requested — send it as a message to this chat.');
+      return res.status(200).json({ ok: true, action: 'awaiting_trx', requestNumber });
     }
 
     /*
@@ -30082,6 +30197,7 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
 
       let requestId: string | null = null;
       let txnId: string | null = null;
+      let justSetPending = false;
 
       // Shape 1: /approve_payout <request_id> <txn_id>
       const cmdMatch = /^\/approve_payout\s+(\S+)\s+(\S+)/i.exec(text);
@@ -30089,14 +30205,59 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
         requestId = cmdMatch[1];
         txnId = cmdMatch[2];
       } else if (replyToMessageId) {
-        // Shape 2: reply to payout notification with just the Txn ID
-        const db = await getMongoDb(DB_NAME).catch(() => null);
-        if (db) {
-          const found = await db.collection(PAYOUT_REQUESTS_COLLECTION).findOne({ telegram_message_id: Number(replyToMessageId) }).catch(() => null);
+        // Shape 2: reply to the "Enter the TrxID" prompt with just the TrxID.
+        // Matched by the pending state on the request doc (chat + step), not
+        // by message ids — the follow-up prompt is a different message than the
+        // original alert, so reply_to_message_id matching was unreliable.
+        const db2 = await getMongoDb(DB_NAME).catch(() => null);
+        if (db2) {
+          const found = await db2.collection(PAYOUT_REQUESTS_COLLECTION).findOne({
+            telegram_pending_step: 'awaiting_trx',
+            telegram_pending_chat_id: fromChatId || fromUserId || '',
+          }).catch(() => null);
           if (found) {
             requestId = found.request_number || String(found._id);
             txnId = text || null;
+            const pendingTrx = String(text || '').trim();
+            await db2.collection(PAYOUT_REQUESTS_COLLECTION).updateOne(
+              { request_number: requestId },
+              {
+                $set: {
+                  telegram_pending_trx: pendingTrx,
+                  telegram_pending_step: 'confirming',
+                  telegram_pending_at: new Date(),
+                  updated_at: new Date(),
+                },
+              },
+            ).catch(() => undefined);
+            justSetPending = true;
+            // Send the confirmation prompt: "Confirm Accept & Mark Paid" with
+            // the entered TrxID, plus a Cancel button.
+            const tg2 = await resolveTelegramWebhookToken();
+            if (tg2.token) {
+              const amountLabel = Math.round(toNumeric(found.amount_bdt, 0) * 100) / 100;
+              await fetch(`https://api.telegram.org/bot${tg2.token}/sendMessage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  chat_id: fromChatId || fromUserId || '',
+                  reply_to_message_id: message?.message_id,
+                  allow_sending_without_reply: true,
+                  text: `TrxID received for ${requestId} (৳${amountLabel}):\n<code>${escapeHtmlForTelegram(pendingTrx)}</code>\n\nTap below to confirm and mark this payout Paid.`,
+                  reply_markup: {
+                    inline_keyboard: [[
+                      { text: '✅ Confirm Accept & Mark Paid', callback_data: `CONFIRM_PAY:${requestId}` },
+                      { text: '✖ Cancel', callback_data: `CANCEL_PAY:${requestId}` },
+                    ]],
+                  },
+                }),
+                signal: AbortSignal.timeout(8000),
+              }).catch(() => undefined);
+            }
           }
+        }
+        if (justSetPending) {
+          return res.status(200).json({ ok: true, action: 'awaiting_confirm', requestNumber: requestId });
         }
       }
 
