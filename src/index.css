@@ -30,15 +30,17 @@
 
   /* ── Dark-glow palette ────────────────────────────────────────────────── */
   :root {
-    --glow-charcoal: #1a1f2d;
+    --glow-charcoal: #0b0d13;
     --glow-bg-subtle: rgba(10, 13, 21, 0.6);
-    --glow-border: rgba(99, 102, 241, 0.15);
+    --glow-surface: #11141d;
+    --glow-surface-2: #161a26;
+    --glow-border: rgba(99, 102, 241, 0.25);
     --glow-border-firm: rgba(99, 102, 241, 0.3);
     --glow-active: #8b5cf6;
     --glow-active-bg: rgba(139, 92, 246, 0.15);
     --glow-text: #f8fafc;
     --glow-muted: #94a3b8;
-    --glow-card: rgba(10, 13, 21, 0.6);
+    --glow-card: rgba(11, 13, 19, 0.6);
   }
 
   /* Micro-star texture overlay */
@@ -47,6 +49,16 @@
       radial-gradient(circle at 20% 20%, rgba(255,255,255,0.04) 0%, transparent 50%),
       radial-gradient(circle at 80% 80%, rgba(255,255,255,0.03) 0%, transparent 50%),
       radial-gradient(circle at 60% 40%, rgba(255,255,255,0.02) 0%, transparent 50%);
+  }
+
+  /* Dark-glow surface for cards / filter bars / tables */
+  .glow-surface {
+    background: var(--glow-surface);
+  }
+
+  /* Dark-glow surface layer 2 */
+  .glow-surface-2 {
+    background: var(--glow-surface-2);
   }
 
   /* Glow card */

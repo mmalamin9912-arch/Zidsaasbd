@@ -3291,7 +3291,7 @@ onPlaceOrder={async (newOrder) => {
   }
 
   return (
-    <div className={`min-h-screen flex flex-col font-sans selection:bg-[#D4AF37] selection:text-slate-950 transition-colors duration-200 ${isDarkMode ? 'bg-[#141721] text-slate-100' : 'bg-[#F4F6F9] text-slate-900'
+    <div className={`min-h-screen flex flex-col font-sans selection:bg-[#D4AF37] selection:text-slate-950 transition-colors duration-200 ${isDarkMode ? 'bg-[#0b0d13] text-slate-100' : 'bg-[#F4F6F9] text-slate-900'
       }`}>
       {/* Global Platform Announcement */}
       {platformAnnouncement.isActive && (
@@ -3386,7 +3386,7 @@ onPlaceOrder={async (newOrder) => {
             interactive underneath and used its own (narrower) expiry rule. */}
 
         {/* Main Content Area */}
-        <div className="flex-1 flex flex-col min-w-0 overflow-y-auto">
+        <div className="flex-1 flex flex-col min-w-0 overflow-y-auto bg-[#0b0d13]">
           {/* Top Sticky Header */}
           <Header
             merchant={merchant}
