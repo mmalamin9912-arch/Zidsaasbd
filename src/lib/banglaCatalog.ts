@@ -82,7 +82,7 @@ export const MARKETPLACE_COPY: Copy = {
   all_categories: { en: 'All categories', bn: 'সব ক্যাটাগরি' },
   categories: { en: 'Categories', bn: 'ক্যাটাগরি' },
   vendors: { en: 'Vendors', bn: 'সেলার' },
-  marketplace_title: { en: 'Marketplace', bn: 'মার্কেটপ্লেস' },
+  marketplace_title: { en: 'Bangladesh Marketplace — Online Stores & Sellers', bn: 'বাংলাদেশের অনলাইন স্টোর ও সেলার' },
   product_count: { en: '{n} products', bn: '{n}টি পণ্য' },
   seller_count: { en: '{n} sellers', bn: '{n}টি সেলার' },
   shop_by_category: { en: 'Shop by category', bn: 'ক্যাটাগরি অনুযায়ী কিনুন' },

@@ -145,9 +145,9 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // ---------- Landing / Pricing ----------
     'land_launch_badge': 'Launch Your Dream Store Today',
-    'land_hero_title_1': 'Everything You Need to',
-    'land_hero_title_2': 'Sell Online in Bangladesh',
-    'land_hero_subtitle': 'Create your professional online store in minutes. 0% Commission on sales. Local payment gateways built right in.',
+    'land_hero_title_1': 'Everything You Need to Start Selling',
+    'land_hero_title_2': 'Online in Bangladesh',
+    'land_hero_subtitle': 'Create your professional online store in minutes. 0% commission on sales. Local payment gateways (bKash, Nagad) built right in. Join thousands of online sellers and e-commerce merchants in Bangladesh.',
     'land_free_trial': 'Free Trial',
     'land_free_trial_desc': 'Experience the full platform risk-free for 30 days.',
     'land_days': 'Days',
@@ -160,9 +160,9 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // ---------- Seller Pricing (seller/pricing) ----------
     'seller_launch_badge': 'Start Selling on Bangladesh\'s Leading Marketplace',
-    'seller_hero_title_1': 'Everything You Need to',
-    'seller_hero_title_2': 'Start Selling Online in Bangladesh',
-    'seller_hero_subtitle': 'Join thousands of sellers on Zid Marketplace. 0% Commission on sales. Local payment gateways built right in.',
+    'seller_hero_title_1': 'Everything You Need to Start Selling',
+    'seller_hero_title_2': 'Online in Bangladesh',
+    'seller_hero_subtitle': 'Join thousands of online sellers and e-commerce merchants in Bangladesh. 0% commission on sales. Local payment gateways (bKash, Nagad) built right in.',
     'seller_sign_in': 'Seller Sign In',
     'start_selling_free': 'Start Selling Free',
     'go_to_seller_dashboard': 'Go to Seller Dashboard',
@@ -492,9 +492,9 @@ bn: {
 
     // ---------- Landing / Pricing ----------
     'land_launch_badge': 'আজই আপনার স্বপ্নের স্টোর চালু করুন',
-    'land_hero_title_1': 'বাংলাদেশে অনলাইনে বিক্রি করার জন্য',
-    'land_hero_title_2': 'আপনার যা যা দরকার',
-    'land_hero_subtitle': 'মিনিটেই আপনার প্রফেশনাল অনলাইন স্টোর তৈরি করুন। বিক্রিতে ০% কমিশন। লোকাল পেমেন্ট গেটওয়ে বিল্ট-ইন।',
+    'land_hero_title_1': 'বাংলাদেশে অনলাইন সেলার बनুন',
+    'land_hero_title_2': 'অনলাইন স্টোর খুলুন',
+    'land_hero_subtitle': 'মিনিটেই আপনার প্রফেশনাল অনলাইন স্টোর তৈরি করুন। বিক্রিতে ০% কমিশন। বিকাশ, নগদসহ লোকাল পেমেন্ট গেটওয়ে বিল্ট-ইন। বাংলাদেশের অগণিত অনলাইন সেলার ও ই-কমার্স ব্যবসায়ীর সাথে যোগ দিন।',
     'land_free_trial': 'ফ্রি ট্রায়াল',
     'land_free_trial_desc': '৩০ দিন পর্যন্ত সম্পূর্ণ প্ল্যাটফর্ম রিস্ক-ফ্রি ব্যবহার করুন।',
     'land_days': 'দিন',
@@ -506,10 +506,10 @@ bn: {
     'land_plan_desc': 'বর্ধনশীল ব্যবসার জন্য পারফেক্ট।',
 
     // ---------- Seller Pricing (seller/pricing) ----------
-    'seller_launch_badge': 'বাংলাদেশের শীর্ষ মার্কেটপ্লেসে বিক্রি শুরু করুন',
+    'seller_launch_badge': 'বাংলাদেশের শীর্ষ মার্কেটপ্লেসে অনলাইন সেলার হিসেবে বিক্রি শুরু করুন',
     'seller_hero_title_1': 'বাংলাদেশে অনলাইনে বিক্রি শুরু করার জন্য',
     'seller_hero_title_2': 'আপনার যা যা দরকার',
-    'seller_hero_subtitle': 'জিড মার্কেটপ্লেসে হাজার হাজার সেলারের সাথে যোগ দিন। বিক্রিতে ০% কমিশন। লোকাল পেমেন্ট গেটওয়ে বিল্ট-ইন।',
+    'seller_hero_subtitle': 'জিড মার্কেটপ্লেসে হাজার হাজার অনলাইন সেলার ও ই-কমার্স ব্যবসায়ীর সাথে যোগ দিন। বিক্রিতে ০% কমিশন। বিকাশ, নগদসহ লোকাল পেমেন্ট গেটওয়ে বিল্ট-ইন।',
     'seller_sign_in': 'সেলার সাইন ইন',
     'start_selling_free': 'বিনামূল্যে বিক্রি শুরু করুন',
     'go_to_seller_dashboard': 'সেলার ড্যাশবোর্ডে যান',
