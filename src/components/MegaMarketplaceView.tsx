@@ -1428,21 +1428,26 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
      blanket "Hi, sign in", and must offer Sign Out only to someone who IS
      signed in. The tenant storefront owns the session, so we read the same
      localStorage key it writes and re-read when the tab regains focus (a
-     sign-in happens on another page, so no in-page event fires here). */
-  const readShopperSession = useCallback((): { name: string; email: string } | null => {
-    try {
-      const raw = localStorage.getItem('zid_customer_session');
+      sign-in happens on another page, so no in-page event fires here). */
+  const readShopperSession = useCallback((): { name: string; phone: string; email: string } | null => {
+    const fromRaw = (raw: string | null) => {
       if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      const name = String(parsed?.name || '').trim();
-      const email = String(parsed?.email || '').trim();
-      if (!name && !email) return null;
-      return { name, email };
-    } catch {
-      return null;
-    }
+      try {
+        const p = JSON.parse(raw);
+        const name = String(p?.name || '').trim();
+        const phone = String(p?.phone || '').trim();
+        const email = String(p?.email || '').trim();
+        if (!name && !phone && !email) return null;
+        return { name, phone, email };
+      } catch { return null; }
+    };
+    return (
+      fromRaw(localStorage.getItem('zid_customer_session')) ||
+      fromRaw(document.cookie.match(/(?:^|; )zid_customer_session=([^;]*)/)?.[1]) ||
+      null
+    );
   }, []);
-  const [shopper, setShopper] = useState<{ name: string; email: string } | null>(() => readShopperSession());
+  const [shopper, setShopper] = useState<{ name: string; phone: string; email: string } | null>(() => readShopperSession());
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -4240,6 +4245,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
           }}
           onVisitVendor={(slug) => { setActiveProduct(null); onVisitVendor(slug); }}
           theme={THEME}
+          shopper={shopper}
         />
       )}
 
@@ -4395,8 +4401,257 @@ const Chip: React.FC<{ label: string; onRemove: () => void; theme?: ThemeTokens 
       <X className="h-3 w-3" />
     </button>
   </span>
-  );
+);
 };
+
+/* ─────────────────────── product reviews (1–5 stars) ─────────────────────── */
+interface MarketplaceReview {
+  id: string;
+  productId: string;
+  productName: string;
+  rating: number;
+  comment: string;
+  customerName: string;
+  createdAt: string;
+}
+
+function ReviewSection({
+  product,
+  shopper,
+  lang,
+}: {
+  product: MarketplaceProduct;
+  shopper: { name: string; phone: string; email: string } | null;
+  lang: 'en' | 'bn';
+}) {
+  const [reviews, setReviews] = useState<MarketplaceReview[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [rating, setRating] = useState<number | null>(null);
+  const [comment, setComment] = useState('');
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const hydratedRef = useRef(false);
+
+  const avgRating = reviews.length
+    ? reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / reviews.length
+    : 0;
+
+  useEffect(() => {
+    if (hydratedRef.current) return;
+    hydratedRef.current = true;
+    setLoading(true);
+    const slug = String((product as any).vendor_slug || (product as any).store_slug || '');
+    const params = new URLSearchParams({ product_id: product.id });
+    if (slug) params.set('store_slug', slug);
+    fetch(`/api/reviews?${params.toString()}`)
+      .then((r) => r.json())
+      .then((data: any) => {
+        const arr = Array.isArray(data) ? data : [];
+        const mapped: MarketplaceReview[] = arr.map((r) => ({
+          id: String(r.id || r._id || `rev-${Date.now()}`),
+          productId: String(r.productId || r.product_id || ''),
+          productName: String(r.productName || r.product_name || r.productTitle || product.title),
+          rating: Number(r.rating || 0),
+          comment: String(r.comment || ''),
+          customerName: String(r.customerName || r.customer_name || ''),
+          createdAt: String(r.createdAt || r.created_at || ''),
+        }));
+        setReviews(mapped);
+      })
+      .catch(() => { /* keep empty */ })
+      .finally(() => setLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // JSON-LD Product + AggregateRating (only when real reviews exist)
+  useEffect(() => {
+    if (reviews.length === 0) return;
+    const script = document.createElement('script');
+    script.type = 'application/ld+json';
+    script.id = `product-jsonld-${product.id}`;
+    const payload = {
+      '@context': 'https://schema.org',
+      '@type': 'Product',
+      name: product.title,
+      image: product.image,
+      description: (product as any).descriptionEn || (product as any).descriptionBn || '',
+      sku: (product as any).sku,
+      brand: { '@type': 'Brand', name: product.vendor_name || 'Store' },
+      offers: {
+        '@type': 'Offer',
+        price: String(product.priceBDT),
+        priceCurrency: 'BDT',
+        availability: 'https://schema.org/InStock',
+      },
+      aggregateRating: {
+        '@type': 'AggregateRating',
+        ratingValue: String(avgRating.toFixed(1)),
+        reviewCount: String(reviews.length),
+        bestRating: '5',
+        worstRating: '1',
+      },
+    };
+    script.textContent = JSON.stringify(payload);
+    document.head.appendChild(script);
+    return () => {
+      const el = document.getElementById(script.id);
+      if (el) el.remove();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviews.length]);
+
+  const stars = [1, 2, 3, 4, 5];
+  const starOn = (i: number) => rating !== null && i <= rating;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shopper) return;
+    if (!rating) { setError(lang === 'bn' ? 'দয়া করে স্টার রেটিং বেছে নিন।' : 'Please select a star rating.'); return; }
+    if (!comment.trim()) { setError(lang === 'bn' ? 'দয়া করে আপনার রিভিউ লিখুন।' : 'Please write your review.'); return; }
+    setSubmitting(true);
+    setError('');
+    try {
+      const res = await fetch('/api/reviews', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: product.id,
+          productName: String((lang === 'bn' ? (product as any).titleBn : product.title) || product.title),
+          rating,
+          comment: comment.trim(),
+          customerName: shopper.name,
+          customerPhone: shopper.phone,
+          storeSlug: String((product as any).vendor_slug || (product as any).store_slug || ''),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (Boolean(res.ok && data?.ok !== false)) {
+        const added: MarketplaceReview = {
+          id: `rev-${Date.now()}`,
+          productId: product.id,
+          productName: String(product.title),
+          rating,
+          comment: comment.trim(),
+          customerName: shopper.name,
+          createdAt: new Date().toISOString(),
+        };
+        setReviews([added, ...reviews]);
+        setRating(null);
+        setComment('');
+      } else {
+        setError((data && data.error) || (lang === 'bn' ? 'রিভিউ সংরক্ষণ করা যায়নি।' : 'Could not save review.'));
+      }
+    } catch {
+      setError(lang === 'bn' ? 'রিভিউ সংরক্ষণ করা যায়নি।' : 'Could not save review.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const reviewHeading = reviews.length > 0
+    ? (lang === 'bn' ? 'রিভিউসমূহ' : 'Reviews')
+    : (lang === 'bn' ? 'রিভিউ লিখুন' : 'Write a review');
+
+  const starLabel = lang === 'bn' ? 'আপনার রেটিং' : 'Your rating';
+  const submitLabel = lang === 'bn' ? 'রিভিউ জমা দিন' : 'Submit review';
+  const placeholder = lang === 'bn' ? 'আপনার রিভিউ লিখুন...' : 'Write your review...';
+  const signInText = lang === 'bn' ? 'এই পণ্যের রেটিং ও রিভিউ দিতে সাইন ইন করুন।' : 'Sign in to rate and review this product.';
+  const reviewLabel = reviews.length === 1
+    ? (lang === 'bn' ? '১টি রিভিউ' : '1 review')
+    : (lang === 'bn' ? `${reviews.length}টি রিভিউ` : `${reviews.length} reviews`);
+  const submittingText = lang === 'bn' ? 'জমা দেওয়া হচ্ছে…' : 'Submitting…';
+
+  return (
+    <section className="mt-6 border border-[#2a2f45] rounded-2xl p-4 sm:p-6" style={{ backgroundColor: '#11141d' }}>
+      <h3 className="text-sm font-black text-white mb-3 flex items-center gap-1.5">
+        <Star className="w-4 h-4 text-[#8b5cf6]" />
+        {reviewHeading}
+      </h3>
+
+      {/* Rating summary */}
+      <div className="flex items-center gap-2 mb-4">
+        <div className="flex items-center gap-0.5">
+          {[1, 2, 3, 4, 5].map((i) => (
+            <Star
+              key={i}
+              className={`w-4 h-4 ${i <= Math.round(avgRating || 0) ? 'fill-[#8b5cf6] text-[#8b5cf6]' : 'text-slate-600'}`}
+            />
+          ))}
+        </div>
+        <span className="text-lg font-black text-white">{avgRating.toFixed(1)}</span>
+        <span className="text-sm text-slate-400">({reviewLabel})</span>
+      </div>
+
+      {/* Form — only when logged in */}
+      {shopper ? (
+        <>
+          <form onSubmit={handleSubmit} className="space-y-3 mb-6">
+            <div className="flex items-center gap-1 mb-1">
+              <span className="text-xs font-semibold text-slate-300">{starLabel}</span>
+              <div className="flex items-center gap-1 ml-2">
+                {stars.map((i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => setRating(i)}
+                    className={`w-6 h-6 ${starOn(i) ? 'fill-[#8b5cf6] text-[#8b5cf6]' : 'text-slate-500 hover:text-[#8b5cf6]'}`}
+                  >
+                    <Star />
+                  </button>
+                ))}
+              </div>
+            </div>
+            <textarea
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              placeholder={placeholder}
+              rows={3}
+              className="w-full min-h-[80px] rounded-xl border border-[#2a2f45] bg-[#0b0d13] p-3 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-[#8b5cf6] focus:ring-1 focus:ring-[#8b5cf6] transition resize-none"
+            />
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={submitting || !rating || !comment.trim()}
+                className="px-4 py-2 rounded-xl bg-[#8b5cf6] hover:bg-[#7c4dff] text-white text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed transition"
+              >
+                {submitting ? submittingText : submitLabel}
+              </button>
+            </div>
+            {error && <div className="text-xs text-rose-400">{error}</div>}
+          </form>
+
+          <p className="text-xs text-slate-400 mb-4">Only logged-in customers can review products.</p>
+        </>
+      ) : (
+        <div className="px-4 py-3 rounded-xl bg-[#0b0d13] border border-[#2a2f45]/50 text-center text-xs text-slate-400 mb-4">
+          {signInText}
+        </div>
+      )}
+
+      {/* Review list */}
+      {reviews.length > 0 && (
+        <div className="space-y-3">
+          {reviews.map((r) => (
+            <div key={r.id} className="flex flex-col gap-1.5 px-3 py-2.5 rounded-xl border border-[#2a2f45]/50" style={{ backgroundColor: '#0b0d13' }}>
+              <div className="flex items-start gap-2">
+                <div className="flex flex-wrap items-center gap-1">
+                  {[1, 2, 3, 4, 5].map((i) => (
+                    <Star key={i} className={`w-3 h-3 ${i <= Math.round(r.rating) ? 'fill-[#8b5cf6] text-[#8b5cf6]' : 'text-slate-600'}`} />
+                  ))}
+                </div>
+                <span className="ml-auto text-[10px] text-slate-500">{new Date(r.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
+              </div>
+              {r.customerName && (
+                <div className="text-[10px] font-semibold text-slate-300">{r.customerName}</div>
+              )}
+              <p className="text-[11px] leading-relaxed text-slate-300/90 break-words">{r.comment}</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
 
 /** Compact product detail overlay — comparison review without leaving the grid. */
 const QuickView: React.FC<{
@@ -4422,7 +4677,9 @@ const QuickView: React.FC<{
   lang?: 'en' | 'bn';
   /** Runtime palette — light or dark. */
   theme?: ThemeTokens;
-}> = ({ product, onClose, onAdd, onBuyNow, onVisitVendor, lang: qvLang, theme }) => {
+  /** Current shopper session (name/phone/email) — enables the review form. */
+  shopper?: { name: string; phone: string; email: string } | null;
+}> = ({ product, onClose, onAdd, onBuyNow, onVisitVendor, lang: qvLang, theme, shopper }) => {
   const THEME = theme || LIGHT_THEME;
   const lang: 'en' | 'bn' = qvLang === 'bn' ? 'bn' : 'en';
   const p = product as any;
@@ -4464,6 +4721,8 @@ const QuickView: React.FC<{
           <div className="mt-1.5">
             <RatingStars rating={Number(p.rating || 0)} count={Number(p.review_count || 0)} />
           </div>
+
+          <ReviewSection product={product} lang={lang} shopper={shopper} />
 
           <div className="mt-3 flex items-baseline gap-2">
             <span className="text-2xl font-black" style={{ color: THEME.ink }}>{bdt(Number(product.priceBDT || 0))}</span>
