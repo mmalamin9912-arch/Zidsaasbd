@@ -518,7 +518,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
       {activeSubTab === 'stock_changes' && <StockChangesView />}
       {activeSubTab === 'filters' && <FiltersView />}
       {activeSubTab === 'custom_fields' && <CustomFieldsView />}
-      {activeSubTab === 'options_library' && <OptionsLibraryView />}
+      {activeSubTab === 'options_library' && <OptionsLibraryView storeSlug={activeStoreSlug} />}
 
       {/* Primary Products List View ('all_products') */}
       {activeSubTab === 'all_products' && (

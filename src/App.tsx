@@ -790,7 +790,17 @@ export default function App() {
   const lastOrdersLoadedKeyRef = React.useRef<string>('');
   // Exactly the identities `GET /api/orders` is keyed on — NOT `activeTab`.
   const ordersIdentityKey = [merchant?.id, merchant?.storeCode, merchant?.store_code, merchant?.storeSlug, (merchant as any)?.store_slug].join('|');
-  const pendingIdentity = [merchant?.id, merchant?.storeCode, merchant?.storeSlug, activeTab].join('|');
+  const pendingIdentity = [
+    merchant?.id,
+    (merchant as any)?._id,
+    merchant?.storeCode,
+    merchant?.storeSlug,
+    (merchant as any)?.ownerId,
+    (merchant as any)?.owner_id,
+    (merchant as any)?.vendorId,
+    (merchant as any)?.vendor_id,
+    activeTab,
+  ].join('|');
 
   // Fetch data from DB on mount, storeSlug change, or tab switch.
   // Data loads are keyed on the PERMANENT store identity (UUID / store_code);
@@ -886,84 +896,91 @@ export default function App() {
     // stored under the store's real slug ("mystore"). Sending the slug first and
     // falling back through the other identifiers is what makes existing products
     // load again.
+    const routeSegments = typeof window !== 'undefined' ? window.location.pathname.split('/').filter(Boolean) : [];
+    const dashIdx = routeSegments.indexOf('dashboard');
+    const dashboardRouteSlug = dashIdx >= 0 ? usableStoreSlug(routeSegments[dashIdx + 1]) : null;
+
     const productQuery = new URLSearchParams();
+    productQuery.set('include_drafts', '1');
     if (storeSlug) productQuery.set('store_slug', storeSlug);
-    for (const value of [merchant?.storeSlug, merchant?.store_slug, merchant?.storeCode, merchant?.store_code, merchantId]) {
+    for (const value of [
+      dashboardRouteSlug,
+      merchant?.storeSlug,
+      merchant?.store_slug,
+      merchant?.storeCode,
+      merchant?.store_code,
+      merchantId,
+      (merchant as any)?._id,
+      (merchant as any)?.storeId,
+      (merchant as any)?.store_id,
+    ]) {
       const ref = String(value ?? '').trim();
-      if (ref && ref !== 'default' && !productQuery.getAll('store_slug').includes(ref)) {
+      if (ref && ref.toLowerCase() !== 'default' && !productQuery.getAll('store_slug').includes(ref)) {
         productQuery.append('store_slug', ref);
       }
     }
+    for (const idVal of [merchant?.id, (merchant as any)?._id, (merchant as any)?.storeId, (merchant as any)?.store_id]) {
+      const ref = String(idVal ?? '').trim();
+      if (ref && ref.toLowerCase() !== 'default' && !productQuery.getAll('store_id').includes(ref)) {
+        productQuery.append('store_id', ref);
+      }
+    }
+    for (const vVal of [(merchant as any)?.vendorId, (merchant as any)?.vendor_id]) {
+      const ref = String(vVal ?? '').trim();
+      if (ref && ref.toLowerCase() !== 'default' && !productQuery.getAll('vendor_id').includes(ref)) {
+        productQuery.append('vendor_id', ref);
+      }
+    }
+    for (const oVal of [(merchant as any)?.ownerId, (merchant as any)?.owner_id, (merchant as any)?.userId, (merchant as any)?.user_id]) {
+      const ref = String(oVal ?? '').trim();
+      if (ref && ref.toLowerCase() !== 'default' && !productQuery.getAll('owner_id').includes(ref)) {
+        productQuery.append('owner_id', ref);
+      }
+    }
+    const merchantEmail = String(merchant?.email || (merchant as any)?.merchant_email || '').trim().toLowerCase();
+    if (merchantEmail && merchantEmail.includes('@')) {
+      productQuery.set('email', merchantEmail);
+    }
     const loadAppProducts = async () => {
       const { mapApiProduct } = await import('./utils/catalogPayload');
-      /*
-       * THE SLUG IS NO LONGER THE ONLY FILTER.
-       *
-       * When the profile's slug is a placeholder (an email local part, an old
-       * slug) the server resolves a DIFFERENT canonical slug — and asking with
-       * only the first value made the fallback read the wrong store. The lookup
-       * below also asks by the canonical slug, so a catalogue stored under the
-       * real slug is found.
-       */
-      const fallbackSlug = (productsFallbackSlug || storeSlug || '').trim();
+      let fallbackSlug = (productsFallbackSlug || dashboardRouteSlug || storeSlug || '').trim();
       try {
-        /*
-         * A NON-OK ANSWER IS NOT "NO PRODUCTS".
-         *
-         * `res.json()` was parsed unconditionally: a 504 / a truncated 2 MB body
-         * / the platform's HTML error page all threw (or returned junk) and the
-         * code silently continued to the file-mirror fallback, which on a
-         * serverless deployment is empty — so the Products tab rendered
-         * "No products found" while MongoDB held the catalogue. Status and content
-         * type are checked now, and only a real array is applied.
-         */
-        const res = await fetch(`/api/products?${productQuery.toString()}`);
+        const res = await fetch(`/api/products?${productQuery.toString()}`, { cache: 'no-store' });
         const contentType = res.headers.get('content-type') || '';
-        if (res.ok && (!contentType || contentType.includes('application/json'))) {
+        const isDegraded = res.headers.get('X-Products-Degraded') === 'true';
+        if (res.ok && !isDegraded && (!contentType || contentType.includes('application/json'))) {
           const data = await res.json().catch(() => null);
           if (isMounted && Array.isArray(data) && data.length > 0) {
             setProducts(data.map((p: any) => mapApiProduct(p)));
             return;
           }
           if (isMounted && Array.isArray(data) && data.length === 0) {
-            /*
-             * ASK THE SERVER WHICH SLUG IT RESOLVED.
-             *
-             * An empty answer keyed on a placeholder slug can still mean "the
-             * rows live under the real slug". `/api/products?resolve=1` answers
-             * the canonical slug for exactly the identities this request sent,
-             * and the mirror fallback below then reads THAT store.
-             */
             const resolvedSlug: any = await safeFetch(`/api/products?resolve=1&${productQuery.toString()}`);
             const canonical = String(resolvedSlug?.storeSlug || '').trim();
-            if (canonical && canonical !== 'bd') productsFallbackSlug = canonical;
-            // The server answered authoritatively: this store really has none of
-            // the rows it could see.
-            setProducts((prev) => (prev.length === 0 ? prev : []));
-            return;
+            if (canonical && canonical !== 'bd') {
+              productsFallbackSlug = canonical;
+              fallbackSlug = canonical;
+            }
+            // Do NOT wipe already-loaded products when the API answers empty;
+            // fall through to secondary endpoints to check for mirror/storefront rows.
           }
         } else {
-          console.warn(`[App] /api/products answered ${res.status} (${contentType || 'no content-type'}) — trying the file mirror`);
+          console.warn(`[App] /api/products answered ${res.status} (${contentType || 'no content-type'}, degraded=${isDegraded}) — keeping existing products and trying fallback`);
         }
       } catch (err) {
         console.warn('[App] Product load warning:', err);
       }
 
-      /*
-       * The fallback used to call `setProducts(data)` with the RAW rows, while
-       * the primary path set MAPPED products (`mapApiProduct`). `ProductsView`
-       * filters on `p.title` / `p.sku` / `p.category`, and a raw Mongo row can
-       * lack them, so those rows could render as "No products found". Both paths
-       * now map exactly the same way.
-       */
-      if (fallbackSlug) {
-        safeFetch(`/api/products-by-slug/${encodeURIComponent(fallbackSlug)}`).then(data => {
-          if (isMounted && Array.isArray(data)) {
-            if (data.length > 0 || products.length === 0) {
-              setProducts(data.map((p: any) => mapApiProduct(p)));
-            }
-          }
-        });
+      if (fallbackSlug && isMounted) {
+        const bySlug = await safeFetch(`/api/products-by-slug/${encodeURIComponent(fallbackSlug)}`);
+        if (isMounted && Array.isArray(bySlug) && bySlug.length > 0) {
+          setProducts(bySlug.map((p: any) => mapApiProduct(p)));
+          return;
+        }
+        const sf = await safeFetch(`/api/storefront/${encodeURIComponent(fallbackSlug)}`);
+        if (isMounted && Array.isArray(sf?.products) && sf.products.length > 0) {
+          setProducts(sf.products.map((p: any) => mapApiProduct(p)));
+        }
       }
     };
     loadAppProducts();
@@ -1219,7 +1236,18 @@ export default function App() {
     // snake_case key ONLY; without it the first hydration would never resolve the
     // store and every request would be keyed on `default` again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [merchant?.id, merchant?.storeCode, merchant?.store_code, merchant?.storeSlug, (merchant as any)?.store_slug]);
+  }, [
+    merchant?.id,
+    (merchant as any)?._id,
+    merchant?.storeCode,
+    merchant?.store_code,
+    merchant?.storeSlug,
+    (merchant as any)?.store_slug,
+    (merchant as any)?.ownerId,
+    (merchant as any)?.owner_id,
+    (merchant as any)?.vendorId,
+    (merchant as any)?.vendor_id,
+  ]);
 
   // Auto-sync merchant settings and categories to Supabase on change.
   // Skip the very first run (initial hydration) and only sync when a field we

@@ -1,63 +1,74 @@
 import React, { useState, useEffect } from 'react';
 import { Layers, Plus, Trash2, Tag, X } from 'lucide-react';
 import { VariantOptionPreset } from '../../types';
+import { resolveActiveStoreSlug } from '../../lib/activeStore';
 import { AddOptionTemplateModal } from './AddOptionTemplateModal';
 
-export const OptionsLibraryView: React.FC = () => {
-  const [options, setOptions] = useState<VariantOptionPreset[]>([
-    { id: 'opt-1', title: 'Clothing Sizes (BD Standard)', values: ['S', 'M', 'L', 'XL', '2XL', '3XL'], type: 'Pill Buttons' },
-    { id: 'opt-2', title: 'Color Palette Swatches', values: ['Royal Navy', 'Crimson Red', 'Emerald Green', 'Heritage Gold', 'Pure White'], type: 'Color Swatches' },
-    { id: 'opt-3', title: 'Fabric & Embroidery Types', values: ['Jamdani Silk', 'Katan Cotton', 'Rajshahi Pure Silk', 'Dhakai Muslin'], type: 'Dropdown List' },
-    { id: 'opt-4', title: 'Footwear Sizes (EU)', values: ['EU 39', 'EU 40', 'EU 41', 'EU 42', 'EU 43', 'EU 44'], type: 'Pill Buttons' },
-  ]);
+const DEFAULT_OPTION_PRESETS: VariantOptionPreset[] = [
+  { id: 'opt-1', title: 'Clothing Sizes (BD Standard)', values: ['S', 'M', 'L', 'XL', '2XL', '3XL'], type: 'Pill Buttons' },
+  { id: 'opt-2', title: 'Color Palette Swatches', values: ['Royal Navy', 'Crimson Red', 'Emerald Green', 'Heritage Gold', 'Pure White'], type: 'Color Swatches' },
+  { id: 'opt-3', title: 'Fabric & Embroidery Types', values: ['Jamdani Silk', 'Katan Cotton', 'Rajshahi Pure Silk', 'Dhakai Muslin'], type: 'Dropdown List' },
+  { id: 'opt-4', title: 'Footwear Sizes (EU)', values: ['EU 39', 'EU 40', 'EU 41', 'EU 42', 'EU 43', 'EU 44'], type: 'Pill Buttons' },
+];
+
+// Keep per-store presets across sub-tab switches so an empty or failed
+// /api/option-templates response never wipes loaded or edited presets.
+const optionLibraryCache = new Map<string, VariantOptionPreset[]>();
+
+function resolveOptionsStoreSlug(preferred?: string): string {
+  if (preferred && preferred.trim() && preferred.trim().toLowerCase() !== 'default') {
+    return resolveActiveStoreSlug(preferred);
+  }
+  const pathSegments = typeof window !== 'undefined'
+    ? window.location.pathname.split('/').filter(Boolean)
+    : [];
+  const dashboardIdx = pathSegments.indexOf('dashboard');
+  const routeSlug = dashboardIdx >= 0 ? pathSegments[dashboardIdx + 1] : '';
+  return resolveActiveStoreSlug(routeSlug || undefined);
+}
+
+export const OptionsLibraryView: React.FC<{ storeSlug?: string }> = ({ storeSlug }) => {
+  const activeSlug = resolveOptionsStoreSlug(storeSlug);
+  const [options, setOptions] = useState<VariantOptionPreset[]>(() => {
+    const cached = optionLibraryCache.get(activeSlug);
+    return cached && cached.length > 0 ? cached : DEFAULT_OPTION_PRESETS;
+  });
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newValueMap, setNewValueMap] = useState<Record<string, string>>({});
   const [isLoading, setIsLoading] = useState(true);
 
+  useEffect(() => {
+    if (options.length > 0) {
+      optionLibraryCache.set(activeSlug, options);
+    }
+  }, [activeSlug, options]);
+
   // Fetch option templates from API on mount
   useEffect(() => {
     let isMounted = true;
-    /*
-     * RESOLVE THE STORE SLUG ROBUSTLY.
-     *
-     * `window.location.href.split('/')[4]` is empty for `/dashboard/mystore`
-     * (the href splits to ['', 'https:', '', 'host', 'dashboard', 'mystore']),
-     * so the request went to `store_slug=bd` and returned NO templates — which
-     * the old code then wrote over the defaults, blanking the library.
-     */
-    const pathSegments = window.location.pathname.split('/').filter(Boolean);
-    const dashboardIdx = pathSegments.indexOf('dashboard');
-    const slug =
-      (dashboardIdx >= 0 ? pathSegments[dashboardIdx + 1] : '') ||
-      pathSegments[0] ||
-      'bd';
     const fetchOptionTemplates = async () => {
       try {
-        const res = await fetch('/api/option-templates?store_slug=' + encodeURIComponent(slug));
+        const res = await fetch('/api/option-templates?store_slug=' + encodeURIComponent(activeSlug), {
+          cache: 'no-store',
+        });
         if (!res.ok) return;
         const data = await res.json().catch(() => null);
-        /*
-         * NEVER WIPE THE PRESETS ON AN EMPTY / FAILED ANSWER.
-         *
-         * The defaults above are the built-in presets. A response with no
-         * templates array (an error, a 401/500, or a store that has never saved
-         * one) must NOT replace them with `[]` — that is why the library showed
-         * the defaults, then cleared out a moment after opening. Only a genuine,
-         * non-empty list replaces the state, and the merchant's own saved
-         * templates are merged on top by id.
-         */
+        if (!isMounted) return;
         if (data?.ok && Array.isArray(data.templates) && data.templates.length > 0) {
+          const validIncoming = (data.templates as VariantOptionPreset[]).filter(
+            (preset) => preset && preset.id && preset.title && Array.isArray(preset.values),
+          );
+          if (validIncoming.length === 0) return;
           setOptions((current) => {
+            const base = current.length > 0 ? current : DEFAULT_OPTION_PRESETS;
             const merged = new Map<string, VariantOptionPreset>();
-            for (const preset of current) if (preset?.id) merged.set(preset.id, preset);
-            for (const preset of data.templates as VariantOptionPreset[]) {
-              if (preset?.id) merged.set(preset.id, preset);
-            }
+            for (const preset of base) if (preset?.id) merged.set(preset.id, preset);
+            for (const preset of validIncoming) merged.set(preset.id, preset);
             return Array.from(merged.values());
           });
         }
       } catch (err) {
-        // Keep the in-memory defaults — a network hiccup must not blank the tab.
+        // Keep the in-memory defaults/cached items — a network hiccup must not blank the tab.
         console.warn('[OptionsLibrary] Failed to fetch templates:', err);
       } finally {
         if (isMounted) setIsLoading(false);
@@ -65,15 +76,16 @@ export const OptionsLibraryView: React.FC = () => {
     };
     fetchOptionTemplates();
     return () => { isMounted = false; };
-  }, []);
+  }, [activeSlug]);
 
   const handleAddTemplate = (template: VariantOptionPreset) => {
-    setOptions([...options, template]);
+    const next = [...options, template];
+    setOptions(next);
     // Sync to API via POST
     fetch('/api/option-templates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(template),
+      body: JSON.stringify({ ...template, store_slug: activeSlug }),
     }).catch(err => console.error('[OptionsLibrary] API save error:', err));
   };
 
@@ -95,7 +107,7 @@ export const OptionsLibraryView: React.FC = () => {
       fetch(`/api/option-templates/${template.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...template, values: [...template.values, val] }),
+        body: JSON.stringify({ ...template, store_slug: activeSlug, values: [...template.values, val] }),
       }).catch(err => console.error('[OptionsLibrary] API update error:', err));
     }
   };
@@ -113,7 +125,7 @@ export const OptionsLibraryView: React.FC = () => {
       fetch(`/api/option-templates/${template.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...template, values: template.values.filter((_, i) => i !== valueIndex) }),
+        body: JSON.stringify({ ...template, store_slug: activeSlug, values: template.values.filter((_, i) => i !== valueIndex) }),
       }).catch(err => console.error('[OptionsLibrary] API update error:', err));
     }
   };

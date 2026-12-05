@@ -6224,9 +6224,16 @@ app.get('/api/products-by-slug/:slug', async (req, res) => {
   return res.json(prods);
 });
 
-function getMergedProductsForStore(storeSlug: string, merchantId: string, payload: Record<string, any>): any[] {
+function getMergedProductsForStore(storeSlug: string, merchantId: string, payload: Record<string, any>, extraRefs: string[] = []): any[] {
   const targetSlug = (storeSlug || 'bd').toLowerCase().trim();
   const isRef = isUuidLike(targetSlug) || STORE_CODE_RE.test(targetSlug);
+  const allCandidateRefs = Array.from(
+    new Set(
+      [targetSlug, merchantId, ...extraRefs]
+        .map((v) => String(v ?? '').trim().toLowerCase())
+        .filter((v) => v && v !== 'default'),
+    ),
+  );
   const fileProds = Array.isArray(payload.products) ? payload.products : [];
   const storeProds = (targetSlug && payload.stores?.[targetSlug]?.products && Array.isArray(payload.stores[targetSlug].products))
     ? payload.stores[targetSlug].products
@@ -6246,24 +6253,30 @@ function getMergedProductsForStore(storeSlug: string, merchantId: string, payloa
 
   let results = Array.from(mergedMap.values());
 
-  if (targetSlug || merchantId) {
+  if (targetSlug || merchantId || allCandidateRefs.length > 0) {
     results = results.filter(p => {
-      const pSlug = (p.storeSlug || p.store_slug || '').toString().trim().toLowerCase();
-      const pMerchant = (p.merchantId || p.merchant_id || '').toString().trim();
-      const pStoreId = (p.store_id || p.storeId || '').toString().trim();
-      const pStoreCode = (p.store_code || p.storeCode || '').toString().trim();
+      const pSlug = (p.storeSlug || p.store_slug || p.slug || '').toString().trim().toLowerCase();
+      const pMerchant = (p.merchantId || p.merchant_id || '').toString().trim().toLowerCase();
+      const pStoreId = (p.store_id || p.storeId || '').toString().trim().toLowerCase();
+      const pStoreCode = (p.store_code || p.storeCode || '').toString().trim().toLowerCase();
+      const pVendorId = (p.vendor_id || p.vendorId || p.seller_id || p.sellerId || '').toString().trim().toLowerCase();
+      const pOwnerId = (p.owner_id || p.ownerId || p.user_id || p.userId || '').toString().trim().toLowerCase();
+      const pEmail = (p.merchant_email || p.owner_email || p.email || '').toString().trim().toLowerCase();
+
+      const rowVals = [pSlug, pMerchant, pStoreId, pStoreCode, pVendorId, pOwnerId, pEmail].filter(Boolean);
+      if (allCandidateRefs.some((ref) => rowVals.includes(ref))) return true;
 
       if (isRef) {
         // Match by store_id UUID or store_code
         if (isUuidLike(targetSlug) && pStoreId && pStoreId === targetSlug) return true;
-        if (STORE_CODE_RE.test(targetSlug) && pStoreCode && pStoreCode.toLowerCase() === targetSlug.toLowerCase()) return true;
+        if (STORE_CODE_RE.test(targetSlug) && pStoreCode && pStoreCode === targetSlug.toLowerCase()) return true;
       }
 
       if (targetSlug) {
         if (pSlug === targetSlug) return true;
         if ((targetSlug === 'bd' || targetSlug === 'default') && (!pSlug || pSlug === 'bd' || pSlug === 'default')) return true;
       }
-      if (merchantId && pMerchant === merchantId) {
+      if (merchantId && pMerchant === merchantId.toLowerCase()) {
         return true;
       }
       return false;
@@ -6311,13 +6324,24 @@ function escapeStoreRefRegex(value: string): string {
  * being retried on every render. Failures are cached for a shorter window so a
  * transient blip recovers quickly.
  */
-const storeRefCache = new Map<string, { at: number; value: { slug: string; storeId?: string; storeCode?: string } }>();
+interface ResolvedStoreRefs {
+  slug: string;
+  storeId?: string;
+  storeCode?: string;
+  slugs?: string[];
+  storeIds?: string[];
+  storeCodes?: string[];
+  ownerIds?: string[];
+  emails?: string[];
+}
+
+const storeRefCache = new Map<string, { at: number; value: ResolvedStoreRefs }>();
 const STORE_REF_CACHE_TTL_MS = 60 * 1000;
 const STORE_REF_MISS_TTL_MS = 15 * 1000;
 
 async function resolveStoreRefsWithCache(
   ref: string,
-): Promise<{ slug: string; storeId?: string; storeCode?: string }> {
+): Promise<ResolvedStoreRefs> {
   const key = String(ref || '').split(':')[0].trim().toLowerCase();
   if (!key) return { slug: 'bd' };
   const hit = storeRefCache.get(key);
@@ -6325,17 +6349,13 @@ async function resolveStoreRefsWithCache(
     return hit.value;
   }
   const value = await resolveStoreRefs(key);
-  /*
-   * A MISS IS NOT CACHED FOR LONG — AND A HIT IS ONLY REUSED WHEN IT RESOLVED
-   * THE SAME SPELLING.
-   *
-   * Caching a miss for 15s meant a store whose `stores` row was being written
-   * (or whose lookup briefly failed) stayed "not found" while the merchant
-   * fixed it, and every product/order request in that window filtered on a raw
-   * ref that matches nothing. Only a SUCCESSFUL resolution is cached now; a
-   * miss is simply retried on the next request.
-   */
-  if (value.storeId || value.storeCode || value.slug !== key) {
+  if (
+    value.storeId ||
+    value.storeCode ||
+    value.slug !== key ||
+    (value.storeIds && value.storeIds.length > 0) ||
+    (value.ownerIds && value.ownerIds.length > 0)
+  ) {
     storeRefCache.set(key, { at: Date.now(), value });
   }
   // Keep the map small; entries are cheap and self-expiring.
@@ -6346,128 +6366,212 @@ async function resolveStoreRefsWithCache(
   return value;
 }
 
-async function resolveStoreRefs(ref: string): Promise<{ slug: string; storeId?: string; storeCode?: string }> {
+async function resolveStoreRefs(ref: string): Promise<ResolvedStoreRefs> {
   const clean = String(ref || '').split(':')[0].trim().toLowerCase();
   if (!clean) return { slug: 'bd' };
 
   let slug = clean;
   let storeId: string | undefined;
   let storeCode: string | undefined;
+  const slugsSet = new Set<string>();
+  const storeIdsSet = new Set<string>();
+  const storeCodesSet = new Set<string>();
+  const ownerIdsSet = new Set<string>();
+  const emailsSet = new Set<string>();
 
-  // 1. MongoDB stores collection (authoritative) — EVERY configured cluster.
-  //
-  //    WHY NOT JUST `mongoose.connection.db`: the app fails over
-  //    MONGODB_URI → MONGODB_URI_2, and the two clusters hold different data.
-  //    `mystore` exists only on the PRIMARY (`zidbdsaas`), while the SECONDARY
-  //    has a `zidbdsaas` database with empty `products`/`orders`/`stores`.
-  //    When the shared connection happened to be attached to the secondary, a
-  //    store looked up here resolved to NOTHING and the whole dashboard went
-  //    blank although every row was present on the primary. Both clusters are
-  //    therefore consulted, primary first.
+  const collectFromDoc = (doc: Record<string, any>) => {
+    if (!doc || typeof doc !== 'object') return;
+    for (const sVal of [doc.store_slug, doc.storeSlug, doc.slug]) {
+      const s = String(sVal || '').trim().toLowerCase();
+      if (s && s !== 'default' && s !== 'undefined' && s !== 'null') {
+        slugsSet.add(s);
+        if (slug === clean || !slug) slug = s;
+      }
+    }
+    for (const cVal of [doc.store_code, doc.storeCode]) {
+      const c = String(cVal || '').trim();
+      if (c) {
+        storeCodesSet.add(c);
+        if (!storeCode) storeCode = c;
+      }
+    }
+    for (const idVal of [doc.id, doc._id, doc.store_id, doc.storeId]) {
+      const idStr = idVal != null ? String(idVal).trim() : '';
+      if (idStr && idStr !== 'undefined' && idStr !== 'null') {
+        storeIdsSet.add(idStr);
+        if (!storeId) storeId = idStr;
+      }
+    }
+    for (const ownerVal of [
+      doc.vendor_id, doc.vendorId,
+      doc.owner_id, doc.ownerId,
+      doc.user_id, doc.userId,
+      doc.merchant_id, doc.merchantId,
+      doc.seller_id, doc.sellerId,
+    ]) {
+      const oStr = ownerVal != null ? String(ownerVal).trim() : '';
+      if (oStr && oStr !== 'undefined' && oStr !== 'null') {
+        ownerIdsSet.add(oStr);
+        storeIdsSet.add(oStr);
+      }
+    }
+    for (const emVal of [doc.email, doc.merchant_email, doc.owner_email]) {
+      const em = String(emVal || '').trim().toLowerCase();
+      if (em && em.includes('@')) emailsSet.add(em);
+    }
+  };
+
+  // 1. MongoDB stores + merchants collections (authoritative) — EVERY non-empty cluster.
   try {
     await connectToMongoDB().catch(() => undefined);
     const storeDbs: any[] = [];
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) storeDbs.push(mongoose.connection.db);
     for (const tenantDb of await getAllTenantDbs()) {
-      // Skip a cluster known to be connected-but-empty (see getAllTenantDbs).
       if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
       if (!storeDbs.includes(tenantDb)) storeDbs.push(tenantDb);
     }
+    if (mongoose.connection.readyState === 1 && mongoose.connection.db && !storeDbs.includes(mongoose.connection.db)) {
+      storeDbs.push(mongoose.connection.db);
+    }
 
-    if (storeDbs.length > 0) {
+    if (storeDbs.length > 0 && clean !== 'default' && clean !== 'undefined' && clean !== 'null') {
       const upper = clean.toUpperCase();
       const orClauses: any[] = [
         { store_slug: clean },
         { storeSlug: clean },
-        /*
-         * CASE-INSENSITIVE SLUG MATCH.
-         *
-         * Slugs are written by several callers and not all of them lowercase
-         * (`MyStore` vs `mystore`). A `$in`/equality compare is exact, so a store
-         * whose row carries `MyStore` resolved to the caller's raw string, which
-         * then matched no order/product/category row at all.
-         */
+        { slug: clean },
         { store_slug: { $regex: `^${escapeStoreRefRegex(clean)}$`, $options: 'i' } },
         { storeSlug: { $regex: `^${escapeStoreRefRegex(clean)}$`, $options: 'i' } },
         { store_code: { $in: [clean, upper] } },
+        { storeCode: { $in: [clean, upper] } },
         { customDomain: clean },
         { custom_domain: clean },
         { domain: clean },
         { 'domainConfig.customDomain': clean },
-        /*
-         * EMAIL — THE FIX FOR "data exists but nothing loads".
-         *
-         * The dashboard falls back to `email.split('@')[0]` when a profile has
-         * no usable slug, so a request can arrive as `mmalamin9912` — a value that
-         * is NOT a store slug, UUID or code. Every order/product/category row is
-         * stored under the store's real slug (`mystore`), so the literal
-         * `store_slug=mmalamin9912` filter matched NOTHING and the dashboard
-         * showed empty lists while MongoDB held the data. Resolving the ref (or
-         * the email local part) through `email` maps it back to the store the
-         * merchant actually owns.
-         */
         { email: clean },
-        { email: { $regex: `^${escapeStoreRefRegex(clean)}@`, $options: 'i' } },
         { merchant_email: clean },
-        { merchant_email: { $regex: `^${escapeStoreRefRegex(clean)}@`, $options: 'i' } },
-        /*
-         * EMAIL EXACT AND STORE-ID — the two identities that must never be lost.
-         * `clean` is lower-cased above; a store row may store the email with any
-         * casing, and `id` / `_id` carry the canonical UUID.
-         */
+        { owner_email: clean },
         { email: { $regex: `^${escapeStoreRefRegex(clean)}$`, $options: 'i' } },
+        { merchant_email: { $regex: `^${escapeStoreRefRegex(clean)}$`, $options: 'i' } },
         { id: clean },
         { _id: clean },
+        { store_id: clean },
+        { storeId: clean },
+        { vendor_id: clean },
+        { vendorId: clean },
+        { owner_id: clean },
+        { ownerId: clean },
+        { user_id: clean },
+        { userId: clean },
+        { merchant_id: clean },
+        { merchantId: clean },
       ];
-      if (isUuidLike(clean)) orClauses.push({ id: clean }, { _id: clean }, { store_id: clean });
-      /*
-       * OBJECTID `_id` MATCH.
-       *
-       * `mystore`'s store row carries its identity on Mongo's `_id`
-       * (`6acfd031…`, a 24-hex ObjectId). `{ _id: clean }` compares an ObjectId
-       * against a STRING and can never match, so resolving by that ObjectId
-       * returned the raw value and its products were invisible. A valid 24-hex
-       * ref is therefore also queried as an ObjectId.
-       */
-      if (/^[0-9a-fA-F]{24}$/.test(clean)) {
-        try { orClauses.push({ _id: new mongoose.Types.ObjectId(clean) }); } catch { /* not a valid ObjectId */ }
+      if (clean.length >= 3 && clean !== 'bd' && !clean.includes('@')) {
+        orClauses.push(
+          { email: { $regex: `^${escapeStoreRefRegex(clean)}@`, $options: 'i' } },
+          { merchant_email: { $regex: `^${escapeStoreRefRegex(clean)}@`, $options: 'i' } },
+        );
       }
-      for (const storeDb of storeDbs) {
-        let doc: any = null;
+      if (/^[0-9a-fA-F]{24}$/.test(clean)) {
         try {
-          doc = await (storeDb.collection('stores') as any).findOne({ $or: orClauses });
-        } catch (lookupErr: any) {
-          console.warn('[Server] resolveStoreRefs store lookup warning:', lookupErr?.message || lookupErr);
+          const oid = new mongoose.Types.ObjectId(clean);
+          orClauses.push(
+            { _id: oid },
+            { store_id: oid }, { storeId: oid },
+            { owner_id: oid }, { ownerId: oid },
+            { vendor_id: oid }, { vendorId: oid },
+            { user_id: oid }, { userId: oid },
+            { merchant_id: oid }, { merchantId: oid },
+          );
+        } catch { /* not a valid ObjectId */ }
+      }
+
+      for (const storeDb of storeDbs) {
+        for (const collName of ['stores', 'merchants'] as const) {
+          let docs: any[] = [];
+          try {
+            docs = await (storeDb.collection(collName) as any).find({ $or: orClauses }).limit(5).toArray();
+          } catch (lookupErr: any) {
+            console.warn(`[Server] resolveStoreRefs ${collName} lookup warning:`, lookupErr?.message || lookupErr);
+          }
+          for (const doc of Array.isArray(docs) ? docs : []) {
+            collectFromDoc(doc);
+          }
         }
-        if (!doc) continue;
-        slug = String(doc.store_slug || doc.storeSlug || clean).toLowerCase();
-        const rawStoreId = String(doc.id || doc._id || '');
-        // Accept the ObjectId as a usable store identity too (not only a UUID),
-        // so product rows keyed by it are matched below.
-        if (rawStoreId) storeId = rawStoreId;
-        if (doc.store_code) storeCode = String(doc.store_code);
-        return { slug, storeId, storeCode };
+        // If we discovered the merchant's email, check `users` by exact email to pick up any linked user _id/owner_id.
+        if (emailsSet.size > 0) {
+          try {
+            const emailRegexes = Array.from(emailsSet).map((em) => new RegExp(`^${escapeStoreRefRegex(em)}$`, 'i'));
+            const userDocs = await (storeDb.collection('users') as any)
+              .find({ email: { $in: emailRegexes } })
+              .project({ _id: 1, id: 1, user_id: 1, store_id: 1, vendor_id: 1, owner_id: 1, store_slug: 1, store_code: 1 })
+              .limit(5)
+              .toArray()
+              .catch(() => []);
+            for (const u of Array.isArray(userDocs) ? userDocs : []) {
+              for (const uid of [u?._id, u?.id, u?.user_id, u?.store_id, u?.vendor_id, u?.owner_id]) {
+                const s = uid != null ? String(uid).trim() : '';
+                if (s) {
+                  ownerIdsSet.add(s);
+                  storeIdsSet.add(s);
+                }
+              }
+            }
+          } catch { /* users collection optional */ }
+        }
+        if (storeIdsSet.size > 0 || storeCodesSet.size > 0 || slugsSet.size > 0) break;
       }
     }
   } catch (e: any) {
     console.warn('[Server] resolveStoreRefs mongo warning:', e?.message || e);
   }
 
-  // 2. Secondary Supabase resolution — best effort, must never fail or hang the request.
-  //
-  //    Skipped entirely when MongoDB already recognised the store: the row it
-  //    returned carries the canonical slug / id / code, so a cross-provider probe
-  //    only added latency (and a second 401-prone REST call server-side).
-  if (!(storeId || storeCode || slug !== clean)) {
+  // 2. Secondary Supabase `stores` resolution — best effort, bounded by 2s timeout + circuit breaker.
+  //    Consulted when MongoDB found nothing OR did not yield a store/owner ID, so Supabase-linked
+  //    store_id / owner_id / vendor_id / store_code values are also captured.
+  if (clean !== 'default' && clean !== 'undefined' && clean !== 'null' && (!(storeIdsSet.size > 0 && ownerIdsSet.size > 0) || !(storeId || storeCode || slug !== clean))) {
     try {
-      const resolved = await resolveStoreSlugByRef(ref);
-      if (resolved) slug = String(resolved).toLowerCase();
+      const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
+      if (isConfigured) {
+        let sbFilter = '';
+        if (isUuidLike(clean)) {
+          sbFilter = `or=(id.eq.${encodeURIComponent(clean)},owner_id.eq.${encodeURIComponent(clean)},user_id.eq.${encodeURIComponent(clean)})`;
+        } else if (STORE_CODE_RE.test(clean)) {
+          sbFilter = `store_code=ilike.${encodeURIComponent(clean)}`;
+        } else if (clean.includes('@')) {
+          sbFilter = `email=ilike.${encodeURIComponent(clean)}`;
+        } else {
+          sbFilter = `store_slug=ilike.${encodeURIComponent(clean)}`;
+        }
+        const sbRes = await supabaseFetch(`${supabaseUrl}/rest/v1/stores?${sbFilter}&select=*&limit=3`, supabaseKey);
+        if (sbRes.ok) {
+          const rows = await sbRes.json().catch(() => null);
+          for (const row of Array.isArray(rows) ? rows : []) {
+            collectFromDoc(row);
+          }
+        }
+      }
+      if (!storeId && slug === clean) {
+        const resolved = await resolveStoreSlugByRef(ref);
+        if (resolved) {
+          slug = String(resolved).toLowerCase();
+          slugsSet.add(slug);
+        }
+      }
     } catch (e: any) {
       console.warn('[Server] resolveStoreRefs supabase warning:', e?.message || e);
     }
   }
 
-  return { slug, storeId, storeCode };
+  return {
+    slug,
+    ...(storeId ? { storeId } : {}),
+    ...(storeCode ? { storeCode } : {}),
+    ...(slugsSet.size > 0 ? { slugs: Array.from(slugsSet) } : {}),
+    ...(storeIdsSet.size > 0 ? { storeIds: Array.from(storeIdsSet) } : {}),
+    ...(storeCodesSet.size > 0 ? { storeCodes: Array.from(storeCodesSet) } : {}),
+    ...(ownerIdsSet.size > 0 ? { ownerIds: Array.from(ownerIdsSet) } : {}),
+    ...(emailsSet.size > 0 ? { emails: Array.from(emailsSet) } : {}),
+  };
 }
 
 /**
@@ -6866,6 +6970,232 @@ function withDerivedDiscount(p: any): any {
   };
 }
 
+function buildProductStoreMongoOr(opts: {
+  slugs: Iterable<string>;
+  codes: Iterable<string>;
+  ids: Iterable<string>;
+  emails: Iterable<string>;
+  domains?: Iterable<string>;
+}): any[] {
+  const mongoOr: any[] = [];
+  const seenKeys = new Set<string>();
+  const addClause = (clause: Record<string, any>) => {
+    const k = JSON.stringify(clause);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      mongoOr.push(clause);
+    }
+  };
+
+  for (const rawSlug of opts.slugs) {
+    const slugRef = String(rawSlug || '').trim().toLowerCase();
+    if (!slugRef || slugRef === 'default' || slugRef === 'undefined' || slugRef === 'null') continue;
+    const rx = { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' };
+    addClause({ store_slug: slugRef });
+    addClause({ storeSlug: slugRef });
+    addClause({ slug: slugRef });
+    addClause({ store_slug: rx });
+    addClause({ storeSlug: rx });
+    addClause({ vendor_slug: slugRef });
+    addClause({ vendorSlug: slugRef });
+    addClause({ vendor_id: slugRef });
+    addClause({ vendorId: slugRef });
+    addClause({ seller_id: slugRef });
+    addClause({ sellerId: slugRef });
+    addClause({ merchant_id: slugRef });
+    addClause({ merchantId: slugRef });
+    addClause({ owner_id: slugRef });
+    addClause({ ownerId: slugRef });
+    addClause({ store_id: slugRef });
+    addClause({ storeId: slugRef });
+  }
+
+  for (const rawCode of opts.codes) {
+    const codeRef = String(rawCode || '').trim();
+    if (!codeRef) continue;
+    const variants = Array.from(new Set([codeRef, codeRef.toUpperCase(), codeRef.toLowerCase()]));
+    addClause({ store_code: { $in: variants } });
+    addClause({ storeCode: { $in: variants } });
+    addClause({ store_id: { $in: variants } });
+    addClause({ storeId: { $in: variants } });
+    addClause({ vendor_id: { $in: variants } });
+    addClause({ vendorId: { $in: variants } });
+    addClause({ vendor_code: { $in: variants } });
+    addClause({ vendorCode: { $in: variants } });
+    addClause({ seller_id: { $in: variants } });
+    addClause({ sellerId: { $in: variants } });
+    addClause({ merchant_id: { $in: variants } });
+    addClause({ merchantId: { $in: variants } });
+    addClause({ owner_id: { $in: variants } });
+    addClause({ ownerId: { $in: variants } });
+  }
+
+  const idList = Array.from(
+    new Set(
+      Array.from(opts.ids)
+        .map((v) => String(v || '').trim())
+        .filter((v) => v && v !== 'default' && v !== 'undefined' && v !== 'null'),
+    ),
+  );
+  if (idList.length > 0) {
+    addClause({ store_id: { $in: idList } });
+    addClause({ storeId: { $in: idList } });
+    addClause({ merchant_id: { $in: idList } });
+    addClause({ merchantId: { $in: idList } });
+    addClause({ vendor_id: { $in: idList } });
+    addClause({ vendorId: { $in: idList } });
+    addClause({ seller_id: { $in: idList } });
+    addClause({ sellerId: { $in: idList } });
+    addClause({ owner_id: { $in: idList } });
+    addClause({ ownerId: { $in: idList } });
+    addClause({ user_id: { $in: idList } });
+    addClause({ userId: { $in: idList } });
+    addClause({ store_slug: { $in: idList } });
+    addClause({ storeSlug: { $in: idList } });
+
+    const objectIds: mongoose.Types.ObjectId[] = [];
+    for (const idRef of idList) {
+      if (/^[0-9a-fA-F]{24}$/.test(idRef)) {
+        try {
+          objectIds.push(new mongoose.Types.ObjectId(idRef));
+        } catch { /* ignore invalid ObjectId */ }
+      }
+    }
+    if (objectIds.length > 0) {
+      addClause({ store_id: { $in: objectIds } });
+      addClause({ storeId: { $in: objectIds } });
+      addClause({ merchant_id: { $in: objectIds } });
+      addClause({ merchantId: { $in: objectIds } });
+      addClause({ vendor_id: { $in: objectIds } });
+      addClause({ vendorId: { $in: objectIds } });
+      addClause({ seller_id: { $in: objectIds } });
+      addClause({ sellerId: { $in: objectIds } });
+      addClause({ owner_id: { $in: objectIds } });
+      addClause({ ownerId: { $in: objectIds } });
+      addClause({ user_id: { $in: objectIds } });
+      addClause({ userId: { $in: objectIds } });
+    }
+  }
+
+  for (const rawEmail of opts.emails) {
+    const email = String(rawEmail || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) continue;
+    const rx = { $regex: `^${escapeStoreRefRegex(email)}$`, $options: 'i' };
+    addClause({ email: rx });
+    addClause({ merchant_email: rx });
+    addClause({ owner_email: rx });
+    addClause({ vendor_email: rx });
+    addClause({ seller_email: rx });
+  }
+
+  for (const rawDomain of opts.domains || []) {
+    const dom = String(rawDomain || '').trim().toLowerCase();
+    if (!dom || !dom.includes('.') || dom.includes('@')) continue;
+    addClause({ store_domain: dom });
+    addClause({ domain: dom });
+    addClause({ customDomain: dom });
+    addClause({ custom_domain: dom });
+  }
+
+  return mongoOr;
+}
+
+const SUPABASE_PRODUCT_FILTER_COLUMNS = [
+  'store_slug', 'storeSlug', 'slug',
+  'store_id', 'storeId',
+  'store_code', 'storeCode',
+  'vendor_id', 'vendorId',
+  'owner_id', 'ownerId',
+  'merchant_id', 'merchantId',
+  'seller_id', 'sellerId',
+  'user_id', 'userId',
+  'merchant_email', 'owner_email', 'email',
+];
+
+async function querySupabaseProductsForStore(opts: {
+  slugs: Iterable<string>;
+  codes: Iterable<string>;
+  ids: Iterable<string>;
+  emails: Iterable<string>;
+}): Promise<{ rows: any[]; failed: boolean }> {
+  const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
+  if (!isConfigured) return { rows: [], failed: false };
+  try {
+    const knownColumns = await withTimeout(
+      fetchTableColumns(supabaseUrl, supabaseKey, 'products', SUPABASE_PRODUCT_FILTER_COLUMNS),
+      2500,
+    ).catch(() => null);
+    const colByLower = new Map<string, string>();
+    for (const c of Array.isArray(knownColumns) ? knownColumns : []) {
+      colByLower.set(String(c).toLowerCase(), String(c));
+    }
+    const resolveCol = (name: string): string | null => {
+      if (colByLower.size === 0) {
+        return name === 'store_slug' ? 'store_slug' : null;
+      }
+      return colByLower.get(name.toLowerCase()) || null;
+    };
+
+    const quoteVal = (v: string) => `"${String(v).replace(/["\\,()]/g, '').trim()}"`;
+    const orParts = new Set<string>();
+    const addPart = (colName: string, op: 'eq' | 'ilike', val: string) => {
+      const col = resolveCol(colName);
+      const cleanVal = String(val || '').replace(/["\\,()]/g, '').trim();
+      if (!col || !cleanVal) return;
+      orParts.add(`${col}.${op}.${quoteVal(cleanVal)}`);
+    };
+
+    for (const s of opts.slugs) {
+      const slug = String(s || '').trim().toLowerCase();
+      if (!slug || slug === 'default' || slug === 'undefined' || slug === 'null') continue;
+      addPart('store_slug', 'ilike', slug);
+      addPart('storeSlug', 'ilike', slug);
+      addPart('vendor_id', 'eq', slug);
+      addPart('owner_id', 'eq', slug);
+      addPart('merchant_id', 'eq', slug);
+    }
+    for (const c of opts.codes) {
+      const code = String(c || '').trim();
+      if (!code) continue;
+      addPart('store_code', 'ilike', code);
+      addPart('storeCode', 'ilike', code);
+      addPart('vendor_id', 'ilike', code);
+      addPart('merchant_id', 'ilike', code);
+    }
+    for (const id of opts.ids) {
+      const idStr = String(id || '').trim();
+      if (!idStr || idStr === 'default' || idStr === 'undefined' || idStr === 'null') continue;
+      for (const col of ['store_id', 'storeId', 'vendor_id', 'vendorId', 'owner_id', 'ownerId', 'merchant_id', 'merchantId', 'seller_id', 'sellerId', 'user_id', 'userId']) {
+        addPart(col, 'eq', idStr);
+      }
+    }
+    for (const em of opts.emails) {
+      const email = String(em || '').trim().toLowerCase();
+      if (!email || !email.includes('@')) continue;
+      addPart('merchant_email', 'ilike', email);
+      addPart('owner_email', 'ilike', email);
+      addPart('email', 'ilike', email);
+    }
+
+    if (orParts.size === 0) return { rows: [], failed: false };
+    const orExpr = `(${Array.from(orParts).join(',')})`;
+    const sbRes = await supabaseFetch(
+      `${supabaseUrl}/rest/v1/products?or=${encodeURIComponent(orExpr)}&select=*&limit=500`,
+      supabaseKey,
+    );
+    if (!sbRes.ok) {
+      const errText = await sbRes.text().catch(() => '');
+      console.warn('[Server] GET /api/products Supabase fallback warning:', sbRes.status, errText.slice(0, 200));
+      return { rows: [], failed: true };
+    }
+    const rows = await sbRes.json().catch(() => null);
+    return { rows: Array.isArray(rows) ? rows : [], failed: !Array.isArray(rows) };
+  } catch (err: any) {
+    console.warn('[Server] GET /api/products Supabase fallback error:', err?.message || err);
+    return { rows: [], failed: true };
+  }
+}
+
 app.get('/api/products', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
@@ -6917,134 +7247,199 @@ app.get('/api/products', async (req, res) => {
       }
     }
 
-    // Accept store_slug, storeSlug, store_id, store_code, or store domain
-    // (domain / store_domain / custom_domain query params).
-    // Safely normalize each query param to a string (take first element if array,
-    // coerce safely otherwise) before calling .trim() to avoid:
-    // TypeError: ... trim is not a function when Express passes arrays.
     const q = (k: string) => {
       const v = req.query[k];
       return typeof v === 'string' ? v : (Array.isArray(v) && v.length > 0 ? v[0] : '');
     };
-    /*
-     * REPEATED `store_slug` PARAMS ARE HONOURED — EXACTLY LIKE /api/orders.
-     *
-     * The dashboard sends EVERY identity the profile carries
-     * (`store_slug=mystore&store_slug=ZID-BD-5150&store_slug=6acfd031…`), and
-     * Express turns a repeated key into an ARRAY. This route only ever read the
-     * FIRST element, so the remaining identities were silently dropped, while
-     * the dashboard's fallback (`/api/products-by-slug/<slug>`) reads the local
-     * file/memory mirror — which on Vercel is empty.
-     *
-     * The Categories tab did not have this problem: `/api/categories` resolves
-     * the single ref it receives through `resolveStoreRefs()` first. Products
-     * now do the same for every ref it receives, so a profile whose slug is an
-     * email local part still finds the catalogue stored under the real slug.
-     */
+    const collectParam = (k: string): string[] => {
+      const v = req.query[k];
+      return (Array.isArray(v) ? v : [v])
+        .map((item) => (typeof item === 'string' ? item.trim() : ''))
+        .filter(Boolean);
+    };
+
     const allStoreRefs = Array.from(
-      new Set(
-        [
-          ...(Array.isArray(req.query.store_slug) ? req.query.store_slug : [req.query.store_slug]),
-          ...(Array.isArray(req.query.storeSlug) ? req.query.storeSlug : [req.query.storeSlug]),
-          ...(Array.isArray(req.query.store_id) ? req.query.store_id : [req.query.store_id]),
-          ...(Array.isArray(req.query.storeId) ? req.query.storeId : [req.query.storeId]),
-          ...(Array.isArray(req.query.store_code) ? req.query.store_code : [req.query.store_code]),
-          ...(Array.isArray(req.query.storeCode) ? req.query.storeCode : [req.query.storeCode]),
-          ...(Array.isArray(req.query.merchant_id) ? req.query.merchant_id : [req.query.merchant_id]),
-          ...(Array.isArray(req.query.merchantId) ? req.query.merchantId : [req.query.merchantId]),
-        ]
-          .map((v) => (typeof v === 'string' ? v.trim() : ''))
-          .filter(Boolean),
-      ),
+      new Set([
+        ...collectParam('store_slug'),
+        ...collectParam('storeSlug'),
+        ...collectParam('slug'),
+        ...collectParam('storeRef'),
+        ...collectParam('store_id'),
+        ...collectParam('storeId'),
+        ...collectParam('store_code'),
+        ...collectParam('storeCode'),
+        ...collectParam('merchant_id'),
+        ...collectParam('merchantId'),
+        ...collectParam('vendor_id'),
+        ...collectParam('vendorId'),
+        ...collectParam('owner_id'),
+        ...collectParam('ownerId'),
+        ...collectParam('seller_id'),
+        ...collectParam('sellerId'),
+        ...collectParam('user_id'),
+        ...collectParam('userId'),
+      ]),
+    );
+    const suppliedEmails = Array.from(
+      new Set([
+        ...collectParam('email'),
+        ...collectParam('merchant_email'),
+        ...collectParam('owner_email'),
+      ].map((e) => e.toLowerCase()).filter((e) => e.includes('@'))),
+    );
+    const explicitIds = Array.from(
+      new Set([
+        ...collectParam('store_id'),
+        ...collectParam('storeId'),
+        ...collectParam('merchant_id'),
+        ...collectParam('merchantId'),
+        ...collectParam('vendor_id'),
+        ...collectParam('vendorId'),
+        ...collectParam('owner_id'),
+        ...collectParam('ownerId'),
+        ...collectParam('seller_id'),
+        ...collectParam('sellerId'),
+        ...collectParam('user_id'),
+        ...collectParam('userId'),
+      ].filter((v) => v && v.toLowerCase() !== 'default')),
     );
     const firstRef = (...keys: string[]): string => keys.map((k) => q(k) as string).find(Boolean) || '';
     const rawSlug = firstRef(
       'store_slug',
       'storeSlug',
+      'slug',
+      'storeRef',
       'store_id',
       'storeId',
       'store_code',
       'storeCode',
+      'vendor_id',
+      'vendorId',
+      'owner_id',
+      'ownerId',
       'store_domain',
       'custom_domain',
       'domain',
     ).trim();
-    // Preserve original for UUID/store_code/domain matching (before .toLowerCase())
     const rawSlugOriginal = rawSlug.trim();
-
     const merchantId = (req.query.merchant_id as string || req.query.merchantId as string || '').trim();
 
-    /*
-     * REGISTER EVERY SUPPLIED REF IMMEDIATELY.
-     *
-     * The dashboard sends the same store under several identities. Each one is
-     * usable as a slug filter AS-IS, so they are added to the query BEFORE the
-     * (bounded) canonical resolution below. Previously a slow/failing resolution
-     * could leave only the FIRST ref in the filter even though the row was
-     * stored under another spelling.
-     */
-    const resolvedRefs = new Set<string>([rawSlugOriginal.toLowerCase()].filter(Boolean));
+    const resolvedRefs = new Set<string>();
+    if (rawSlugOriginal && !rawSlugOriginal.includes('@') && rawSlugOriginal.toLowerCase() !== 'default') {
+      resolvedRefs.add(rawSlugOriginal.toLowerCase());
+    }
     for (const supplied of allStoreRefs) {
       const lower = supplied.toLowerCase();
-      if (lower && lower !== 'default') resolvedRefs.add(lower);
+      if (lower && lower !== 'default' && !lower.includes('@')) resolvedRefs.add(lower);
     }
-    const resolvedStoreIds = new Set<string>();
+    const resolvedStoreIds = new Set<string>(explicitIds);
     const resolvedStoreCodes = new Set<string>();
+    const resolvedEmails = new Set<string>(suppliedEmails);
+    const resolvedDomains = new Set<string>();
+    if (rawSlugOriginal.includes('.') && !rawSlugOriginal.includes('@')) {
+      resolvedDomains.add(rawSlugOriginal.toLowerCase());
+    }
+    for (const supplied of allStoreRefs) {
+      if (STORE_CODE_RE.test(supplied)) resolvedStoreCodes.add(supplied.toUpperCase());
+      if (/^[0-9a-fA-F]{24}$/.test(supplied) || isUuidLike(supplied)) resolvedStoreIds.add(supplied);
+      if (supplied.includes('@')) resolvedEmails.add(supplied.toLowerCase());
+    }
 
-    /*
-     * CANONICAL RESOLUTION — BOUNDED AND PARALLEL.
-     *
-     * `resolveStoreRefs()` performs a store lookup per ref (MongoDB across both
-     * clusters plus a Supabase probe). Calling it SEQUENTIALLY for every repeated
-     * `store_slug` multiplied the dashboard's Products latency, so the refs are
-     * resolved together and the WHOLE step is capped: a slow lookup can no longer
-     * delay the products response (the raw refs above already cover the common
-     * case where the caller sent the real slug).
-     */
+    // Ensure MongoDB pools are open BEFORE resolving store identities, so cold-start
+    // Atlas handshakes do not eat the resolveStoreRefs budget and starve ID linking.
+    let prods: any[] = [];
+    const mongoUri = readMongoUri();
+    let productDb: any = null;
+    let mongoFailed = false;
+    const usable = async (db: any) => {
+      if (!db) return false;
+      try { await db.command({ ping: 1 }); return true; } catch { return false; }
+    };
+    if (mongoUri || readMongoUri(SECONDARY_DB_ROLE)) {
+      try {
+        let pooled = await getAllTenantDbs();
+        for (const candidate of pooled) {
+          if ((candidate as any)?.__isEmpty === true) continue;
+          if (await usable(candidate)) { productDb = candidate; break; }
+        }
+        if (!productDb) {
+          try {
+            const cache: Map<string, Promise<any[]>> = (global as any).__tenantDbCache;
+            cache?.delete?.(DB_NAME);
+          } catch { /* ignore */ }
+          pooled = await getAllTenantDbs();
+          for (const candidate of pooled) {
+            if ((candidate as any)?.__isEmpty === true) continue;
+            if (await usable(candidate)) { productDb = candidate; break; }
+          }
+        }
+      } catch (dbErr: any) {
+        mongoFailed = true;
+        console.error('[Server] GET /api/products MongoDB connection error:', dbErr?.message || dbErr);
+      }
+      if (!productDb) {
+        try {
+          const connection: any = await connectToPrimaryDirectDatabase(DB_NAME);
+          const client = typeof connection?.getClient === 'function' ? connection.getClient() : null;
+          const live = client ? client.db(connection.name || DB_NAME) : null;
+          if (await usable(live)) productDb = live;
+        } catch (retryErr: any) {
+          mongoFailed = true;
+          console.warn('[Server] GET /api/products MongoDB retry failed:', retryErr?.message || retryErr);
+        }
+      }
+      if (!productDb) mongoFailed = true;
+    } else {
+      console.warn('[Server] GET /api/products MongoDB URIs are not set — falling back to Supabase/file/memory store.');
+    }
+
     const refCandidates = Array.from(new Set([
       rawSlugOriginal,
       ...allStoreRefs,
+      ...suppliedEmails,
     ].map((v) => String(v || '').trim()).filter(Boolean)));
 
-    /*
-     * ONE RESOLUTION RUNS AT A TIME FOR A GIVEN REF.
-     *
-     * The dashboard sends the SAME store under four identities (slug, store
-     * code, merchant email, ObjectId) and App also re-issues the request, so the
-     * same lookups ran again and again within a few hundred milliseconds. Each
-     * one is a MongoDB read; on a slow link that was seconds of pure repetition.
-     * Results are reused for the rest of this request and for 60s afterwards, so
-     * a failing lookup is no longer retried on every keystroke/render either.
-     */
+    const resolveBudgetMs = Math.max(STORE_RESOLVE_BUDGET_MS, 2500);
     const resolvedList = await Promise.race([
       Promise.all(
         refCandidates.map((candidate) =>
           resolveStoreRefsWithCache(candidate).catch(() => null),
         ),
       ),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), STORE_RESOLVE_BUDGET_MS)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), resolveBudgetMs)),
     ]);
     if (Array.isArray(resolvedList)) {
       for (const r of resolvedList) {
         if (!r) continue;
-        if (r.slug) resolvedRefs.add(String(r.slug).toLowerCase());
+        if (r.slug && !r.slug.includes('@')) resolvedRefs.add(String(r.slug).toLowerCase());
+        for (const s of r.slugs || []) {
+          if (s && !s.includes('@')) resolvedRefs.add(String(s).toLowerCase());
+        }
         if (r.storeId) resolvedStoreIds.add(String(r.storeId));
+        for (const sid of r.storeIds || []) {
+          if (sid) resolvedStoreIds.add(String(sid));
+        }
+        for (const oid of r.ownerIds || []) {
+          if (oid) resolvedStoreIds.add(String(oid));
+        }
         if (r.storeCode) resolvedStoreCodes.add(String(r.storeCode));
+        for (const sc of r.storeCodes || []) {
+          if (sc) resolvedStoreCodes.add(String(sc));
+        }
+        for (const em of r.emails || []) {
+          if (em && em.includes('@')) resolvedEmails.add(String(em).toLowerCase());
+        }
       }
     }
 
-    // The canonical slug decides which rows are "this store"; fall back to the
-    // caller's own first ref rather than the placeholder 'bd'.
-    const storeSlug = Array.from(resolvedRefs).find((s) => s && s !== 'default') || 'bd';
-    /*
-     * `?resolve=1` — ANSWER THE CANONICAL SLUG ONLY.
-     *
-     * The dashboard's profile can carry a placeholder slug (an email local
-     * part, a stale/renamed slug) while every product row is stored under the
-     * store's REAL slug. The client asks this once and then reads the mirror for
-     * the resolved value, which is what restores the catalogue instead of an
-     * empty "No products found" screen. No product data is returned here.
-     */
+    // Prefer a real non-email, non-ID slug as canonical `storeSlug`.
+    const storeSlug =
+      Array.from(resolvedRefs).find(
+        (s) => s && s !== 'default' && !isUuidLike(s) && !STORE_CODE_RE.test(s) && !/^[0-9a-fA-F]{24}$/.test(s),
+      ) ||
+      Array.from(resolvedRefs).find((s) => s && s !== 'default') ||
+      'bd';
+
     if (String(req.query.resolve ?? '') === '1') {
       return res.status(200).json({
         storeSlug,
@@ -7054,222 +7449,42 @@ app.get('/api/products', async (req, res) => {
       });
     }
     if (process.env.PRODUCTS_DEBUG === '1') {
-      console.log('[PRODUCTS-DEBUG] resolvedRefs=', JSON.stringify([...resolvedRefs]), 'storeSlug=', storeSlug, 'raw=', rawSlugOriginal, 'allStoreRefs=', JSON.stringify(allStoreRefs));
+      console.log('[PRODUCTS-DEBUG] resolvedRefs=', JSON.stringify([...resolvedRefs]), 'resolvedStoreIds=', JSON.stringify([...resolvedStoreIds]), 'resolvedStoreCodes=', JSON.stringify([...resolvedStoreCodes]), 'storeSlug=', storeSlug);
     }
 
-    // 1. MongoDB `products` collection — the AUTHORITATIVE source. Query it
-    //    first so a stale local-store.json mirror can never mask real products.
-    let prods: any[] = [];
-    // Use direct URI check instead of connectToMongoDB to avoid the local
-    // connectToMongoDB() that silently returns undefined when MONGODB_URI is
-    // not set on Vercel, which causes mongoose.connect() to throw "MissingUri"
-    // and surface as HTTP 500.
-    const mongoUri = readMongoUri();
-    /*
-     * EVERY CONFIGURED CLUSTER IS A CANDIDATE.
-     *
-     * MONGODB_URI_2 points at a DIFFERENT cluster whose `zidbdsaas` database is
-     * empty (no stores / products / orders). The catalogue used to be read from
-     * the secondary pool FIRST, so `mystore` — whose 4 products live on the
-     * PRIMARY — was answered from an empty collection and the Products tab said
-     * "No products found". Both pools are read below and the rows are unioned.
-     */
-    let productDb: any = null;
-    if (mongoUri || readMongoUri(SECONDARY_DB_ROLE)) {
-      /*
-       * USE A HANDLE THAT IS ACTUALLY CONNECTED.
-       *
-       * `pooled[0]` could be the SHARED pool, whose `Db` view can answer `ping`
-       * and still fail every real query with "Client must be connected before
-       * running operations" — and this route then fell through to the local file
-       * mirror, which on a serverless deployment is EMPTY ("No products found"
-       * with four products in MongoDB). Each candidate is pinged first, and the
-       * dedicated primary pool is the fallback.
-       */
-      const usable = async (db: any) => {
-        if (!db) return false;
-        try { await db.command({ ping: 1 }); return true; } catch { return false; }
-      };
-      try {
-        const pooled = await getAllTenantDbs();
-        for (const candidate of pooled) {
-          if ((candidate as any)?.__isEmpty === true) continue;
-          if (await usable(candidate)) { productDb = candidate; break; }
-        }
-      } catch (dbErr: any) {
-        console.error('[Server] GET /api/products MongoDB connection error:', dbErr?.message || dbErr);
-      }
-      /*
-       * ONE RETRY ON A TRANSIENT FAILURE — the same rule as GET /api/orders.
-       *
-       * A brief driver/Atlas blip made `getMongoDb` reject, the route then served
-       * the (empty) file/memory mirror, and the merchant's Products tab went
-       * blank although every product was in `products`. Retrying once converts a
-       * blip back into a normal, populated answer.
-       */
-      if (!productDb) {
-        try {
-          const connection: any = await connectToPrimaryDirectDatabase(DB_NAME);
-          const client = typeof connection?.getClient === 'function' ? connection.getClient() : null;
-          const live = client ? client.db(connection.name || DB_NAME) : null;
-          if (await usable(live)) productDb = live;
-        } catch (retryErr: any) {
-          console.warn('[Server] GET /api/products MongoDB retry failed:', retryErr?.message || retryErr);
-        }
-      }
-    } else {
-      console.warn('[Server] GET /api/products MongoDB URIs are not set — falling back to file/memory store.');
-    }
-    if (productDb) {
-      /*
-       * READ EVERY CONFIGURED CLUSTER AND UNION THE ROWS.
-       *
-       * MONGODB_URI_2 points at a second cluster whose `zidbdsaas` database has
-       * an EMPTY `products` collection. A merchant whose catalogue lives on the
-       * PRIMARY (`mystore`: 4 products) was therefore read against an empty
-       * collection and the Products tab rendered "No products found". Results
-       * are now unioned by product id, so whichever cluster holds the catalogue
-       * wins and the empty one can no longer mask it.
-       */
+    const mongoOr = buildProductStoreMongoOr({
+      slugs: resolvedRefs.size > 0 ? resolvedRefs : [storeSlug],
+      codes: resolvedStoreCodes,
+      ids: resolvedStoreIds,
+      emails: resolvedEmails,
+      domains: resolvedDomains,
+    });
+
+    if (productDb && mongoOr.length > 0) {
       const catalogDbs: any[] = [];
       try {
         for (const tenantDb of await getAllTenantDbs()) {
-          // Skip a cluster known to be connected-but-empty (see getAllTenantDbs).
           if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
           if (tenantDb && !catalogDbs.includes(tenantDb)) catalogDbs.push(tenantDb);
         }
       } catch { /* fall back to the single pool resolved above */ }
-      // Only keep the clusters that can actually answer (see `usable` above).
       const liveCatalogDbs: any[] = [];
       for (const candidate of catalogDbs) {
-        try { await candidate.command({ ping: 1 }); liveCatalogDbs.push(candidate); } catch { /* dead handle */ }
+        if (await usable(candidate)) liveCatalogDbs.push(candidate);
       }
       catalogDbs.length = 0;
       catalogDbs.push(...liveCatalogDbs);
       if (catalogDbs.length === 0 || !catalogDbs.includes(productDb)) catalogDbs.push(productDb);
+
       try {
-        const mongoOr: any[] = [
-          { store_slug: storeSlug },
-          { storeSlug: storeSlug },
-          // Legacy rows may carry the slug in a different casing (`MyStore`).
-          { store_slug: { $regex: `^${escapeStoreRefRegex(storeSlug)}$`, $options: 'i' } },
-          { storeSlug: { $regex: `^${escapeStoreRefRegex(storeSlug)}$`, $options: 'i' } },
-          /*
-           * VENDOR ATTRIBUTION COLUMNS — the same ones `/api/orders` matches.
-           *
-           * A product can name its store ONLY by `vendor_id` / `seller_id` /
-           * `merchant_id` (checkout/manual/imported rows, and every row written
-           * by a path that resolved the store to its UUID or CODE while the
-           * dashboard polls with the slug). Without these clauses such a row
-           * was invisible to the merchant's own Products page while it stayed
-           * in the catalogue — exactly "No products found for this store yet"
-           * with four published products in `products`.
-           */
-          { vendor_id: storeSlug }, { vendorId: storeSlug },
-          { seller_id: storeSlug }, { sellerId: storeSlug },
-        ];
-        // The ALIAS the caller sent (an email local part, an older slug, …) is
-        // queried too, so a row written before the store was renamed still loads.
-        const requestedAlias = rawSlugOriginal.toLowerCase();
-        if (requestedAlias && requestedAlias !== storeSlug) {
-          mongoOr.push(
-            { store_slug: requestedAlias },
-            { storeSlug: requestedAlias },
-            { store_slug: { $regex: `^${escapeStoreRefRegex(requestedAlias)}$`, $options: 'i' } },
-            { storeSlug: { $regex: `^${escapeStoreRefRegex(requestedAlias)}$`, $options: 'i' } },
-          );
-        }
-        if (resolvedStoreIds.size > 0) mongoOr.push({ store_id: { $in: Array.from(resolvedStoreIds) } }, { storeId: { $in: Array.from(resolvedStoreIds) } });
-        if (resolvedStoreCodes.size > 0) mongoOr.push({ store_code: { $in: Array.from(resolvedStoreCodes) } }, { storeCode: { $in: Array.from(resolvedStoreCodes) } });
-        /*
-         * EVERY RESOLVED IDENTITY — one per repeated `store_slug` the dashboard
-         * sent, plus each one's canonical slug / UUID / store code. Only the
-         * first ref used to be honoured, which is why a profile carrying several
-         * identities could still match none of its own rows.
-         */
-        for (const slugRef of resolvedRefs) {
-          if (!slugRef || slugRef === 'default') continue;
-          mongoOr.push(
-            { store_slug: slugRef },
-            { storeSlug: slugRef },
-            { store_slug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
-            { storeSlug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
-            // A row attributed only to its seller still belongs to this store.
-            { vendor_id: slugRef }, { vendorId: slugRef },
-            { seller_id: slugRef }, { sellerId: slugRef },
-          );
-        }
-        for (const idRef of resolvedStoreIds) {
-          mongoOr.push(
-            { store_id: idRef }, { storeId: idRef },
-            { merchant_id: idRef }, { merchantId: idRef },
-            { vendor_id: idRef }, { vendorId: idRef },
-            { seller_id: idRef }, { sellerId: idRef },
-          );
-        }
-        for (const codeRef of resolvedStoreCodes) {
-          mongoOr.push(
-            { store_code: codeRef }, { storeCode: codeRef },
-            { vendor_id: codeRef }, { vendorId: codeRef },
-            { seller_id: codeRef }, { sellerId: codeRef },
-          );
-        }
-        /*
-         * THE CODE THE DASHBOARD SENDS (`ZID-BD-9493`) — AS A CODE *AND* AS A
-         * VENDOR ATTRIBUTION VALUE. Product rows written by checkout often
-         * carry the code in `vendor_id` while their `store_code` column is
-         * empty, so matching only `store_code` missed them.
-         */
-        for (const supplied of refCandidates) {
-          if (!STORE_CODE_RE.test(supplied)) continue;
-          const codeVariants = [supplied, supplied.toUpperCase(), supplied.toLowerCase()];
-          mongoOr.push(
-            { store_code: { $in: codeVariants } }, { storeCode: { $in: codeVariants } },
-            { vendor_id: { $in: codeVariants } }, { vendorId: { $in: codeVariants } },
-            { seller_id: { $in: codeVariants } }, { sellerId: { $in: codeVariants } },
-          );
-        }
-        // If the original was a UUID or store_code, also match by those keys directly.
-        if (isUuidLike(rawSlugOriginal)) mongoOr.push({ store_id: rawSlugOriginal }, { storeId: rawSlugOriginal });
-        if (STORE_CODE_RE.test(rawSlugOriginal)) mongoOr.push({ store_code: rawSlugOriginal }, { storeCode: rawSlugOriginal });
-        /*
-         * OBJECTID IDENTITIES (`6acfd031…`).
-         *
-         * A product row can be attributed to its store by the store's Mongo
-         * ObjectId — in `store_id` (a string) OR as the row's own `_id`-style
-         * FK — and the dashboard sends that ObjectId as `store_slug`. Nothing
-         * above matched it (`store_id` was only filled for UUID-shaped refs), so
-         * `mystore`'s products stayed invisible. Every supplied 24-hex ref is
-         * now matched as a string FK and, defensively, as an ObjectId FK.
-         */
-        for (const supplied of refCandidates) {
-          if (!/^[0-9a-fA-F]{24}$/.test(String(supplied))) continue;
-          mongoOr.push(
-            { store_id: supplied }, { storeId: supplied },
-            { merchant_id: supplied }, { merchantId: supplied },
-            { vendor_id: supplied }, { vendorId: supplied },
-            { seller_id: supplied }, { sellerId: supplied },
-            { owner_id: supplied }, { ownerId: supplied },
-          );
-        }
-        for (const idRef of resolvedStoreIds) {
-          if (!/^[0-9a-fA-F]{24}$/.test(String(idRef))) continue;
-          try {
-            const oid = new mongoose.Types.ObjectId(String(idRef));
-            mongoOr.push({ store_id: oid }, { storeId: oid }, { vendor_id: oid }, { vendorId: oid });
-          } catch { /* not a valid ObjectId */ }
-        }
-        // If the caller passed a custom domain, match domain fields too.
-        const lowerOrig = rawSlugOriginal.toLowerCase();
-        if (lowerOrig.includes('.')) {
-          mongoOr.push({ store_domain: lowerOrig }, { domain: lowerOrig }, { customDomain: lowerOrig }, { custom_domain: lowerOrig });
-        }
         const mongoProds: any[] = [];
         const seenProductIds = new Set<string>();
+        let anyClusterSucceeded = false;
         for (const catalogDb of catalogDbs) {
           let rows: any[] = [];
           try {
             rows = await (catalogDb.collection('products') as any).find({ $or: mongoOr }).toArray();
+            anyClusterSucceeded = true;
           } catch (dbReadErr: any) {
             console.warn('[Server] GET /api/products cluster read warning:', dbReadErr?.message || dbReadErr);
             continue;
@@ -7281,156 +7496,87 @@ app.get('/api/products', async (req, res) => {
             mongoProds.push(row);
           }
         }
+        if (!anyClusterSucceeded) mongoFailed = true;
         if (mongoProds.length > 0) {
           prods = mongoProds.map(normalizeMongoProduct);
         }
-        /*
-         * A SECOND, WIDER PASS WHEN THE FIRST FOUND NOTHING.
-         *
-         * Rows written by older imports carry the seller under a column this
-         * route never probed (`sellerId`, `owner_id`, `vendor_code`, or the
-         * store's own `_id`). They are real, published rows of THIS store —
-         * matching them is exact and store-scoped, so it can never pull in
-         * another merchant's catalogue, and it is what turns "No products found
-         * for this store yet" back into the merchant's list.
-         */
-        if (!prods.length) {
-          const wideOr: any[] = [];
-          const wideValues = Array.from(new Set([
-            ...refCandidates,
-            ...resolvedRefs,
-            ...resolvedStoreIds,
-            ...resolvedStoreCodes,
-          ].map((v) => String(v || '').trim()).filter((v) => v && v !== 'default')));
-          for (const value of wideValues) {
-            const lower = value.toLowerCase();
-            const rx = new RegExp(`^${escapeStoreRefRegex(value)}$`, 'i');
-            wideOr.push(
-              { seller_id: value }, { sellerId: value }, { seller_id: rx }, { sellerId: rx },
-              { owner_id: value }, { ownerId: value },
-              { vendor_code: lower }, { vendorCode: lower },
-              { merchant_email: lower }, { owner_email: lower },
-            );
-          }
-          if (wideOr.length) {
-            const seenWide = new Set<string>();
-            for (const catalogDb of catalogDbs) {
-              const rows = await (catalogDb.collection('products') as any)
-                .find({ $or: wideOr }).toArray().catch(() => []);
-              for (const row of Array.isArray(rows) ? rows : []) {
-                const key = String(row?.id ?? row?._id ?? '');
-                if (key && seenWide.has(key)) continue;
-                if (key) seenWide.add(key);
-                mongoProds.push(row);
-              }
-            }
-            if (mongoProds.length > 0) {
-              prods = mongoProds.map(normalizeMongoProduct);
-              console.log('[Server] GET /api/products matched by a wider store identity', {
-                store: storeSlug, count: prods.length,
-              });
-            }
-          }
-        }
       } catch (mongoErr) {
+        mongoFailed = true;
         console.warn('[Server] GET /api/products MongoDB query warning:', mongoErr);
       }
     }
 
     // If the secondary catalog is empty while the primary still has legacy
-    // rows, read the primary catalog before using the file/memory mirror.
-    if (prods.length === 0 && productDb && productDb !== mongoose.connection.db) {
+    // rows, read the primary catalog before falling back to Supabase/file mirror.
+    if (prods.length === 0 && productDb && productDb !== mongoose.connection.db && mongoOr.length > 0) {
       try {
         const primaryDb = await getMongoDb(DB_NAME, 'primary');
         if (primaryDb) {
-          /*
-           * The fallback used `{ store_slug: storeSlug }` only — one exact key,
-           * one exact casing. It now uses every identity the request resolved,
-           * so a row written under the store code or a capitalised slug is still
-           * found on the primary pool.
-           */
-          const primaryOr: any[] = [];
-          for (const slugRef of resolvedRefs) {
-            if (!slugRef || slugRef === 'default') continue;
-            primaryOr.push(
-              { store_slug: slugRef },
-              { storeSlug: slugRef },
-              { store_slug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
-              { storeSlug: { $regex: `^${escapeStoreRefRegex(slugRef)}$`, $options: 'i' } },
-              { vendor_id: slugRef }, { vendorId: slugRef },
-              { seller_id: slugRef }, { sellerId: slugRef },
-            );
-          }
-          for (const idRef of resolvedStoreIds) {
-            primaryOr.push(
-              { store_id: idRef }, { storeId: idRef },
-              { merchant_id: idRef }, { merchantId: idRef },
-              { vendor_id: idRef }, { vendorId: idRef },
-              { seller_id: idRef }, { sellerId: idRef },
-            );
-          }
-          for (const codeRef of resolvedStoreCodes) {
-            primaryOr.push(
-              { store_code: codeRef }, { storeCode: codeRef },
-              { vendor_id: codeRef }, { vendorId: codeRef },
-            );
-          }
           const mongoProds = await (primaryDb.collection('products') as any)
-            .find(primaryOr.length > 0 ? { $or: primaryOr } : { store_slug: storeSlug })
+            .find({ $or: mongoOr })
             .toArray();
-          prods = Array.isArray(mongoProds) ? mongoProds.map(normalizeMongoProduct) : [];
+          if (Array.isArray(mongoProds) && mongoProds.length > 0) {
+            prods = mongoProds.map(normalizeMongoProduct);
+          }
         }
       } catch (mongoErr) {
         console.warn('[Server] GET /api/products primary fallback warning:', mongoErr);
       }
     }
 
-    // 2. File/memory mirror only when MongoDB had nothing (offline fallback).
-    if (prods.length === 0) {
-      const payload = await readStorePayload();
-      prods = getMergedProductsForStore(storeSlug, merchantId, payload);
-      if (prods.length === 0 && (isUuidLike(rawSlugOriginal) || STORE_CODE_RE.test(rawSlugOriginal))) {
-        prods = getMergedProductsForStore(rawSlugOriginal, merchantId, payload);
+    // 2. Supabase `products` table fallback (server-side with SUPABASE_SERVICE_ROLE_KEY)
+    //    when MongoDB returned nothing (or when explicitly requested via include_supabase=1).
+    let supabaseFailed = false;
+    const includeSupabase = String(req.query.include_supabase ?? '') === '1';
+    if (prods.length === 0 || includeSupabase) {
+      const sbResult = await querySupabaseProductsForStore({
+        slugs: resolvedRefs.size > 0 ? resolvedRefs : [storeSlug],
+        codes: resolvedStoreCodes,
+        ids: resolvedStoreIds,
+        emails: resolvedEmails,
+      });
+      supabaseFailed = sbResult.failed;
+      if (sbResult.rows.length > 0) {
+        const seenIds = new Set(prods.map((p) => String(p?.id ?? p?._id ?? '')).filter(Boolean));
+        for (const row of sbResult.rows) {
+          const normalized = normalizeMongoProduct(row);
+          const key = String(normalized?.id ?? '');
+          if (key && seenIds.has(key)) continue;
+          if (key) seenIds.add(key);
+          prods.push(normalized);
+        }
       }
     }
 
-    // Only public, active, published products may leave the API.
-    prods = filterActivePublished(prods);
+    // 3. File/memory mirror only when MongoDB and Supabase had nothing.
+    if (prods.length === 0) {
+      const payload = await readStorePayload();
+      const extraMirrorRefs = Array.from(new Set([...resolvedRefs, ...resolvedStoreIds, ...resolvedStoreCodes, ...resolvedEmails]));
+      prods = getMergedProductsForStore(storeSlug, merchantId, payload, extraMirrorRefs);
+      if (prods.length === 0 && (isUuidLike(rawSlugOriginal) || STORE_CODE_RE.test(rawSlugOriginal) || /^[0-9a-fA-F]{24}$/.test(rawSlugOriginal))) {
+        prods = getMergedProductsForStore(rawSlugOriginal, merchantId, payload, extraMirrorRefs);
+      }
+    }
 
-    /*
-     * `?static=1` → NO INLINE IMAGE BYTES.
-     *
-     * The public storefront fetches this endpoint on EVERY category switch and
-     * search keystroke (`/api/products?store_slug=…&category=…&q=…`). When the
-     * catalogue's photos are inlined base64, each of those requests re-sent
-     * megabytes — the storefront filter took seconds per keystroke.
-     * `src/utils/marketplaceApi.ts` sets this flag; the rows, prices, stock and
-     * every other field are identical, only the inline image is omitted so the
-     * client renders its own placeholder/hosted URL.
-     */
+    const includeDrafts = String(req.query.include_drafts ?? req.query.includeDrafts ?? '') === '1';
+    if (!includeDrafts) {
+      // Only public, active, published products may leave the public API.
+      prods = filterActivePublished(prods);
+    } else {
+      prods = prods.filter((p) => {
+        if (!p) return false;
+        const status = String(p.status || 'active').toLowerCase();
+        return status !== 'deleted' && p.deleted !== true;
+      });
+    }
+
+    if (prods.length === 0 && (mongoFailed || supabaseFailed)) {
+      res.setHeader('X-Products-Degraded', 'true');
+    }
+
     const lightImagePayload = String(req.query.static ?? '').toLowerCase() === '1';
     if (lightImagePayload) res.setHeader('Cache-Control', 'public, max-age=30');
 
-    /*
-     * SLIM THE RESPONSE.
-     *
-     * The catalogue rows are stored with the merchant's FULL-res photo inlined
-     * as a base64 `data:` URL on THREE keys (`image`, `image_url`, `imageUrl`).
-     * For `mystore` that is ~2 MB of JSON for five products — a single
-     * `/api/products` answer large enough to sit for tens of seconds on a mobile
-     * connection and to hit the function's response ceiling. The dashboard only
-     * needs a renderable image, so:
-     *
-     *   • the three image keys are collapsed into ONE `image` value (the
-     *     largest base64 copy is dropped, the row keeps its other key if it
-     *     differs, e.g. a hosted URL);
-     *   • base64 payloads are only kept when the row has no other image, and are
-     *     then truncated to nothing (the client falls back to its placeholder);
-     *   • `images[]` / `additionalImages[]` base64 entries are trimmed too.
-     *
-     * Nothing about WHICH products are returned changes — this is response size
-     * only.
-     */
     const slimProds = prods.map((p) =>
       withDerivedDiscount(slimProductForApi(p, lightImagePayload ? { inlineImageBudget: 0 } : {}))
     );
@@ -7438,6 +7584,7 @@ app.get('/api/products', async (req, res) => {
     return res.status(200).json(Array.isArray(slimProds) ? slimProds : []);
   } catch (err: any) {
     console.error('[Server] GET /api/products error:', err);
+    res.setHeader('X-Products-Degraded', 'true');
     return res.status(200).json([]);
   }
 });
@@ -8050,8 +8197,45 @@ app.get('/api/option-templates', async (req, res) => {
         if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
         if (tenantDb && !dbCandidates.includes(tenantDb)) dbCandidates.push(tenantDb);
       }
-      const storeFilter = storeSlug && storeSlug !== 'bd'
-        ? { $or: [{ store_slug: storeSlug }, { storeSlug: storeSlug }, { store_slug: { $exists: false } }, { store_slug: 'bd' }] }
+      const resolvedRef = storeSlug && storeSlug !== 'bd'
+        ? await resolveStoreRefsWithCache(storeSlug).catch(() => null)
+        : null;
+      const slugCandidates = Array.from(
+        new Set([
+          storeSlug,
+          ...(resolvedRef?.slug ? [resolvedRef.slug] : []),
+          ...(resolvedRef?.slugs || []),
+        ].map((s) => String(s || '').trim().toLowerCase()).filter((s) => s && s !== 'bd')),
+      );
+      const idCandidates = Array.from(
+        new Set([
+          ...(resolvedRef?.storeIds || []),
+          ...(resolvedRef?.ownerIds || []),
+          ...(resolvedRef?.storeCodes || []),
+        ].map((s) => String(s || '').trim()).filter(Boolean)),
+      );
+      const storeFilter = slugCandidates.length > 0 || idCandidates.length > 0
+        ? {
+            $or: [
+              ...slugCandidates.flatMap((s) => [
+                { store_slug: s },
+                { storeSlug: s },
+                { store_slug: { $regex: `^${escapeStoreRefRegex(s)}$`, $options: 'i' } },
+                { storeSlug: { $regex: `^${escapeStoreRefRegex(s)}$`, $options: 'i' } },
+              ]),
+              ...(idCandidates.length > 0
+                ? [
+                    { store_id: { $in: idCandidates } },
+                    { storeId: { $in: idCandidates } },
+                    { store_code: { $in: idCandidates } },
+                    { vendor_id: { $in: idCandidates } },
+                    { owner_id: { $in: idCandidates } },
+                  ]
+                : []),
+              { store_slug: { $exists: false } },
+              { store_slug: 'bd' },
+            ],
+          }
         : {};
       for (const db of dbCandidates) {
         try {
@@ -8231,32 +8415,57 @@ app.get('/api/storefront/:slug?', async (req, res) => {
     } catch (dbErr: any) {
       console.error('[Server] GET /api/storefront/:slug MongoDB unavailable, falling back to file store:', dbErr?.message || dbErr);
     }
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
-      try {
-        const mongoOr: any[] = [
-          { store_slug: slug },
-          { storeSlug: slug },
-        ];
-        if (refs.storeId) mongoOr.push({ store_id: refs.storeId }, { storeId: refs.storeId });
-        if (refs.storeCode) mongoOr.push({ store_code: refs.storeCode }, { storeCode: refs.storeCode });
-        const rawLower = rawRef.toLowerCase();
-        if (rawLower && rawLower !== slug) {
-          mongoOr.push({ store_slug: rawLower }, { storeSlug: rawLower });
-          if (isUuidLike(rawRef)) mongoOr.push({ store_id: rawRef }, { storeId: rawRef });
-          if (STORE_CODE_RE.test(rawRef)) mongoOr.push({ store_code: rawRef }, { storeCode: rawRef });
-          // Custom-domain storefront access.
-          if (rawLower.includes('.')) {
-            mongoOr.push({ store_domain: rawLower }, { domain: rawLower }, { customDomain: rawLower }, { custom_domain: rawLower });
+    const rawLower = rawRef.toLowerCase();
+    const storefrontSlugs = Array.from(new Set([slug, ...(refs.slugs || []), ...(!rawLower.includes('@') && !rawLower.includes('.') ? [rawLower] : [])].filter(Boolean)));
+    const storefrontCodes = Array.from(new Set([...(refs.storeCode ? [refs.storeCode] : []), ...(refs.storeCodes || []), ...(STORE_CODE_RE.test(rawRef) ? [rawRef] : [])].filter(Boolean)));
+    const storefrontIds = Array.from(new Set([...(refs.storeId ? [refs.storeId] : []), ...(refs.storeIds || []), ...(refs.ownerIds || []), ...(isUuidLike(rawRef) || /^[0-9a-fA-F]{24}$/.test(rawRef) ? [rawRef] : [])].filter(Boolean)));
+    const storefrontEmails = Array.from(new Set([...(refs.emails || []), ...(rawLower.includes('@') ? [rawLower] : [])].filter(Boolean)));
+    const storefrontDomains = rawLower.includes('.') && !rawLower.includes('@') ? [rawLower] : [];
+    const mongoOr = buildProductStoreMongoOr({
+      slugs: storefrontSlugs,
+      codes: storefrontCodes,
+      ids: storefrontIds,
+      emails: storefrontEmails,
+      domains: storefrontDomains,
+    });
+    const storefrontDbs: any[] = [];
+    try {
+      for (const tenantDb of await getAllTenantDbs()) {
+        if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
+        if (tenantDb && !storefrontDbs.includes(tenantDb)) storefrontDbs.push(tenantDb);
+      }
+    } catch { /* ignore */ }
+    if (mongoose.connection.readyState === 1 && mongoose.connection.db && !storefrontDbs.includes(mongoose.connection.db)) {
+      storefrontDbs.push(mongoose.connection.db);
+    }
+    if (storefrontDbs.length > 0 && mongoOr.length > 0) {
+      const seenSfIds = new Set<string>();
+      const collected: any[] = [];
+      for (const db of storefrontDbs) {
+        try {
+          const mongoProds = await (db.collection('products') as any).find({ $or: mongoOr }).toArray();
+          for (const row of Array.isArray(mongoProds) ? mongoProds : []) {
+            const key = String(row?.id ?? row?._id ?? '');
+            if (key && seenSfIds.has(key)) continue;
+            if (key) seenSfIds.add(key);
+            collected.push(normalizeMongoProduct(row));
           }
+        } catch (mongoErr) {
+          console.warn('[Server] GET /api/storefront/:slug MongoDB query warning:', mongoErr);
         }
-        const mongoProds = await (mongoose.connection.db.collection('products') as any)
-          .find({ $or: mongoOr })
-          .toArray();
-        if (Array.isArray(mongoProds) && mongoProds.length > 0) {
-          storeProducts = mongoProds.map(normalizeMongoProduct);
-        }
-      } catch (mongoErr) {
-        console.warn('[Server] GET /api/storefront/:slug MongoDB query warning:', mongoErr);
+      }
+      if (collected.length > 0) storeProducts = collected;
+    }
+
+    if (storeProducts.length === 0) {
+      const sbResult = await querySupabaseProductsForStore({
+        slugs: storefrontSlugs,
+        codes: storefrontCodes,
+        ids: storefrontIds,
+        emails: storefrontEmails,
+      });
+      if (sbResult.rows.length > 0) {
+        storeProducts = sbResult.rows.map(normalizeMongoProduct);
       }
     }
 
