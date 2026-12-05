@@ -835,9 +835,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className={`border-b sticky top-0 z-30 px-4 lg:px-6 py-3 space-y-3 transition-colors ${
-      isDarkMode ? 'bg-[#1D212E] border-[#2E3548] text-slate-100' : 'bg-white border-slate-200 text-slate-900'
-    }`}>
+    <header className={`border-b sticky top-0 z-30 px-4 lg:px-6 py-3 space-y-3 transition-colors bg-[var(--glow-charcoal)] border-glow-border text-[var(--glow-text)]`}>
       {/* FULL-WIDTH RED WARNING BANNER WHEN <= 10 DAYS REMAINING */}
       {timeLeft.totalDaysFloat <= 10 && (
         <div className="w-full bg-red-600 border-b border-red-700 text-white font-bold py-2.5 px-4 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-2 shadow-lg animate-pulse">
@@ -862,7 +860,7 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Subscription / Trial Status Banner */}
       {showPendingBanner ? (
         // PENDING APPROVAL BANNER
-        <div className="bg-gradient-to-r from-[#241E14] via-[#332A1C] to-[#241E14] border border-amber-500/40 rounded-xl p-3 shadow-md">
+        <div className="bg-[var(--glow-card)] border border-glow-border rounded-xl p-3 shadow-md">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="flex items-center space-x-3">
               <div className="w-9 h-9 rounded-lg bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
@@ -907,7 +905,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       ) : isPaid ? (
         // ACTIVE PAID SUBSCRIPTION — STATIC PLAN BADGE (no live ticking clock)
-        <div className="bg-gradient-to-r from-[#142328] via-[#1A2E35] to-[#142328] border border-[#00D68F]/30 rounded-xl p-3 shadow-md">
+        <div className="bg-[var(--glow-card)] border border-glow-border rounded-xl p-3 shadow-md">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="flex items-center space-x-3">
               <div className="w-9 h-9 rounded-lg bg-[#00D68F]/20 border border-[#00D68F]/40 flex items-center justify-center text-[#00D68F] shrink-0">
@@ -940,7 +938,7 @@ export const Header: React.FC<HeaderProps> = ({
                   support is the Zid AI assistant (header pill + floating widget). */}
               <button
                 onClick={onOpenSubscriptionModal}
-                className="bg-gradient-to-r from-[#00D68F] to-[#00B377] hover:from-[#00E699] text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-md shadow-[#00D68F]/20 cursor-pointer shrink-0"
+                className="bg-gradient-to-r from-[var(--glow-active)] to-[var(--glow-active)] hover:from-[var(--glow-active)] text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-md shadow-glow-border cursor-pointer shrink-0"
               >
                 <Sparkles className="w-3.5 h-3.5 fill-slate-950" />
                 <span>Extend / Upgrade Plan</span>
@@ -951,7 +949,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       ) : (
         // FREE TRIAL BANNER — STATIC DAYS-LEFT LABEL (no live ticking clock)
-        <div className="bg-gradient-to-r from-[#202636] via-[#2A3146] to-[#202636] border border-[#3A435E] rounded-xl p-3 shadow-md">
+        <div className="bg-[var(--glow-card)] border border-glow-border rounded-xl p-3 shadow-md">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="flex items-center space-x-3">
               <div className="w-9 h-9 rounded-lg bg-[#D4AF37]/15 border border-[#D4AF37]/30 flex items-center justify-center text-[#E6C587] shrink-0">
@@ -985,7 +983,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
                 <div className="w-full h-1.5 bg-[#161923] rounded-full overflow-hidden border border-[#2E3548]">
                   <div
-                    className="h-full bg-gradient-to-r from-[#BF953F] via-[#FCF6BA] to-[#B38728] rounded-full transition-all duration-500"
+                    className="h-full bg-gradient-to-r from-[var(--glow-active)] to-[var(--glow-active)] rounded-full transition-all duration-500"
                     style={{ width: `${trialPercentage}%` }}
                   />
                 </div>
@@ -995,7 +993,7 @@ export const Header: React.FC<HeaderProps> = ({
                   use Zid AI (header pill + floating widget) for support. */}
               <button
                 onClick={onOpenSubscriptionModal}
-                className="bg-gradient-to-r from-[#BF953F] via-[#FCF6BA] to-[#B38728] hover:from-[#FCF6BA] hover:to-[#BF953F] text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-md shadow-[#D4AF37]/20 cursor-pointer shrink-0"
+                className="bg-gradient-to-r from-[var(--glow-active)] to-[var(--glow-active)] hover:from-[var(--glow-active)] hover:to-[var(--glow-active)] text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-md shadow-glow-border cursor-pointer shrink-0"
               >
                 <Sparkles className="w-3.5 h-3.5 fill-slate-950" />
                 <span>Upgrade / Renew</span>
@@ -1080,7 +1078,7 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="relative shrink-0">
             <button
               onClick={() => setShowQuickAdd(!showQuickAdd)}
-              className="flex items-center gap-1 bg-gradient-to-r from-[#BF953F] via-[#FCF6BA] to-[#B38728] hover:from-[#FCF6BA] hover:to-[#BF953F] text-slate-950 text-xs font-extrabold px-3 py-1.5 rounded-xl transition cursor-pointer shadow-md shadow-[#D4AF37]/20"
+              className="flex items-center gap-1 bg-gradient-to-r from-[var(--glow-active)] to-[var(--glow-active)] hover:from-[var(--glow-active)] hover:to-[var(--glow-active)] text-slate-950 text-xs font-extrabold px-3 py-1.5 rounded-xl transition cursor-pointer shadow-md shadow-glow-border"
             >
               <Plus className="w-3.5 h-3.5 stroke-[3]" />
               <span>Add</span>
@@ -1504,7 +1502,7 @@ export const Header: React.FC<HeaderProps> = ({
       {showAiModal && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-xs z-50 flex items-center justify-center p-4">
           <div className="bg-[#1D212E] border border-[#2E3548] w-full max-w-lg rounded-2xl shadow-2xl flex flex-col overflow-hidden max-h-[85vh]">
-            <div className="p-4 border-b border-[#2E3548] bg-gradient-to-r from-[#202533] to-[#282D3F] flex justify-between items-center">
+            <div className="p-4 border-b border-[#2E3548] bg-[var(--glow-card)] flex justify-between items-center">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-xl bg-[#D4AF37]/20 text-[#E6C587] flex items-center justify-center">
                   <Bot className="w-5 h-5" />
@@ -1549,7 +1547,7 @@ export const Header: React.FC<HeaderProps> = ({
                 >
                   <div className={`max-w-[85%] rounded-2xl p-3 text-xs leading-relaxed ${
                     res.sender === 'user'
-                      ? 'bg-gradient-to-r from-[#BF953F] via-[#FCF6BA] to-[#B38728] text-slate-950 font-medium rounded-tr-none'
+                      ? 'bg-gradient-to-r from-[var(--glow-active)] to-[var(--glow-active)] text-slate-950 font-medium rounded-tr-none'
                       : 'bg-[#202533] text-slate-200 border border-[#2E3548] rounded-tl-none whitespace-pre-line'
                   }`}>
                     {res.text}
@@ -1599,7 +1597,7 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   type="submit"
                   disabled={aiThinking || !aiPrompt.trim()}
-                  className="bg-gradient-to-r from-[#BF953F] via-[#FCF6BA] to-[#B38728] hover:from-[#FCF6BA] hover:to-[#BF953F] text-slate-950 font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1 cursor-pointer transition-all active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="bg-gradient-to-r from-[var(--glow-active)] to-[var(--glow-active)] hover:from-[#FCF6BA] hover:to-[#BF953F] text-slate-950 font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1 cursor-pointer transition-all active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>{aiThinking ? 'Thinking…' : 'Ask'}</span>

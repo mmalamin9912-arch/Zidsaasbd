@@ -323,14 +323,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <aside className={`
         fixed lg:static top-0 left-0 bottom-0 z-50
-        w-64 ${isDarkMode ? 'bg-[#181B26] border-r border-[#2A3042] text-slate-100' : 'bg-white border-r border-slate-200 text-slate-900'}
+        w-64 bg-[var(--glow-charcoal)] border-r border-glow-border text-[var(--glow-text)]
         flex flex-col justify-between
         transition-transform duration-300 ease-in-out
         ${isOpenMobile ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}
       `}>
         {/* Top Logo Header */}
         <div>
-          <div className={`p-4 border-b ${isDarkMode ? 'border-[#2A3042]' : 'border-slate-200'} flex items-center justify-between`}>
+          <div className={`p-4 border-b border-glow-border micro-star-overlay ${border-glow-border} flex items-center justify-between`}>
             <BrandLogo size="sm" subtitle="Merchant Portal" isDarkMode={isDarkMode} />
 
             <button
@@ -345,12 +345,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               onClick={() => setIsSettingsOpen(!isSettingsOpen)}
               title="Account & General Settings"
-              className={`p-2 rounded-lg ${isDarkMode ? 'hover:bg-[#2A3042] text-slate-400' : 'hover:bg-slate-100 text-slate-600'} transition`}
+              className={`p-2 rounded-lg ${isDarkMode ? 'hover:bg-glow-active text-slate-400' : 'hover:bg-slate-100 text-slate-600'} transition`}
             >
               <Settings className="w-5 h-5" />
             </button>
             {isSettingsOpen && (
-              <div className="absolute left-16 top-0 z-[60] w-64 bg-[#181B26] border border-[#3E455D] rounded-xl shadow-2xl p-1 animate-in fade-in zoom-in duration-200">
+              <div className="absolute left-16 top-0 z-[60] w-64 bg-[var(--glow-card)] border border-glow-border rounded-xl shadow-2xl p-1 animate-in fade-in zoom-in duration-200">
                 <div className="text-[10px] uppercase tracking-wider font-semibold text-slate-500 px-3 py-1.5">Account Settings</div>
                 {accountSubItems.map((sub) => {
                   const Icon = sub.icon;
@@ -359,7 +359,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <button
                       key={sub.id}
                       onClick={() => handleSettingsSubTabClick(sub.id)}
-                      className={`w-full flex items-center gap-3 px-3 py-2 text-xs text-slate-300 hover:bg-[#2A3042] hover:text-white rounded-lg transition-colors ${isSubActive ? 'bg-[#2A3042] text-[#E6C587]' : ''}`}
+                      className={`w-full flex items-center gap-3 px-3 py-2 text-xs text-slate-300 hover:bg-glow-active hover:text-white rounded-lg transition-colors ${isSubActive ? 'bg-glow-active text-[var(--glow-active)]' : ''}`}
                     >
                       <Icon className="w-4 h-4" /> {sub.label}
                     </button>
@@ -374,7 +374,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <button
                       key={sub.id}
                       onClick={() => handleSettingsSubTabClick(sub.id)}
-                      className={`w-full flex items-center gap-3 px-3 py-2 text-xs text-slate-300 hover:bg-[#2A3042] hover:text-white rounded-lg transition-colors ${isSubActive ? 'bg-[#2A3042] text-[#E6C587]' : ''}`}
+                      className={`w-full flex items-center gap-3 px-3 py-2 text-xs text-slate-300 hover:bg-glow-active hover:text-white rounded-lg transition-colors ${isSubActive ? 'bg-glow-active text-[var(--glow-active)]' : ''}`}
                     >
                       <Icon className="w-4 h-4" /> {sub.label}
                     </button>
@@ -404,13 +404,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     className={`
                       w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium text-xs sm:text-sm transition-all cursor-pointer
                       ${isActive
-                        ? 'bg-gradient-to-r from-[#D4AF37]/20 to-[#D4AF37]/5 text-[#E6C587] border-l-4 border-[#D4AF37] font-semibold shadow-sm'
-                        : 'text-slate-300 hover:text-white hover:bg-[#202533]'
+                        ? 'bg-glow-active border border-glow-border text-[var(--glow-active)] font-semibold shadow-sm'
+                        : 'text-slate-300 hover:text-white hover:bg-glow-active hover:border-glow-border'
                       }
                     `}
                   >
                     <div className="flex items-center gap-3">
-                      <Icon className={`w-4 h-4 ${isActive ? 'text-[#E6C587]' : 'text-slate-400'}`} />
+                      <Icon className={`w-4 h-4 ${isActive ? 'text-[var(--glow-active)]' : 'text-slate-400'}`} />
                       <span>{item.label}</span>
                     </div>
 
@@ -419,7 +419,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           the badge never flashes a misleading `0` on login. */}
                       {item.badgeLoading && (
                         <span
-                          className="animate-pulse bg-[#D4AF37]/25 text-[#E6C587] text-[10px] font-bold px-2 py-0.5 rounded-full min-w-[26px] text-center"
+                          className="animate-pulse bg-glow-active text-[var(--glow-active)] text-[10px] font-bold px-2 py-0.5 rounded-full min-w-[26px] text-center"
                           aria-label="Loading order count"
                           aria-busy="true"
                         >
@@ -431,7 +431,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           check rendered a bare, unstyled `0` for an empty
                           store because `0 && …` evaluates to `0`. */}
                       {!item.badgeLoading && item.badge !== undefined && item.badge !== null && (
-                        <span className="bg-[#D4AF37] text-slate-950 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                        <span className="bg-[var(--glow-active)] text-[var(--glow-charcoal)] text-[10px] font-bold px-2 py-0.5 rounded-full">
                           {item.badge}
                         </span>
                       )}
@@ -460,7 +460,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       className={`
                         overflow-hidden transition-all duration-300 ease-in-out
                         ${isProductsExpanded && isActive ? 'max-h-96 opacity-100 my-1' : 'max-h-0 opacity-0 my-0'}
-                        pl-6 space-y-1 pr-1 border-l border-[#2E3548]/80 ml-4
+                        pl-6 space-y-1 pr-1 border-l border-glow-border/80 ml-4
                       `}
                     >
                       {productSubItems.map((sub) => {
@@ -477,12 +477,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             className={`
                               w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer text-left
                               ${isSubActive
-                                ? 'bg-[#D4AF37]/15 text-[#E6C587] font-bold border border-[#D4AF37]/30 shadow-xs'
-                                : 'text-slate-400 hover:text-slate-200 hover:bg-[#202533]/80'
+                                ? 'bg-glow-active text-[var(--glow-active)] font-bold border border-glow-border shadow-xs'
+                                : 'text-slate-400 hover:text-slate-200 hover:bg-glow-active/80'
                               }
                             `}
                           >
-                            <SubIcon className={`w-3.5 h-3.5 shrink-0 ${isSubActive ? 'text-[#E6C587]' : 'text-slate-500'}`} />
+                            <SubIcon className={`w-3.5 h-3.5 shrink-0 ${isSubActive ? 'text-[var(--glow-active)]' : 'text-slate-500'}`} />
                             <span className="truncate">{sub.label}</span>
                           </button>
                         );
@@ -496,7 +496,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       className={`
                         overflow-hidden transition-all duration-300 ease-in-out
                         ${isCustomersExpanded && isActive ? 'max-h-96 opacity-100 my-1' : 'max-h-0 opacity-0 my-0'}
-                        pl-6 space-y-1 pr-1 border-l border-[#2E3548]/80 ml-4
+                        pl-6 space-y-1 pr-1 border-l border-glow-border/80 ml-4
                       `}
                     >
                       {customerSubItems.map((sub) => {
@@ -513,12 +513,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             className={`
                               w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer text-left
                               ${isSubActive
-                                ? 'bg-[#D4AF37]/15 text-[#E6C587] font-bold border border-[#D4AF37]/30 shadow-xs'
-                                : 'text-slate-400 hover:text-slate-200 hover:bg-[#202533]/80'
+                                ? 'bg-glow-active text-[var(--glow-active)] font-bold border border-glow-border shadow-xs'
+                                : 'text-slate-400 hover:text-slate-200 hover:bg-glow-active/80'
                               }
                             `}
                           >
-                            <SubIcon className={`w-3.5 h-3.5 shrink-0 ${isSubActive ? 'text-[#E6C587]' : 'text-slate-500'}`} />
+                            <SubIcon className={`w-3.5 h-3.5 shrink-0 ${isSubActive ? 'text-[var(--glow-active)]' : 'text-slate-500'}`} />
                             <span className="truncate">{sub.label}</span>
                           </button>
                         );
@@ -532,7 +532,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       className={`
                         overflow-hidden transition-all duration-300 ease-in-out
                         ${isStoreExpanded && isActive ? 'max-h-[320px] opacity-100 my-1' : 'max-h-0 opacity-0 my-0'}
-                        pl-6 space-y-1 pr-1 border-l border-[#2E3548]/80 ml-4
+                        pl-6 space-y-1 pr-1 border-l border-glow-border/80 ml-4
                       `}
                     >
                       {storeSubItems.map((sub) => {
@@ -549,12 +549,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             className={`
                               w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer text-left
                               ${isSubActive
-                                ? 'bg-[#D4AF37]/15 text-[#E6C587] font-bold border border-[#D4AF37]/30 shadow-xs'
-                                : 'text-slate-400 hover:text-slate-200 hover:bg-[#202533]/80'
+                                ? 'bg-glow-active text-[var(--glow-active)] font-bold border border-glow-border shadow-xs'
+                                : 'text-slate-400 hover:text-slate-200 hover:bg-glow-active/80'
                               }
                             `}
                           >
-                            <SubIcon className={`w-3.5 h-3.5 shrink-0 ${isSubActive ? 'text-[#E6C587]' : 'text-slate-500'}`} />
+                            <SubIcon className={`w-3.5 h-3.5 shrink-0 ${isSubActive ? 'text-[var(--glow-active)]' : 'text-slate-500'}`} />
                             <span className="truncate">{sub.label}</span>
                           </button>
                         );
@@ -576,8 +576,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className={`
                 w-full flex items-center justify-between px-3 py-2.5 rounded-xl font-medium text-xs sm:text-sm transition-all cursor-pointer
                 ${activeTab === 'settings' && settingsSubTab === socialSetupItem.subTab
-                  ? 'bg-gradient-to-r from-[#D4AF37]/20 to-[#D4AF37]/5 text-[#E6C587] border-l-4 border-[#D4AF37] font-semibold shadow-sm'
-                  : 'text-slate-300 hover:text-white hover:bg-[#202533]'
+                  ? 'bg-glow-active border border-glow-border text-[var(--glow-active)] font-semibold shadow-sm'
+                  : 'text-slate-300 hover:text-white hover:bg-glow-active'
                 }
               `}
             >
@@ -585,7 +585,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <socialSetupItem.icon
                   className={`w-4 h-4 ${
                     activeTab === 'settings' && settingsSubTab === socialSetupItem.subTab
-                      ? 'text-[#E6C587]'
+                      ? 'text-[var(--glow-active)]'
                       : 'text-slate-400'
                   }`}
                 />
@@ -604,28 +604,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {/* Footer Card: SaaS Direct Monetization Info */}
-        <div className="p-3 border-t border-[#2A3042] space-y-2">
+        <div className="p-3 border-t border-glow-border space-y-2">
           {/* Platform Rules & Terms + Support & Help links */}
-          <div className={`rounded-xl border ${isDarkMode ? 'border-[#2E3548]' : 'border-slate-200'} divide-y ${isDarkMode ? 'divide-[#2E3548]' : 'divide-slate-200'}`}>
+          <div className={`rounded-xl border border-glow-border divide-y ${isDarkMode ? 'divide-glow-border' : 'divide-slate-200'}`}>
             <button
               onClick={() => setModalType('terms')}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium transition cursor-pointer ${isDarkMode ? 'text-slate-300 hover:text-[#E6C587] hover:bg-[#202533]' : 'text-slate-600 hover:text-amber-700 hover:bg-slate-50'}`}
+              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium transition cursor-pointer ${isDarkMode ? 'text-slate-300 hover:text-[var(--glow-active)] hover:bg-glow-active' : 'text-slate-600 hover:text-amber-700 hover:bg-slate-50'}`}
             >
               <FileText className="w-4 h-4" />
               <span>Platform Rules & Terms</span>
             </button>
             <button
               onClick={() => setModalType('support')}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium transition cursor-pointer ${isDarkMode ? 'text-slate-300 hover:text-[#E6C587] hover:bg-[#202533]' : 'text-slate-600 hover:text-amber-700 hover:bg-slate-50'}`}
+              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium transition cursor-pointer ${isDarkMode ? 'text-slate-300 hover:text-[var(--glow-active)] hover:bg-glow-active' : 'text-slate-600 hover:text-amber-700 hover:bg-slate-50'}`}
             >
               <LifeBuoy className="w-4 h-4" />
               <span>Support & Help</span>
             </button>
           </div>
 
-          <div className="bg-[#202533] border border-[#2E3548] rounded-xl p-3 text-left">
+          <div className="bg-[var(--glow-card)] border border-glow-border rounded-xl p-3 text-left">
             <div className="flex items-center gap-2 mb-1">
-              <Sparkles className="w-3.5 h-3.5 text-[#E6C587]" />
+              <Sparkles className="w-3.5 h-3.5 text-[var(--glow-active)]" />
               <span className="text-xs font-bold text-white">Direct Merchant Setup</span>
             </div>
             <p className="text-[11px] text-slate-400 leading-tight mb-2">
@@ -633,7 +633,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </p>
             <button
               onClick={() => handleNavClick('payments')}
-              className="w-full text-center bg-[#282E3F] hover:bg-[#32394E] text-[#E6C587] text-[11px] font-semibold py-1.5 rounded-lg border border-[#D4AF37]/30 flex items-center justify-center gap-1 transition"
+              className="w-full text-center bg-glow-active text-[var(--glow-active)] text-[11px] font-semibold py-1.5 rounded-lg border border-glow-border flex items-center justify-center gap-1 transition"
             >
               <span>Manage Payments</span>
               <ChevronRight className="w-3 h-3" />
@@ -646,10 +646,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {modalType === 'terms' && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4" onClick={() => setModalType(null)}>
           <div className="absolute inset-0 bg-black/70 backdrop-blur-xs" />
-          <div className="relative bg-[#181B26] border border-[#2E3548] rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between p-5 border-b border-[#2E3548]">
+          <div className="relative bg-[var(--glow-card)] border border-glow-border rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-5 border-b border-glow-border">
               <div className="flex items-center gap-2.5">
-                <FileText className="w-5 h-5 text-[#E6C587]" />
+                <FileText className="w-5 h-5 text-[var(--glow-active)]" />
                 <h3 className="text-sm font-bold text-white">Platform Rules & Terms</h3>
               </div>
               <button onClick={() => setModalType(null)} className="text-slate-400 hover:text-white p-1 cursor-pointer">
@@ -669,7 +669,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
 
               {!configLoading && !supportConfig?.platformRules && (
-                <div className="p-4 bg-[#202533] border border-[#2E3548] rounded-xl text-slate-400">
+                <div className="p-4 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-400">
                   <p className="font-semibold text-slate-300">Platform rules have not been published yet.</p>
                   <p className="mt-1.5">
                     The platform administrator has not published merchant guidelines. If you have questions about
@@ -679,7 +679,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
 
               {!configLoading && supportConfig?.termsUrl && (
-                <a href={supportConfig.termsUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-[#E6C587] hover:underline font-semibold">
+                <a href={supportConfig.termsUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-[var(--glow-active)] hover:underline font-semibold">
                   Read full terms <ChevronRight className="w-3.5 h-3.5" />
                 </a>
               )}
@@ -692,10 +692,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {modalType === 'support' && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4" onClick={() => setModalType(null)}>
           <div className="absolute inset-0 bg-black/70 backdrop-blur-xs" />
-          <div className="relative bg-[#181B26] border border-[#2E3548] rounded-2xl shadow-2xl w-full max-w-lg" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between p-5 border-b border-[#2E3548]">
+          <div className="relative bg-[var(--glow-card)] border border-glow-border rounded-2xl shadow-2xl w-full max-w-lg" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-5 border-b border-glow-border">
               <div className="flex items-center gap-2.5">
-                <LifeBuoy className="w-5 h-5 text-[#E6C587]" />
+                <LifeBuoy className="w-5 h-5 text-[var(--glow-active)]" />
                 <h3 className="text-sm font-bold text-white">Support & Help</h3>
               </div>
               <button onClick={() => setModalType(null)} className="text-slate-400 hover:text-white p-1 cursor-pointer">
@@ -707,21 +707,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {!configLoading && (
                 <>
                   {supportConfig?.supportPhone && (
-                    <a href={`tel:${supportConfig.supportPhone}`} className="flex items-center gap-3 p-3 bg-[#202533] border border-[#2E3548] rounded-xl text-slate-200 hover:border-[#D4AF37]/40 transition">
-                      <Phone className="w-4 h-4 text-[#E6C587]" />
+                    <a href={`tel:${supportConfig.supportPhone}`} className="flex items-center gap-3 p-3 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-200 hover:border-glow-border transition">
+                      <Phone className="w-4 h-4 text-[var(--glow-active)]" />
                       <span className="font-medium">{supportConfig.supportPhone}</span>
                       <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">Call</span>
                     </a>
                   )}
                   {supportConfig?.supportEmail && (
-                    <a href={`mailto:${supportConfig.supportEmail}`} className="flex items-center gap-3 p-3 bg-[#202533] border border-[#2E3548] rounded-xl text-slate-200 hover:border-[#D4AF37]/40 transition">
-                      <Mail className="w-4 h-4 text-[#E6C587]" />
+                    <a href={`mailto:${supportConfig.supportEmail}`} className="flex items-center gap-3 p-3 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-200 hover:border-glow-border transition">
+                      <Mail className="w-4 h-4 text-[var(--glow-active)]" />
                       <span className="font-medium">{supportConfig.supportEmail}</span>
                       <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">Email</span>
                     </a>
                   )}
                   {supportConfig?.whatsappNumber && (
-                    <a href={`https://wa.me/${supportConfig.whatsappNumber.replace(/[^0-9]/g, '')}`} target="_blank" rel="noreferrer" className="flex items-center gap-3 p-3 bg-[#202533] border border-[#2E3548] rounded-xl text-slate-200 hover:border-emerald-500/40 transition">
+                    <a href={`https://wa.me/${supportConfig.whatsappNumber.replace(/[^0-9]/g, '')}`} target="_blank" rel="noreferrer" className="flex items-center gap-3 p-3 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-200 hover:border-emerald-500/40 transition">
                       <MessageCircle className="w-4 h-4 text-emerald-400" />
                       <span className="font-medium">{supportConfig.whatsappNumber}</span>
                       <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">WhatsApp</span>

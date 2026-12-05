@@ -27,7 +27,36 @@
     color: #f8fafc;
     overflow-x: hidden;
   }
+
+  /* ── Dark-glow palette ────────────────────────────────────────────────── */
+  :root {
+    --glow-charcoal: #1a1f2d;
+    --glow-bg-subtle: rgba(10, 13, 21, 0.6);
+    --glow-border: rgba(99, 102, 241, 0.15);
+    --glow-border-firm: rgba(99, 102, 241, 0.3);
+    --glow-active: #8b5cf6;
+    --glow-active-bg: rgba(139, 92, 246, 0.15);
+    --glow-text: #f8fafc;
+    --glow-muted: #94a3b8;
+    --glow-card: rgba(10, 13, 21, 0.6);
+  }
+
+  /* Micro-star texture overlay */
+  .micro-star-overlay {
+    background-image: 
+      radial-gradient(circle at 20% 20%, rgba(255,255,255,0.04) 0%, transparent 50%),
+      radial-gradient(circle at 80% 80%, rgba(255,255,255,0.03) 0%, transparent 50%),
+      radial-gradient(circle at 60% 40%, rgba(255,255,255,0.02) 0%, transparent 50%);
+  }
+
+  /* Glow card */
+  .glow-card {
+    background: var(--glow-card);
+    border: 1px solid var(--glow-border);
+    backdrop-filter: blur(8px);
+  }
 }
+/* ── End dark-glow palette ────────────────────────────────────────────────── */
 
 @media print {
   body {
