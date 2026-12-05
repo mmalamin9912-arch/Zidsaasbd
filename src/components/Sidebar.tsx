@@ -330,7 +330,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       `}>
         {/* Top Logo Header */}
         <div>
-          <div className={`p-4 border-b border-glow-border micro-star-overlay ${border-glow-border} flex items-center justify-between`}>
+          <div className={`p-4 border-b micro-star-overlay glow-border flex items-center justify-between`}>
             <BrandLogo size="sm" subtitle="Merchant Portal" isDarkMode={isDarkMode} />
 
             <button
