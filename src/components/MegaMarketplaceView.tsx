@@ -4336,7 +4336,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
       `}</style>
 
 
-      {/* BOTTOM-RIGHT FLOATING SUPPORT WIDGET — custom flat-vector support agent graphic */}
+      {/* BOTTOM-RIGHT FLOATING SUPPORT WIDGET — 3D female support agent */}
       <button
         type="button"
         onClick={openSupport}
@@ -4345,37 +4345,12 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
         data-testid="floating-support-widget"
         className="fixed bottom-6 right-6 z-50 w-24 h-24 shrink-0 cursor-pointer hover:scale-105 transition-transform drop-shadow-xl rounded-lg bg-white border border-slate-200 dark:border-slate-700 dark:bg-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
       >
-        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" className="h-full w-full">
-          {/* Yellow SUPPORT badge */}
-          <rect x="2" y="44" width="60" height="16" rx="8" fill="#F5E05A" />
-          <text x="32" y="56" text-anchor="middle" fill="#2F6FD8" font-size="10" font-weight="800" letter-spacing="0.6">SUPPORT</text>
-
-          {/* Pink collared shirt */}
-          <rect x="14" y="30" width="36" height="12" rx="10" fill="#E75480" />
-          <path d="M24 30 Q32 26 40 30 L40 36 Q32 38 24 36 Z" fill="#FFFFFF" />
-          <path d="M28 30 Q32 32 36 30 L36 36 Q32 38 28 36 Z" fill="#E7C4A4" />
-
-          {/* Brown hair (behind face) */}
-          <path d="M18 20 Q24 12 32 12 Q40 12 46 20 Q48 28 44 34 Q40 38 32 38 Q24 38 20 34 Q16 28 18 20 Z" fill="#9C6636" />
-
-          {/* Face */}
-          <circle cx="32" cy="22" r="9" fill="#E7C4A4" />
-
-          {/* Grey headset band */}
-          <path d="M22 14 Q32 10 42 14" stroke="#8B8B8B" stroke-width="4" stroke-linecap="round" />
-
-          {/* Grey ear cups */}
-          <circle cx="22" cy="16" r="3.5" fill="#6B7280" />
-          <circle cx="42" cy="16" r="3.5" fill="#6B7280" />
-
-          {/* Grey boom arm + blue-tipped mic */}
-          <path d="M42 18 Q46 22 44 28 Q42 30 36 30" stroke="#B0B0B0" stroke-width="2.5" fill="none" stroke-linecap="round" />
-          <circle cx="36" cy="30" r="2" fill="#2F6FD8" />
-
-          {/* Eyes */}
-          <rect x="27" y="20" width="2" height="2" fill="#374151" rx="1" />
-          <rect x="35" y="20" width="2" height="2" fill="#374151" rx="1" />
-        </svg>
+        <img
+          src="/support-agent.png"
+          alt="Support agent"
+          className="h-full w-full object-contain rounded-lg"
+          aria-hidden="true"
+        />
       </button>
     </div>
   );
