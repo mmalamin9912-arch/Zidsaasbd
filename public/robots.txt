@@ -1,16 +1,7 @@
+# Public site — search engine crawlers (Googlebot included) are fully allowed.
+# Covers / (the marketplace), /marketplace, /landing, /pricing and store pages.
 User-agent: *
 Allow: /
-
-# App / private surfaces — never index these
-Disallow: /api/
-Disallow: /admin
-Disallow: /super-admin
-Disallow: /dashboard
-Disallow: /login
-Disallow: /signin
-Disallow: /register
-Disallow: /signup
-Disallow: /checkout
 
 # Public sitemap
 Sitemap: https://zid-marketplace.onrender.com/sitemap.xml

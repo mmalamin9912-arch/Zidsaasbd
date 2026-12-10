@@ -1212,45 +1212,58 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
 /*
  * robots.txt + sitemap.xml — SERVED EXPLICITLY, NEVER THROUGH THE SPA.
  *
- * Neither file existed, so `/robots.txt` fell through the SPA catch-all and
- * answered the app's HTML. Google Search Console then read that as
- * "blocked by robots.txt" and refused to fetch the site. These routes answer
- * real text/xml for crawlers (they run before the static/SPA fallback), and
- * the public files in /public are the same content for static hosting.
+ * Crawlers must be free to crawl the public site. `/robots.txt` answers real
+ * text/plain (never the SPA HTML, which Google Search Console read as
+ * "blocked by robots.txt") with a catch-all `Allow: /` and the public sitemap.
+ * These routes run before the static/SPA fallback, and the file in /public is
+ * the same content for static hosting.
+ *
+ * The sitemap URL is the canonical absolute one on purpose: deriving it from
+ * the request host would emit whatever proxy host forwarded the call (an
+ * internal address, a preview URL), and GSC ignores a Sitemap line that is not
+ * an absolute URL on the verified property.
+ */
+const PUBLIC_SITEMAP_URL = 'https://zid-marketplace.onrender.com/sitemap.xml';
+const PUBLIC_SITE_ORIGIN = PUBLIC_SITEMAP_URL.replace(/\/sitemap\.xml$/, '');
+
+/**
+ * Hosts that must never appear in a crawler-facing URL: loopback and any
+ * internal/reserved domain that has no dot-separated public suffix
+ * (`internal-runner-7c2.local` has `.local`; `editor-svc` has no suffix at all).
+ */
+const INTERNAL_HOST_PATTERN = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?$|\.(local|internal|lan|test|invalid|localhost)(:\d+)?$/i;
+
+app.get('/robots.txt', (_req, res) => {
+  res.status(200).type('text/plain').send(
+    [
+      '# Public site — search engine crawlers (Googlebot included) are fully allowed.',
+      '# Covers / (the marketplace), /marketplace, /landing, /pricing and store pages.',
+      'User-agent: *',
+      'Allow: /',
+      '',
+      '# Public sitemap',
+      `Sitemap: ${PUBLIC_SITEMAP_URL}`,
+      '',
+    ].join('\n')
+  );
+});
+
+/**
+ * Origin of the site as the request sees it, but NEVER an internal/preview host.
+ * `PUBLIC_SITE_URL` (or SITE_URL / APP_URL) wins when configured; otherwise the
+ * forwarded host is used, falling back to the canonical public origin so a
+ * proxy host cannot leak into the sitemap's <loc> entries.
  */
 function siteOrigin(req: express.Request): string {
   const configured = String(
     process.env.PUBLIC_SITE_URL || process.env.SITE_URL || process.env.APP_URL || ''
   ).trim().replace(/\/+$/, '');
   if (configured) return configured;
+  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+  if (!host || INTERNAL_HOST_PATTERN.test(host)) return PUBLIC_SITE_ORIGIN;
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || 'zid-marketplace.onrender.com';
   return `${proto}://${host}`;
 }
-
-app.get('/robots.txt', (req, res) => {
-  const origin = siteOrigin(req);
-  res.type('text/plain').send(
-    [
-      'User-agent: *',
-      'Allow: /',
-      '',
-      '# App / private surfaces — never index these',
-      'Disallow: /api/',
-      'Disallow: /admin',
-      'Disallow: /super-admin',
-      'Disallow: /dashboard',
-      'Disallow: /login',
-      'Disallow: /signin',
-      'Disallow: /register',
-      'Disallow: /signup',
-      'Disallow: /checkout',
-      '',
-      `Sitemap: ${origin}/sitemap.xml`,
-      '',
-    ].join('\n')
-  );
-});
 
 app.get('/sitemap.xml', (req, res) => {
   const origin = siteOrigin(req);
