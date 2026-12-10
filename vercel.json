@@ -12,8 +12,8 @@
   },
   "redirects": [
     {
-      "source": "/:path*",
-      "destination": "https://zid-marketplace.onrender.com/:path*",
+      "source": "/((?!google14a1f9eaabc43dba\\.html|marketplace/google14a1f9eaabc43dba\\.html).*)",
+      "destination": "https://zid-marketplace.onrender.com/$1",
       "statusCode": 301
     }
   ],
@@ -37,6 +37,14 @@
     {
       "source": "/sitemap.xml",
       "destination": "/sitemap.xml"
+    },
+    {
+      "source": "/google14a1f9eaabc43dba.html",
+      "destination": "/google14a1f9eaabc43dba.html"
+    },
+    {
+      "source": "/marketplace/google14a1f9eaabc43dba.html",
+      "destination": "/marketplace/google14a1f9eaabc43dba.html"
     },
     {
       "source": "/ZID-BD-:storeCode",

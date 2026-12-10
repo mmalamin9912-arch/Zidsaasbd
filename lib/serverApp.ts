@@ -1273,6 +1273,25 @@ app.get('/sitemap.xml', (req, res) => {
   res.type('application/xml').send(body);
 });
 
+/*
+ * Google Search Console site-ownership verification file.
+ *
+ * Answer with the exact verification body, text/plain, 200 — never the SPA
+ * HTML, and never the Vercel → Render 301 (the rewrite/redirect rules in
+ * `vercel.json` exempt these two paths). The same content also ships in
+ * `/public` so static hosting serves the identical file.
+ */
+const GOOGLE_VERIFICATION_BODY = 'google-site-verification: google14a1f9eaabc43dba.html';
+
+for (const verificationPath of [
+  '/google14a1f9eaabc43dba.html',
+  '/marketplace/google14a1f9eaabc43dba.html',
+]) {
+  app.get(verificationPath, (_req, res) => {
+    res.status(200).type('text/plain').send(GOOGLE_VERIFICATION_BODY);
+  });
+}
+
 const STORE_FILE = path.join(process.cwd(), 'local-store.json');
 
 const defaultStorePayload = {
