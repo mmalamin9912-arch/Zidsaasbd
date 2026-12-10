@@ -91,13 +91,22 @@ async function ensureMongo(): Promise<{ ok: boolean; error?: string; code?: stri
 export default async function handler(req: any, res: any) {
   // Let the Express app own CORS too, but answer a bare preflight even if the
   // app failed to load so the browser always gets a usable CORS response.
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
-  );
+  //
+  // Crawler-facing files (robots.txt, sitemap.xml, Google verification) skip
+  // CORS headers entirely — they should be pure text/plain responses so no
+  // crawler parser can mis-read them as HTML or a redirect.
+  const CRAWLER_PATH_REGEX = /^\/(robots\.txt|sitemap\.xml|google14a1f9eaabc43dba\.html|marketplace\/google14a1f9eaabc43dba\.html)$/i;
+  const isCrawlerFile = CRAWLER_PATH_REGEX.test(String(req.url || req.path || '/').split('?')[0].split('#')[0]);
+
+  if (!isCrawlerFile) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization'
+    );
+  }
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();

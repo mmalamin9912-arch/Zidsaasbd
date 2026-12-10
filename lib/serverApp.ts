@@ -1087,7 +1087,14 @@ const CORS_ALLOWED_METHODS = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
 const CORS_ALLOWED_HEADERS =
   'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization';
 
+// Exempt crawler files (robots.txt, sitemap.xml, Google verification) from CORS
+// headers so they are pure text/plain responses, avoiding any parser confusion.
+const CRAWLER_PATH_REGEX = /^\/robots\.txt$/i;
+
 app.use((req, res, next) => {
+  // Skip CORS headers for crawler-facing static files
+  if (CRAWLER_PATH_REGEX.test(req.path)) return next();
+
   const origin = req.headers.origin;
   if (origin) {
     // Reflect the caller's origin so credentialed requests stay valid.
