@@ -1237,20 +1237,71 @@ const PUBLIC_SITE_ORIGIN = PUBLIC_SITEMAP_URL.replace(/\/sitemap\.xml$/, '');
  */
 const INTERNAL_HOST_PATTERN = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?$|\.(local|internal|lan|test|invalid|localhost)(:\d+)?$/i;
 
-app.get('/robots.txt', (_req, res) => {
-  res.status(200).type('text/plain').send(
-    [
-      '# Public site - search engine crawlers (Googlebot included) are fully allowed.',
-      '# Covers / (the marketplace), /marketplace, /landing, /pricing and store pages.',
-      'User-agent: *',
-      'Allow: /',
-      '',
-      '# Public sitemap',
-      `Sitemap: ${PUBLIC_SITEMAP_URL}`,
-      '',
-    ].join('\n')
-  );
+/*
+ * The served body is EXACTLY these three directives (plus a final newline) and
+ * nothing else. No comment lines, no trailing group: a crawler only needs the
+ * group + sitemap, and every extra line is another thing a strict parser could
+ * mis-read. Keep it byte-identical to `public/robots.txt`.
+ */
+const ROBOTS_TXT_BODY = [
+  'User-agent: *',
+  'Allow: /',
+  `Sitemap: ${PUBLIC_SITEMAP_URL}`,
+  '',
+].join('\n');
+
+/** Send the canonical robots.txt: 200, strong text/plain, exact bytes. */
+function sendRobotsTxt(res: express.Response): void {
+  res.status(200);
+  // `res.type('text/plain')` alone is not enough: Express only sets a media type
+  // with NO charset on that call, and our global `res.json` `Content-Type`
+  // default (text/html; charset=utf-8) then wins, so `/robots.txt` was served as
+  // `text/html`. Browsers/Express sniff text/html (the body would try to render as
+  // markup), and Google's robots.txt fetch reports a non-text/plain response as
+  // unfetchable — which is exactly how the file ends up "blocked by robots.txt".
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('X-Robots-Tag', 'all');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  // Cached at the CDN, but only for an hour: a stale robots.txt is how a crawl
+  // verdict got stuck on the old Disallow rules. Proxies/crawlers revalidate.
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(ROBOTS_TXT_BODY);
+}
+
+app.get('/robots.txt', (_req, res) => sendRobotsTxt(res));
+app.head('/robots.txt', (_req, res) => sendRobotsTxt(res));
+
+/*
+ * MIDDLEWARE fallback, so EVERY spelling reaches the same answer.
+ *
+ * Express matches route paths case-insensitively, which covers `/ROBOTS.TXT`,
+ * `/Robots.Txt` and query strings. It does NOT cover an encoded or dotted form
+ * (`/robots%2Etxt`, `/robots..txt`): those miss the route and fell through to
+ * `express.static` — which happily served a *stale* `dist/robots.txt` containing
+ * `Disallow: /`. That was a real, reproduced way to hand crawlers the blocking
+ * file. This normalises the last segment and answers before any static middleware
+ * (the server registers `express.static` after this module) can run.
+ */
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  let name: string;
+  try {
+    name = decodeURIComponent(String(req.path || '/')).split('/').pop() || '';
+  } catch {
+    return next();
+  }
+  if (name.replace(/\.+/g, '.').toLowerCase() !== 'robots.txt') return next();
+  return sendRobotsTxt(res);
 });
+
+/*
+ * The same file served as Vite's dev/preview middleware static asset.
+ *
+ * Until this existed, `npm run dev` served the STALE `public/robots.txt` (or the
+ * Vite SPA index.html), not the body above, so local runs disagreed with the
+ * deployed route. `public/robots.txt` in the repo is now the same text, so the
+ * two paths can never drift.
+ */
 
 /**
  * Origin of the site as the request sees it, but NEVER an internal/preview host.

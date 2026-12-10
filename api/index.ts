@@ -55,6 +55,20 @@ if (!global.__zidProcessGuards) {
 type ExpressApp = (req: any, res: any) => any;
 
 /**
+ * Files a crawler fetches before it crawls anything else. Matched
+ * case-insensitively and ignoring the query string, because
+ * `/ROBOTS.TXT?x=1` must get the same text/plain answer as `/robots.txt`.
+ */
+const STATIC_CRAWLER_PATH = /^\/(robots\.txt|sitemap\.xml|google14a1f9eaabc43dba\.html|marketplace\/google14a1f9eaabc43dba\.html)$/i;
+
+function isStaticCrawlerPath(req: any): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const raw = String(req.url || req.path || '/');
+  const pathname = raw.split('?')[0].split('#')[0];
+  return STATIC_CRAWLER_PATH.test(pathname);
+}
+
+/**
  * Reuse ONE shared Mongo connection across warm invocations.
  *
  * Delegates to `lib/db.js`'s `connectToDatabase`, which caches the connection
@@ -91,6 +105,30 @@ export default async function handler(req: any, res: any) {
   }
 
   const expressApp: ExpressApp = app;
+
+  /*
+   * Crawler-facing files NEVER wait for the database.
+   *
+   * This handler used to await `ensureMongo()` before touching Express at all,
+   * so a slow/degraded Atlas cluster delayed EVERY response in the function —
+   * including /robots.txt (measured ~2s locally with a failing primary, and
+   * Atlas cold starts can take far longer). Google treats a robots.txt that
+   * times out as unavailable, which surfaces in Search Console as
+   * "blocked by robots.txt" / "couldn't fetch". They are static text, so hand
+   * them straight to the Express app and skip the connection entirely.
+   */
+  if (isStaticCrawlerPath(req)) {
+    res.setHeader('x-mongodb-status', 'skipped');
+    try {
+      return await expressApp(req, res);
+    } catch (err: any) {
+      console.error('[api/index] Crawler file error:', err?.message || err);
+      if (!res.headersSent) {
+        res.status(500).type('text/plain').send('Internal Server Error');
+      }
+      return;
+    }
+  }
 
   const mongo = await ensureMongo();
   if (!mongo.ok) {

@@ -1,7 +1,3 @@
-# Public site - search engine crawlers (Googlebot included) are fully allowed.
-# Covers / (the marketplace), /marketplace, /landing, /pricing and store pages.
 User-agent: *
 Allow: /
-
-# Public sitemap
 Sitemap: https://zid-marketplace.onrender.com/sitemap.xml

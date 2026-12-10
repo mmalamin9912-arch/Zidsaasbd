@@ -22,8 +22,30 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      // NOTE: `express.static` is registered BELOW the explicit `/robots.txt`
+      // route in lib/serverApp.ts. Express routes every request through the
+      // stack in order, the route answers 200 and does not call next(), so a
+      // file on disk can never pre-empt it. This hook only normalises the cache
+      // header if a copy is ever served straight from `dist/`.
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (path.basename(filePath).toLowerCase() === 'robots.txt') {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
+    // Unmatched paths fall through to the SPA, but crawler files are explicit:
+    // an unmatched `/robots.txt` must never become index.html (Google reads
+    // HTML there as "blocked by robots.txt"). The route above always matches.
     app.get('*', (req, res) => {
+      if (/^\/robots\.txt$/i.test(req.path)) {
+        res.status(200).type('text/plain').send(
+          'User-agent: *\nAllow: /\nSitemap: https://zid-marketplace.onrender.com/sitemap.xml\n'
+        );
+        return;
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
