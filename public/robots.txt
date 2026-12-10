@@ -1,4 +1,4 @@
-# Public site — search engine crawlers (Googlebot included) are fully allowed.
+# Public site - search engine crawlers (Googlebot included) are fully allowed.
 # Covers / (the marketplace), /marketplace, /landing, /pricing and store pages.
 User-agent: *
 Allow: /

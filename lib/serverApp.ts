@@ -1218,6 +1218,10 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
  * These routes run before the static/SPA fallback, and the file in /public is
  * the same content for static hosting.
  *
+ * The body is deliberately pure ASCII (no em-dash, no smart quotes). RFC 9309
+ * reads robots.txt as UTF-8, but strict/legacy parsers still treat non-ASCII
+ * bytes as garbage and can drop a group entirely, so keep every line 7-bit.
+ *
  * The sitemap URL is the canonical absolute one on purpose: deriving it from
  * the request host would emit whatever proxy host forwarded the call (an
  * internal address, a preview URL), and GSC ignores a Sitemap line that is not
@@ -1236,7 +1240,7 @@ const INTERNAL_HOST_PATTERN = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+
 app.get('/robots.txt', (_req, res) => {
   res.status(200).type('text/plain').send(
     [
-      '# Public site — search engine crawlers (Googlebot included) are fully allowed.',
+      '# Public site - search engine crawlers (Googlebot included) are fully allowed.',
       '# Covers / (the marketplace), /marketplace, /landing, /pricing and store pages.',
       'User-agent: *',
       'Allow: /',
