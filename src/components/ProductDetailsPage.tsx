@@ -441,8 +441,13 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
     const storeSub = toFee(fallbackStore?.sub);
     const storeOutside = toFee(fallbackStore?.outside);
 
+    // Product rates take precedence; fall back to store rates when product has no custom delivery config.
+    // `own.hasProductRates` being false does NOT mean the store rates should be ignored —
+    // it only means the product didn't explicitly set its own fees. The store's COD config
+    // (vendor_delivery_fees) is the correct fallback source.
     const insideFee = own.insideFee !== null ? own.insideFee : storeInside;
     const outsideFee = own.outsideFee !== null ? own.outsideFee : storeOutside;
+    // For sub-zone: prefer product's sub fee, then store's sub fee, then fall back to inside fee.
     const subFee = own.subFee !== null ? own.subFee : (storeSub ?? insideFee);
 
     return {
@@ -453,6 +458,10 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
       subLabel: own.subLabel || (isBn ? 'সাব-ঢাকা (Sub-Dhaka)' : 'Sub-Dhaka'),
       outsideLabel: own.outsideLabel || (isBn ? 'শহরের বাইরে (Outside City)' : 'Outside City'),
       isPerProduct: own.hasProductRates,
+      // Also expose the raw store fees so callers can check configured status.
+      storeInsideFee: storeInside,
+      storeSubFee: storeSub,
+      storeOutsideFee: storeOutside,
     };
   }, [p, storeDeliveryFees, fetchedVendorFees, isBn]);
 

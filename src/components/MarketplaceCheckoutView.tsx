@@ -623,7 +623,20 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
           storeSubFee: cfg?.subDhakaFee,
           storeOutsideFee: cfg?.outsideDhakaFee,
         });
-        fee += resolved.configured ? resolved.fee : 0;
+        // If the product has its own configured rate, use it.
+        // Otherwise, if the store has a configured rate, use that.
+        // Only add 0 (skip) when neither product nor store has a configured fee.
+        if (resolved.source === 'product') {
+          fee += resolved.fee;
+        } else if (resolved.source === 'store') {
+          fee += resolved.fee;
+        } else if (resolved.configured) {
+          // Fallback: resolved.configured is true but source is 'none' — shouldn't happen
+          // but handle defensively by adding the fee anyway.
+          fee += resolved.fee;
+        }
+        // When configured: false, the fee stays 0 and does not contribute — this is
+        // intentional so unconfigured zones don't phantom-charge the shopper.
       }
       return {
         vendorId: vendor.vendorId,
