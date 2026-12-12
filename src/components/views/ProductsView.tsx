@@ -242,6 +242,10 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         colorImages: savedProduct.colorImages || {},
         selectedFilter: savedProduct.selectedFilter || '',
         customFields: savedProduct.customFields || [],
+        // "Use Store Delivery Settings": the product inherits the store's
+        // configured Inside/Outside fees at checkout, so no per-product fee is
+        // required on it. Carry the flag so the API persists the choice.
+        ...(savedProduct.useStoreDeliverySettings === true ? { useStoreDeliverySettings: true } : {}),
         store_slug: activeStoreSlug,
         storeSlug: activeStoreSlug,
       };

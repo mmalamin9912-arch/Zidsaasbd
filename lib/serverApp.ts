@@ -7895,9 +7895,17 @@ const handleProductUpsert = async (req: any, res: any) => {
     // A published product that fails this check is rejected with 400 so the
     // merchant sees the exact zones to fill in; a DRAFT is allowed through so
     // merchants can stage work-in-progress products.
-    const resolvedDelivery = buildProductDeliveryFields(body);
+    // When the product inherits the store's delivery settings ("Use Store
+    // Delivery Settings"), the store's configured Inside/Outside fees apply at
+    // checkout, so there are no per-product mandatory zones to enforce here —
+    // and we must NOT fabricate inside_city_fee / outside_city_fee ৳0 values,
+    // because an absent fee honestly means "fall back to the store's rate".
+    const inheritsStoreSettings = body.useStoreDeliverySettings === true;
+    const resolvedDelivery = inheritsStoreSettings
+      ? {}
+      : buildProductDeliveryFields(body);
     const isPublished = body.status !== 'Draft' && body.status !== 'draft' && body.is_published !== false;
-    if (isPublished) {
+    if (isPublished && !inheritsStoreSettings) {
       const rates = Array.isArray(body.deliveryRates)
         ? body.deliveryRates
         : Array.isArray(body.delivery_rates)
@@ -7956,13 +7964,24 @@ const handleProductUpsert = async (req: any, res: any) => {
         thumbnailUrl: body.thumbnailUrl ? normalizeStoredImageUrl(body.thumbnailUrl) : resolvedImage,
         images: normalizedImages?.length ? normalizedImages : (resolvedImage ? [resolvedImage] : []),
       } : {}),
-      // Per-product delivery charges, persisted as an explicit inside/outside
-      // pair so the storefront and checkout can read a fee directly instead of
-      // having to interpret the `deliveryRates` zone names. `deliveryRates`
-      // itself is preserved (it arrives in `body`), which keeps custom zone
-      // names and any extra zones the merchant configured.
-      ...buildProductDeliveryFields(body),
+      // Per-product delivery charges. `resolvedDelivery` is {} when the
+      // product inherits the store's settings — no ৳0 is ever fabricated for
+      // an inherited product; an absent fee means "fall back to the store".
+      ...resolvedDelivery,
     };
+
+    // A product that inherits the store's settings must not carry stale
+    // per-product fees from a previous custom-rate save: the checkout must
+    // fall back to the store's configured Inside/Outside rates, not a stored
+    // ৳0 or an outdated figure.
+    if (inheritsStoreSettings) {
+      delete product.inside_city_fee;
+      delete product.outside_city_fee;
+      delete product.insideCityFee;
+      delete product.outsideCityFee;
+      delete product.sub_dhaka_fee;
+      delete product.subDhakaFee;
+    }
 
     // 1. Memory store
     const prods = productStore.get(store_slug) || [];

@@ -195,6 +195,8 @@ export interface Product {
   insideCityFee?: number;
   outsideCityFee?: number;
   subDhakaFee?: number;
+  /** When true the product inherits the store's configured delivery rates instead of its own per-product fees. */
+  useStoreDeliverySettings?: boolean;
   selectedFilter?: string;
 }
 

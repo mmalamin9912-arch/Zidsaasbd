@@ -1042,19 +1042,25 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
       return;
     }
 
-    // Inside City and Outside City are mandatory per product. Sub-Dhaka is an
-    // optional separately-priced zone; if left blank, it uses that product's
-    // Inside City fee at checkout. Explicitly saved ৳0 is valid.
-    const zoneTable = resolveZoneRates(deliveryRates);
-    const missingRequiredZones = findMissingRequiredZones(zoneTable);
-    if (missingRequiredZones.length > 0) {
-      const message = describeMissingZones(missingRequiredZones);
-      setDeliveryValidationError(message);
-      toast.error(message);
-      return;
+    // Inside City and Outside City are mandatory per product — but only for
+    // custom per-product rates. When "Use Store Delivery Settings" is on, the
+    // product inherits the store's configured Inside/Outside fees at checkout
+    // (the store settings summary warns if they are not configured), so there
+    // are no per-product zones to validate here.
+    let canonicalRates: { zoneName: string; fee: number | null }[] = [];
+    let validRates: { zoneName: string; fee: number | null }[] = [];
+    if (!useStoreDeliverySettings) {
+      const zoneTable = resolveZoneRates(deliveryRates);
+      const missingRequiredZones = findMissingRequiredZones(zoneTable);
+      if (missingRequiredZones.length > 0) {
+        const message = describeMissingZones(missingRequiredZones);
+        setDeliveryValidationError(message);
+        toast.error(message);
+        return;
+      }
+      canonicalRates = buildCanonicalZoneRates(deliveryRates);
+      validRates = canonicalRates.filter((rate) => rate.fee !== null);
     }
-    const canonicalRates = buildCanonicalZoneRates(deliveryRates);
-    const validRates = canonicalRates.filter((rate) => rate.fee !== null);
     setDeliveryValidationError('');
     setFormError('');
 
@@ -1131,16 +1137,22 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
       // Persist the canonical, named zone list plus the explicit per-zone fields.
       // Sub-Dhaka can be blank; checkout then falls back to this product's Inside
       // City fee. Inside and Outside are validated above and always have values.
-      ...(!useStoreDeliverySettings ? {
-        deliveryRates: canonicalRates.map((rate) => ({
-          zoneName: rate.zoneName,
-          // Unpriced optional zones (e.g. Sub-Dhaka) keep an EMPTY fee, which the
-          // checkout treats as "fall back to the Inside fee". Priced zones store
-          // their real number (a deliberate ৳0 stays ৳0).
-          fee: (rate.fee === null ? '' : Number(rate.fee)) as number,
-        })),
-        ...buildDeliveryFeeFields(validRates),
-      } : {}),
+      //
+      // When the product inherits the store's delivery settings, no per-product
+      // fees are stored — the checkout falls back to the store's configured
+      // Inside/Outside rates — and the flag records that choice.
+      ...(useStoreDeliverySettings
+        ? { useStoreDeliverySettings: true }
+        : {
+            deliveryRates: canonicalRates.map((rate) => ({
+              zoneName: rate.zoneName,
+              // Unpriced optional zones (e.g. Sub-Dhaka) keep an EMPTY fee, which the
+              // checkout treats as "fall back to the Inside fee". Priced zones store
+              // their real number (a deliberate ৳0 stays ৳0).
+              fee: (rate.fee === null ? '' : Number(rate.fee)) as number,
+            })),
+            ...buildDeliveryFeeFields(validRates),
+          }),
       colorImages,
       selectedFilter,
     };
