@@ -15,7 +15,7 @@ import {
   normalizeCityName,
   normalizeDistrictName,
 } from '../../lib/deliveryZones';
-import { ShoppingBag, X, Check, Copy, CreditCard, Building2, Smartphone, ShieldCheck, Search, Globe, Phone, MapPin, ArrowRight, ArrowLeft, ExternalLink, Clock, Menu, User, Lock, Sparkles, PackageCheck, LogOut, Home, Star, Share2, RotateCcw, MessageSquare, MessageCircle, ChevronRight, ChevronLeft, Trash2, Flame, Eye, Plus, Minus, Tag, Zap, Loader2, Facebook, Instagram, Youtube, Music, Play, Camera, Send } from 'lucide-react';
+import { ShoppingBag, X, Check, Copy, CreditCard, Building2, Smartphone, ShieldCheck, Search, Globe, Phone, MapPin, ArrowRight, ArrowLeft, ExternalLink, Clock, Menu, User, Lock, Sparkles, PackageCheck, LogOut, Home, Star, Share2, RotateCcw, MessageSquare, MessageCircle, ChevronRight, ChevronLeft, Trash2, Flame, Eye, Plus, Minus, Tag, Truck, Zap, Loader2, Facebook, Instagram, Youtube, Music, Play, Camera, Send } from 'lucide-react';
 import { sendWhatsAppOtp, verifyWhatsAppOtp, formatFullPhoneNumber } from '../lib/whatsappOtpService';
 import { PhoneVerificationInput } from './PhoneVerificationInput';
 import { readZidStoreData, subscribeToZidStoreData, writeZidStoreData, type ZidStoreData } from '../lib/storeData';
@@ -35,7 +35,10 @@ import {
   type StorefrontModules,
 } from '../lib/storeModulesApi';
 import { normalizeOrders, safeDate, safeAmount } from '../utils/orderUtils';
-import { resolveProductImage as resolveAnyProductImage } from '../utils/imageFallback';
+import {
+  resolveProductImage as resolveAnyProductImage,
+  getAllProductImages,
+} from '../utils/imageFallback';
 import { resolveProductPricing, discountLabel } from '../utils/productPricing';
 import {
   WALLET_PROVIDERS,
@@ -1811,6 +1814,12 @@ The render below must not guess. A merchant may paste
   }, [rawStorefrontCategories, platformTaxonomy, allActiveProducts]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
+  const [quickViewCurrentImage, setQuickViewCurrentImage] = useState<string | null>(null);
+
+  // Reset the quick-view gallery image whenever a different product is opened.
+  useEffect(() => {
+    setQuickViewCurrentImage(null);
+  }, [quickViewProduct]);
 
   // Live countdown seconds remaining (driven by themeConfig countdownHours / countdownEndDate)
   const [countdownRemaining, setCountdownRemaining] = useState<number>(() => {
@@ -6776,24 +6785,147 @@ The render below must not guess. A merchant may paste
               <X className="w-4 h-4" />
             </button>
 
-            <div className="relative aspect-square bg-slate-950 overflow-hidden">
-              <SafeImage src={quickViewProduct.image} alt={quickViewProduct.title} className="w-full h-full object-cover" />
-              <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-transparent to-transparent opacity-80" />
-              <div className="absolute bottom-3 left-3 right-3 flex justify-between items-end">
-                <span className="bg-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full shadow-md">
-                  {quickViewProduct.category || 'Luxury'}
-                </span>
-                <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-black px-2.5 py-1 rounded-full backdrop-blur-sm">
-                  In Stock ({quickViewProduct.stock ?? 99})
-                </span>
+            {/* ── Image gallery: main image + thumbnails ── */}
+            <div className="relative flex-1 min-h-0 flex flex-col">
+              <div className="relative flex-1 bg-slate-950 overflow-hidden">
+                {(() => {
+                  const allImages = getAllProductImages(quickViewProduct);
+                  const main = allImages[0] || quickViewProduct.image || '';
+                  const current = quickViewCurrentImage || main;
+                  return (
+                    <div className="w-full h-full flex items-center justify-center">
+                      <SafeImage src={current} alt={quickViewProduct.title} className="w-full h-full object-cover" />
+                      <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-transparent to-transparent opacity-80" />
+                      <div className="absolute bottom-3 left-3 right-3 flex justify-between items-end">
+                        <span className="bg-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full shadow-md">
+                          {quickViewProduct.category || 'Luxury'}
+                        </span>
+                        <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-black px-2.5 py-1 rounded-full backdrop-blur-sm">
+                          In Stock ({quickViewProduct.stock ?? 99})
+                        </span>
+                      </div>
+                      {allImages.length > 1 && (
+                        <div className="absolute inset-0 flex flex-col justify-between p-3 pointer-events-none">
+                          <button
+                            onClick={() => {
+                              const idx = allImages.indexOf(current);
+                              const prev = idx <= 0 ? allImages.length - 1 : idx - 1;
+                              setQuickViewCurrentImage(allImages[prev]);
+                            }}
+                            className="pointer-events-auto p-2 rounded-full bg-slate-950/80 text-white hover:bg-slate-800 transition"
+                            aria-label="Previous image"
+                          >
+                            <ChevronLeft className="w-5 h-5" />
+                          </button>
+                          <button
+                            onClick={() => {
+                              const idx = allImages.indexOf(current);
+                              const next = (idx + 1) % allImages.length;
+                              setQuickViewCurrentImage(allImages[next]);
+                            }}
+                            className="pointer-events-auto p-2 rounded-full bg-slate-950/80 text-white hover:bg-slate-800 transition self-end"
+                            aria-label="Next image"
+                          >
+                            <ChevronRight className="w-5 h-5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+                {(() => {
+                  const allImages = getAllProductImages(quickViewProduct);
+                  return allImages.length > 1 ? (
+                    <div className="flex gap-2 overflow-x-auto px-3 py-2 no-scrollbar">
+                      {allImages.map((img, i) => (
+                        <button
+                          key={i}
+                          onClick={() => setQuickViewCurrentImage(img)}
+                          className={`flex-shrink-0 w-12 h-12 rounded-lg border-2 overflow-hidden cursor-pointer ${i === 0 || quickViewCurrentImage === img ? 'border-amber-400' : 'border-transparent hover:border-slate-600'}`}
+                        >
+                          <SafeImage src={img} alt={`Gallery ${i + 1}`} className="w-full h-full object-cover" />
+                        </button>
+                      ))}
+                    </div>
+                  ) : null;
+                })()}
               </div>
             </div>
 
-            <div className="p-4 pt-0 space-y-4">
+            <div className="p-4 pt-0 space-y-3 overflow-y-auto">
               <div>
                 <h3 className="text-lg font-black text-white leading-tight">{quickViewProduct.title}</h3>
-                <p className="text-xs text-slate-400 mt-1 line-clamp-3 leading-relaxed">{quickViewProduct.description || "Premium high-grade lifestyle item with nationwide express dispatch."}</p>
+                {quickViewProduct.sku && (
+                  <p className="text-xs text-slate-500 mt-0.5">SKU: {quickViewProduct.sku}</p>
+                )}
+                {quickViewProduct.brand && (
+                  <p className="text-xs text-slate-500 mt-0.5">{quickViewProduct.brand}</p>
+                )}
               </div>
+
+              {/* ── Full description (English + Bengali) ── */}
+              {(() => {
+                const descEn = String(quickViewProduct.descriptionEn || quickViewProduct.description || '').trim();
+                const descBn = String(quickViewProduct.descriptionBn || '').trim();
+                if (!descEn && !descBn) return null;
+                return (
+                  <div className="space-y-2">
+                    <p className="text-xs font-black text-slate-400 uppercase tracking-wider">Description</p>
+                    {descEn && <p className="text-sm text-slate-300 leading-relaxed">{descEn}</p>}
+                    {descBn && <p className="text-sm text-slate-300 leading-relaxed">{descBn}</p>}
+                  </div>
+                );
+              })()}
+
+              {/* ── Features / specifications ── */}
+              {(() => {
+                const fields = Array.isArray(quickViewProduct.customFields) && quickViewProduct.customFields.length
+                  ? quickViewProduct.customFields
+                  : [];
+                const variants = Array.isArray(quickViewProduct.variants) && quickViewProduct.variants.length
+                  ? quickViewProduct.variants
+                  : [];
+                if (!fields.length && !variants.length) return null;
+                return (
+                  <div className="space-y-2">
+                    <p className="text-xs font-black text-slate-400 uppercase tracking-wider">Details</p>
+                    {fields.map((f: any) => (
+                      <div key={f.id || f.fieldName} className="flex justify-between text-sm text-slate-300 border-b border-slate-800 pb-1">
+                        <span>{f.fieldName || f.name || 'Feature'}</span>
+                        <span className="text-slate-200">{f.fieldValue || f.value}</span>
+                      </div>
+                    ))}
+                    {variants.length && (
+                      <div className="text-sm text-slate-300 border-b border-slate-800 pb-1">
+                        <span className="text-slate-400">Variants</span>
+                        <span className="text-slate-200">{variants.map((v: any) => v.name).join(' · ')}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* ── Delivery info ── */}
+              {(() => {
+                const own = resolveProductDeliveryRates(quickViewProduct as any);
+                const inside = own.insideFee;
+                const outside = own.outsideFee;
+                const sub = own.subFee;
+                if (inside === null && outside === null && sub === null) return null;
+                return (
+                  <div className="flex items-start gap-2 p-3 rounded-2xl bg-slate-950 border border-slate-800">
+                    <div className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5">
+                      <Truck className="w-4 h-4" />
+                    </div>
+                    <div className="text-xs text-slate-300 space-y-0.5 leading-relaxed">
+                      {inside !== null && <div>Inside City: ৳{inside.toLocaleString()}</div>}
+                      {outside !== null && <div>Outside City: ৳{outside.toLocaleString()}</div>}
+                      {sub !== null && <div>Sub-Dhaka: ৳{sub.toLocaleString()}</div>}
+                      {(inside === null && outside === null) && sub !== null && <div>Delivery: ৳{sub.toLocaleString()}</div>}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="flex items-center justify-between p-3 rounded-2xl bg-slate-950 border border-slate-800">
                 <div>

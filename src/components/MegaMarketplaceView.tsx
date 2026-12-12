@@ -30,6 +30,8 @@ import {
   Sun, Moon,
 } from 'lucide-react';
 import SafeImage from './SafeImage';
+import { getAllProductImages } from '../utils/imageFallback';
+import { resolveProductDeliveryRates } from '../utils/deliveryCharges';
 import MarketplaceSeoFooter from './MarketplaceSeoFooter';
 import SmartSupportPanel, { type SupportIssue } from './SmartSupportPanel';
 import { useToast } from './ToastProvider';
@@ -4681,8 +4683,28 @@ const QuickView: React.FC<{
         >
           <X className="h-5 w-5 sm:h-4 sm:w-4" />
         </button>
-        <div className="aspect-[4/3] sm:aspect-square" style={{ backgroundColor: THEME.well }}>
-          <SafeImage src={image} alt={title} className="h-full w-full object-cover" />
+        <div className="relative aspect-[4/3] sm:aspect-square" style={{ backgroundColor: THEME.well }}>
+          {(() => {
+            const allImages = getAllProductImages(product);
+            const main = allImages[0] || image || '';
+            return (
+              <div className="h-full w-full flex items-center justify-center overflow-hidden">
+                <SafeImage src={main} alt={title} className="h-full w-full object-cover" />
+                {allImages.length > 1 && (
+                  <div className="absolute bottom-2 left-2 flex gap-1">
+                    {allImages.slice(0, 4).map((img, i) => (
+                      <SafeImage
+                        key={i}
+                        src={img}
+                        alt={`Gallery ${i + 1}`}
+                        className="w-8 h-8 rounded object-cover border border-white/30 bg-slate-900"
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
         <div className="flex flex-col p-4 pb-[max(16px,env(safe-area-inset-bottom))] sm:p-5">
           <div className="flex flex-wrap gap-1">
@@ -4717,11 +4739,76 @@ const QuickView: React.FC<{
             })()}
           </div>
 
-          {p.descriptionEn || p.description_en ? (
-            <p className="mt-3 line-clamp-4 text-[12px] leading-relaxed" style={{ color: THEME.inkMuted }}>
-              {p.descriptionEn || p.description_en}
-            </p>
-          ) : null}
+          {(() => {
+            const descEn = String(p.descriptionEn || p.description_en || p.description || '').trim();
+            const descBn = String(p.descriptionBn || p.description_bn || '').trim();
+            if (!descEn && !descBn) return null;
+            return (
+              <div className="mt-3 space-y-1.5">
+                <p className="text-[10px] font-black uppercase tracking-wide text-slate-500" style={{ color: THEME.inkSubtle }}>
+                  Description
+                </p>
+                {descEn && (
+                  <p className="text-[12px] leading-relaxed" style={{ color: THEME.inkMuted }}>
+                    {descEn}
+                  </p>
+                )}
+                {descBn && (
+                  <p className="text-[12px] leading-relaxed" style={{ color: THEME.inkMuted }}>
+                    {descBn}
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* ── Features / specifications ── */}
+          {(() => {
+            const fields = Array.isArray(p.customFields) && p.customFields.length ? p.customFields : [];
+            const variants = Array.isArray(p.variants) && p.variants.length ? p.variants : [];
+            if (!fields.length && !variants.length) return null;
+            return (
+              <div className="mt-3 space-y-1.5">
+                <p className="text-[10px] font-black uppercase tracking-wide text-slate-500" style={{ color: THEME.inkSubtle }}>
+                  Details
+                </p>
+                {fields.map((f: any) => (
+                  <div key={f.id || f.fieldName} className="flex justify-between text-[11px] leading-relaxed" style={{ color: THEME.inkMuted }}>
+                    <span className="font-semibold">{f.fieldName || f.name || 'Feature'}</span>
+                    <span>{f.fieldValue || f.value}</span>
+                  </div>
+                ))}
+                {variants.length && (
+                  <div className="flex justify-between text-[11px] leading-relaxed" style={{ color: THEME.inkMuted }}>
+                    <span className="font-semibold">Variants</span>
+                    <span>{variants.map((v: any) => v.name).join(' · ')}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* ── Delivery info ── */}
+          {(() => {
+            const own = resolveProductDeliveryRates(product as any);
+            const inside = own.insideFee;
+            const outside = own.outsideFee;
+            const sub = own.subFee;
+            if (inside === null && outside === null && sub === null) return null;
+            return (
+              <div className="mt-3 flex items-start gap-2 px-3 py-2 rounded-xl border" style={{ borderColor: THEME.line, backgroundColor: THEME.well }}>
+                <div className="w-4 h-4 shrink-0 mt-0.5" style={{ color: THEME.success }}>
+                  <Truck className="w-4 h-4" />
+                </div>
+                <div className="text-[11px] leading-relaxed" style={{ color: THEME.inkMuted }}>
+                  {inside !== null && <div>Inside City: {bdt(inside)}</div>}
+                  {outside !== null && <div>Outside City: {bdt(outside)}</div>}
+                  {sub !== null && <div>Sub-Dhaka: {bdt(sub)}</div>}
+                  {(inside === null && outside === null) && sub !== null && <div>Delivery: {bdt(sub)}</div>}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="mt-4 rounded-xl border p-3" style={{ borderColor: THEME.line }}>
             <div className="text-[10px] font-black uppercase tracking-wide" style={{ color: THEME.inkSubtle }}>Sold by</div>

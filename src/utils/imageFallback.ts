@@ -436,6 +436,81 @@ export function resolveProductImage(source: unknown): string {
   return '';
 }
 
+/**
+ * All renderable image URLs for a product, main image first.
+ *
+ * Returns the main image (`image`/`imageUrl`/…), then every gallery /
+ * additional image (`images[]`, `gallery[]`, `additionalImages[]`), in the
+ * order they were stored, deduplicated so the same URL never appears twice.
+ * Accepts a bare product object, a cart/basket line, or a Supabase order line
+ * (with a nested `product`). An empty array means "no usable image" and
+ * callers render the placeholder.
+ */
+export function getAllProductImages(source: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (!value) return;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed || trimmed === '#') return;
+      const url = toRenderableImageUrl(trimmed);
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        out.push(url);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach(add);
+      return;
+    }
+    if (typeof value !== 'object') return;
+    const item = value as Record<string, any>;
+    // Direct scalar image keys.
+    for (const key of [
+      'image',
+      'imageUrl',
+      'image_url',
+      'thumbnail',
+      'thumbnailUrl',
+      'thumbnail_url',
+      'productImage',
+      'product_image',
+      'photo',
+      'photoUrl',
+      'photo_url',
+      'img',
+      'coverImage',
+      'cover_image',
+      'picture',
+      'src',
+      'url',
+      'path',
+      'featured_image',
+      'featuredImage',
+      'publicUrl',
+      'public_url',
+    ]) {
+      add(item[key]);
+    }
+    // Array image keys (gallery / additional images).
+    for (const key of ['images', 'gallery', 'photos', 'additionalImages', 'additional_images']) {
+      add(item[key]);
+    }
+    // Nested product / order-line wrappers.
+    add(item.product);
+    add(item.item);
+    add(item.record);
+    add(item._record);
+    add(item.data);
+    add(item.raw);
+    add(item.line);
+  };
+  add(source);
+  return out;
+}
+
 /** Marker attribute written on elements that were swapped to the placeholder. */
 const FALLBACK_FLAG = 'data-img-fallback';
 
