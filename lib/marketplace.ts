@@ -593,6 +593,34 @@ async function buildMarketplaceResult(
 
     const rating = toNum(raw.rating ?? raw.average_rating ?? raw.avg_rating, 0);
     const reviewCount = Math.max(0, Math.floor(toNum(raw.review_count ?? raw.reviewCount ?? raw.reviews_count, 0)));
+    const pickStoreFee = (...vals: unknown[]): number | null => {
+      for (const v of vals) {
+        if (v === null || v === undefined || v === '') continue;
+        const n = typeof v === 'number' ? v : parseFloat(String(v));
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return null;
+    };
+    const storeShipping = store?.shippingConfig || store?.shipping_config || null;
+    const storeCod = store?.codConfig || store?.cod_config || null;
+    const vendorDeliveryFees = {
+      inside: pickStoreFee(store?.inside_dhaka_fee, store?.insideDhakaFee, storeShipping?.insideDhakaFee, storeCod?.insideDhakaFee),
+      sub: pickStoreFee(store?.sub_dhaka_fee, store?.subDhakaFee, storeShipping?.subDhakaFee, storeCod?.subDhakaFee),
+      outside: pickStoreFee(store?.outside_dhaka_fee, store?.outsideDhakaFee, storeShipping?.outsideDhakaFee, storeCod?.outsideDhakaFee),
+    };
+    const parseArr = (v: unknown): any[] => {
+      if (Array.isArray(v)) return v;
+      if (typeof v === 'string' && v.trim().startsWith('[')) {
+        try { const parsed = JSON.parse(v); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+      }
+      return [];
+    };
+    const additionalImages = parseArr(raw.additionalImages ?? raw.additional_images);
+    const images = parseArr(raw.images);
+    const variants = parseArr(raw.variants);
+    const customFields = parseArr(raw.customFields ?? raw.custom_fields);
+    const descriptionEn = String(raw.descriptionEn || raw.description_en || raw.description || '').trim();
+    const descriptionBn = String(raw.descriptionBn || raw.description_bn || '').trim();
 
     enriched.push({
       ...toPlain(raw),
@@ -604,6 +632,7 @@ async function buildMarketplaceResult(
       vendor_code: store?.store_code ? String(store.store_code) : undefined,
       vendor_logo: store?.logo_url || store?.logoUrl || null,
       vendor_verified: isActiveStore(store || {}),
+      vendor_delivery_fees: vendorDeliveryFees,
       store_id: String(raw.store_id || raw.storeId || vendorId),
       store_slug: vendorSlug || raw.store_slug || raw.storeSlug,
       category,
@@ -617,6 +646,13 @@ async function buildMarketplaceResult(
       stock_quantity: stockQty,
       rating: Math.min(5, Math.round(rating * 10) / 10),
       review_count: reviewCount,
+      images,
+      additionalImages,
+      variants,
+      customFields,
+      colorImages: raw.colorImages ?? raw.color_images ?? undefined,
+      descriptionEn,
+      descriptionBn,
     });
   }
 

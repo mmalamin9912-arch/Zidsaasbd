@@ -25,6 +25,7 @@ import { fetchStoreByRef, storeIdFromRecord } from '../lib/storeApi';
 import { LanguageToggle } from './LanguageToggle';
 import SafeImage from './SafeImage';
 import CheckoutThumbnail from './CheckoutThumbnail';
+import ProductDetailsPage from './ProductDetailsPage';
 import { useStorefrontTracking } from '../hooks/useStorefrontTracking';
 import { resolveMessengerHref } from './MessengerChatWidget';
 import ContactStoreOwnerWidget from './ContactStoreOwnerWidget';
@@ -100,28 +101,71 @@ function resolveProductImage(p: any): string {
   return resolveAnyProductImage(p);
 }
 
+function parseProductListField<T = any>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as T[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 function mapSupabaseProduct(p: any): Product {
   const title = p.title || p.name || 'Untitled Product';
+  const mainImg = resolveProductImage(p);
+  const rawImages = parseProductListField<string>(p.images);
+  const rawAdditional = parseProductListField<string>(p.additionalImages ?? p.additional_images);
+  const rawVariants = parseProductListField<any>(p.variants);
+  const rawCustomFields = parseProductListField<any>(p.customFields ?? p.custom_fields);
+  const rawColorImages = (() => {
+    const src = p.colorImages ?? p.color_images;
+    if (!src) return undefined;
+    if (typeof src === 'string' && src.trim().startsWith('{')) {
+      try { return JSON.parse(src); } catch { return undefined; }
+    }
+    return typeof src === 'object' && !Array.isArray(src) ? src : undefined;
+  })();
+  const descriptionEn = String(p.descriptionEn || p.description_en || p.description || '').trim();
+  const descriptionBn = String(p.descriptionBn || p.description_bn || '').trim();
+  const descriptionAr = String(p.descriptionAr || p.description_ar || '').trim();
   return {
     id: String(p.id || `prod-${Math.random()}`),
     title,
+    titleBn: p.titleBn || p.title_bn || '',
+    brand: p.brand || '',
     priceBDT: Number(p.price ?? p.priceBDT ?? 0),
     compareAtPriceBDT: p.compare_at_price != null ? Number(p.compare_at_price) : (p.compareAtPriceBDT != null ? Number(p.compareAtPriceBDT) : undefined),
-    image: resolveProductImage(p),
-    additionalImages: Array.isArray(p.additional_images) ? p.additional_images : (Array.isArray(p.additionalImages) ? p.additionalImages : []),
+    discountPriceBDT: p.discountPriceBDT != null ? Number(p.discountPriceBDT) : (p.discount_price != null ? Number(p.discount_price) : undefined),
+    image: mainImg,
+    images: rawImages.length > 0 ? rawImages : (mainImg ? [mainImg] : []),
+    additionalImages: rawAdditional,
+    colorImages: rawColorImages,
     category: p.category || p.category_name || 'General',
     categoryId: String(p.category_id || p.categoryId || ''),
     category_id: String(p.category_id || p.categoryId || ''),
-    descriptionEn: p.description || p.descriptionEn || '',
+    subCategory: p.subCategory || p.sub_category || '',
+    sub_category: p.sub_category || p.subCategory || '',
+    descriptionEn,
+    descriptionBn,
+    descriptionAr,
+    customFields: rawCustomFields,
     sku: p.sku || '',
-    stock: p.stock !== undefined ? Number(p.stock) : 99,
+    weightKg: p.weightKg != null ? Number(p.weightKg) : (p.weight_kg != null ? Number(p.weight_kg) : undefined),
+    stock: p.stock !== undefined ? Number(p.stock) : (p.stock_quantity !== undefined ? Number(p.stock_quantity) : 99),
     status: p.status || 'active',
     is_published: p.is_published !== false,
     storeSlug: p.store_slug || p.storeSlug || '',
     store_slug: p.store_slug || p.storeSlug || '',
-    variants: Array.isArray(p.variants) ? p.variants : [],
-    variantsCount: Array.isArray(p.variants) ? p.variants.length : (p.variantsCount ?? 0),
+    variants: rawVariants,
+    variantsCount: rawVariants.length > 0 ? rawVariants.length : (p.variantsCount ?? 0),
     salesCount: p.salesCount ?? 0,
+    rating: p.rating != null ? Number(p.rating) : undefined,
+    review_count: p.review_count != null ? Number(p.review_count) : undefined,
+    useStoreDeliverySettings: p.useStoreDeliverySettings ?? p.use_store_delivery_settings,
     // Per-product delivery charges MUST survive this mapping. Without them
     // `resolveProductDeliveryRates()` sees an undefined rate, reports
     // `hasProductRates: false`, and the checkout falls back to an amusing
@@ -1813,12 +1857,14 @@ The render below must not guess. A merchant may paste
     return withLiveProductCounts(visibleStorefrontCategories(merged), allActiveProducts as any[], platformTaxonomy);
   }, [rawStorefrontCategories, platformTaxonomy, allActiveProducts]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [selectedProductVariant, setSelectedProductVariant] = useState<string>('Standard');
+  const [selectedProductQuantity, setSelectedProductQuantity] = useState<number>(1);
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
-  const [quickViewCurrentImage, setQuickViewCurrentImage] = useState<string | null>(null);
 
-  // Reset the quick-view gallery image whenever a different product is opened.
   useEffect(() => {
-    setQuickViewCurrentImage(null);
+    if (quickViewProduct && typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   }, [quickViewProduct]);
 
   // Live countdown seconds remaining (driven by themeConfig countdownHours / countdownEndDate)
@@ -2616,7 +2662,9 @@ The render below must not guess. A merchant may paste
   const deliveryFeeBeforeThreshold = deliveryCharge.fee;
 
   const cartTotal = (cart || []).reduce((sum, item) => sum + ((item.product?.priceBDT ?? 0) * item.quantity), 0);
-  const itemsSubtotal = (cart || []).length > 0 ? cartTotal : (selectedProduct?.priceBDT || 0);
+  const itemsSubtotal = (cart || []).length > 0
+    ? cartTotal
+    : ((selectedProduct?.priceBDT || 0) * Math.max(1, selectedProductQuantity));
 
   // The goods subtotal is what the threshold is measured against — before VAT,
   // gift wrap or delivery, matching how the offer is advertised to customers.
@@ -3128,7 +3176,8 @@ The render below must not guess. A merchant may paste
     return Math.min(Math.max(qty, floor), ceiling);
   };
 
-  const handleAddToCart = (product: Product, variant = 'Default') => {
+  const handleAddToCart = (product: Product, variant = 'Default', quantity = 1, openCart = true) => {
+    const addQty = Math.max(1, Math.floor(Number(quantity) || 1));
     const validImage = resolveAnyProductImage(product);
     const enrichedProduct: Product = {
       ...product,
@@ -3150,14 +3199,14 @@ The render below must not guess. A merchant may paste
       if (existing) {
         return next.map(item =>
           item.product.id === enrichedProduct.id && item.variant === variant && item.vendorId === vendor.vendorId
-            ? { ...item, quantity: clampQty(item.quantity + 1) }
+            ? { ...item, quantity: clampQty(item.quantity + addQty) }
             : item
         );
       }
-      // A freshly added line starts at the minimum order quantity.
-      return [...next, { product: enrichedProduct, quantity: clampQty(1), variant, vendorId: vendor.vendorId, vendorName: vendor.vendorName }];
+      // A freshly added line respects the chosen quantity (clamped to min/max).
+      return [...next, { product: enrichedProduct, quantity: clampQty(addQty), variant, vendorId: vendor.vendorId, vendorName: vendor.vendorName }];
     });
-    setIsCartOpen(true);
+    if (openCart) setIsCartOpen(true);
   };
 
   /**
@@ -3292,8 +3341,8 @@ The render below must not guess. A merchant may paste
       id: 'item-single',
       productId: selectedProduct.id,
       productName: selectedProduct.title,
-      variant: 'Standard',
-      quantity: 1,
+      variant: selectedProductVariant || 'Standard',
+      quantity: Math.max(1, selectedProductQuantity),
       unitPriceBDT: selectedProduct.priceBDT,
       image: selectedProduct.image,
       vendor_id: vendorOfProduct(selectedProduct).vendorId,
@@ -3891,7 +3940,7 @@ The render below must not guess. A merchant may paste
   const isLuxuryBoutiqueTheme = resolvedLayout === 'fashion'
     || themeComponentKey === 'LuxuryBoutique'
     || String(effectiveThemeId || '').trim().toLowerCase() === 'luxury-boutique';
-  if (isLuxuryBoutiqueTheme) {
+  if (isLuxuryBoutiqueTheme && !quickViewProduct && checkoutStep === 'catalog' && !isCartOpen) {
     return (
       <LuxuryBoutique
         accentColor={primaryColor}
@@ -3899,6 +3948,10 @@ The render below must not guess. A merchant may paste
         logoUrl={(storefrontMerchant as any).logoUrl || (storefrontMerchant as any).logo_url || resolvedTheme.desktopLogoUrl || undefined}
         products={displayProducts as any[]}
         categories={rawStorefrontCategories as any[]}
+        onProductClick={(prod) => setQuickViewProduct(prod as Product)}
+        onQuickAdd={(prod) => handleAddToCart(prod as Product)}
+        cartCount={cart.reduce((s, i) => s + (i.quantity || 0), 0)}
+        onOpenCart={() => setIsCartOpen(true)}
       />
     );
   }
@@ -4161,13 +4214,13 @@ The render below must not guess. A merchant may paste
             cartCount={cart.reduce((s, i) => s + (i.quantity || 0), 0)}
             themeStyle={themeStyle}
             sticky={resolvedTheme.headerSticky}
-            onHome={() => { setCheckoutStep('catalog'); setMobileTab('home'); }}
+            onHome={() => { setQuickViewProduct(null); setCheckoutStep('catalog'); setMobileTab('home'); }}
             onToggleMenu={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
             onToggleSearch={() => setIsSearchOpen(!isSearchOpen)}
             onSearchChange={(v) => setSearchQuery(v)}
             onClearSearch={() => setSearchQuery('')}
             onOpenCart={() => setIsCartOpen(true)}
-            onSelectCategory={() => { setCheckoutStep('catalog'); setMobileTab('home'); }}
+            onSelectCategory={() => { setQuickViewProduct(null); setCheckoutStep('catalog'); setMobileTab('home'); }}
           />
         ) : (
         <>
@@ -4204,7 +4257,7 @@ The render below must not guess. A merchant may paste
           )}
 
           <div className="py-2.5 px-3.5 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0 cursor-pointer" onClick={() => { setCheckoutStep('catalog'); setMobileTab('home'); }}>
+            <div className="flex items-center gap-2.5 min-w-0 cursor-pointer" onClick={() => { setQuickViewProduct(null); setCheckoutStep('catalog'); setMobileTab('home'); }}>
               <button
                 className="p-1.5 -ml-1 text-slate-300 hover:text-amber-400 rounded-lg shrink-0 transition"
                 onClick={(e) => { e.stopPropagation(); setIsMobileMenuOpen(!isMobileMenuOpen); }}
@@ -4323,7 +4376,7 @@ The render below must not guess. A merchant may paste
                   type="text"
                   autoFocus
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => { setQuickViewProduct(null); setSearchQuery(e.target.value); }}
                   placeholder={t('sf_search_placeholder')}
                   className="w-full rounded-xl pl-10 pr-8 py-2.5 text-xs bg-slate-950 text-slate-100 border border-slate-700/80 focus:border-amber-400 outline-none shadow-inner font-medium"
                 />
@@ -4343,7 +4396,7 @@ The render below must not guess. A merchant may paste
           {isMobileMenuOpen && (
             <div className="border-t border-slate-800/80 bg-slate-900/95 backdrop-blur-xl shadow-2xl p-3 space-y-1 animate-fade-in-up">
               <button
-                onClick={() => { setCheckoutStep('catalog'); setMobileTab('home'); setIsMobileMenuOpen(false); }}
+                onClick={() => { setQuickViewProduct(null); setCheckoutStep('catalog'); setMobileTab('home'); setIsMobileMenuOpen(false); }}
                 className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-black flex items-center gap-2.5 transition ${mobileTab === 'home' ? 'bg-amber-400/15 text-amber-400 border border-amber-400/30' : 'text-slate-300 hover:bg-slate-800/60'}`}
               >
                 <Home className="w-4 h-4 text-amber-400" /> {t('sf_home')}
@@ -4392,8 +4445,42 @@ The render below must not guess. A merchant may paste
       {/* Main Content Area */}
       <main className="w-full">
 
-        {/* Catalog View */}
-        {checkoutStep === 'catalog' && (
+        {/* Catalog View / Product Details Page */}
+        {checkoutStep === 'catalog' && quickViewProduct ? (
+          <ProductDetailsPage
+            product={quickViewProduct}
+            allProducts={allActiveProducts}
+            lang={isBn ? 'bn' : 'en'}
+            mode="storefront"
+            themeVariant={isLuxuryTheme || isLuxuryBoutiqueTheme ? 'storefront-light' : 'storefront-dark'}
+            storeName={storeDisplayName}
+            storeSlug={effectiveStoreSlug}
+            storeDeliveryFees={{
+              inside: storeInsideFee,
+              sub: effectiveSubFee,
+              outside: storeOutsideFee,
+            }}
+            minOrderQty={minOrderQty}
+            maxOrderQty={maxOrderQty}
+            allowPreOrder={merchantAllowPreOrder}
+            onBack={() => setQuickViewProduct(null)}
+            onAddToCart={(selectedProd, variantLabel, qty) => {
+              handleAddToCart(selectedProd as Product, variantLabel || 'Default', qty, true);
+            }}
+            onBuyNow={(selectedProd, variantLabel, qty) => {
+              if ((cart || []).length > 0) {
+                handleAddToCart(selectedProd as Product, variantLabel || 'Default', qty, false);
+              } else {
+                setSelectedProduct(selectedProd as Product);
+                setSelectedProductVariant(variantLabel || 'Standard');
+                setSelectedProductQuantity(Math.max(1, qty));
+              }
+              setQuickViewProduct(null);
+              setCheckoutStep('checkout');
+            }}
+            onSelectProduct={(rel) => setQuickViewProduct(rel as Product)}
+          />
+        ) : checkoutStep === 'catalog' && (
           <>
             {mobileTab === 'home' && (
             <div className="space-y-6 pb-6">
@@ -6054,7 +6141,10 @@ The render below must not guess. A merchant may paste
                           <CheckoutThumbnail product={item.product} line={item} alt={item.product.title} className="w-10 h-10 object-cover rounded-lg border border-slate-800 shrink-0" width={40} height={40} />
                           <div className="flex-1 min-w-0">
                             <h4 className="font-semibold text-xs text-slate-100 truncate leading-tight">{item.product.title}</h4>
-                            <div className="text-[10px] text-slate-400">Qty: {item.quantity}</div>
+                            <div className="text-[10px] text-slate-400">
+                              Qty: {item.quantity}
+                              {item.variant && item.variant !== 'Default' && item.variant !== 'Standard' ? ` · ${item.variant}` : ''}
+                            </div>
                             {cartVendors.length > 1 && (
                               <div className="text-[9px] font-bold uppercase tracking-wide text-amber-400/80 truncate">
                                 {item.vendorName}
@@ -6069,8 +6159,12 @@ The render below must not guess. A merchant may paste
                         <CheckoutThumbnail product={selectedProduct} alt={selectedProduct.title} className="w-10 h-10 object-cover rounded-lg border border-slate-800 shrink-0" width={40} height={40} />
                         <div className="flex-1 min-w-0">
                           <h4 className="font-semibold text-xs text-slate-100 truncate leading-tight">{selectedProduct.title}</h4>
+                          <div className="text-[10px] text-slate-400">
+                            Qty: {selectedProductQuantity}
+                            {selectedProductVariant && selectedProductVariant !== 'Default' && selectedProductVariant !== 'Standard' ? ` · ${selectedProductVariant}` : ''}
+                          </div>
                         </div>
-                        <div className="text-xs font-black text-amber-400 shrink-0 leading-tight">৳{(selectedProduct.priceBDT ?? 0).toLocaleString()}</div>
+                        <div className="text-xs font-black text-amber-400 shrink-0 leading-tight">৳{((selectedProduct.priceBDT ?? 0) * Math.max(1, selectedProductQuantity)).toLocaleString()}</div>
                       </div>
                     ) : null}
                   </div>
@@ -6774,212 +6868,6 @@ The render below must not guess. A merchant may paste
           </div>
         </div>
       )}
-      {/* Product Quick View Modal */}
-      {quickViewProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 animate-fade-in-up">
-          <div className="w-full max-w-sm rounded-3xl border border-slate-800 bg-slate-900 overflow-hidden shadow-2xl space-y-4 relative">
-            <button
-              onClick={() => setQuickViewProduct(null)}
-              className="absolute top-3 right-3 z-20 p-2 rounded-full bg-slate-950/80 text-slate-300 hover:text-white border border-slate-700 transition cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-
-            {/* ── Image gallery: main image + thumbnails ── */}
-            <div className="relative flex-1 min-h-0 flex flex-col">
-              <div className="relative flex-1 bg-slate-950 overflow-hidden">
-                {(() => {
-                  const allImages = getAllProductImages(quickViewProduct);
-                  const main = allImages[0] || quickViewProduct.image || '';
-                  const current = quickViewCurrentImage || main;
-                  return (
-                    <div className="w-full h-full flex items-center justify-center">
-                      <SafeImage src={current} alt={quickViewProduct.title} className="w-full h-full object-cover" />
-                      <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-transparent to-transparent opacity-80" />
-                      <div className="absolute bottom-3 left-3 right-3 flex justify-between items-end">
-                        <span className="bg-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full shadow-md">
-                          {quickViewProduct.category || 'Luxury'}
-                        </span>
-                        <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-black px-2.5 py-1 rounded-full backdrop-blur-sm">
-                          In Stock ({quickViewProduct.stock ?? 99})
-                        </span>
-                      </div>
-                      {allImages.length > 1 && (
-                        <div className="absolute inset-0 flex flex-col justify-between p-3 pointer-events-none">
-                          <button
-                            onClick={() => {
-                              const idx = allImages.indexOf(current);
-                              const prev = idx <= 0 ? allImages.length - 1 : idx - 1;
-                              setQuickViewCurrentImage(allImages[prev]);
-                            }}
-                            className="pointer-events-auto p-2 rounded-full bg-slate-950/80 text-white hover:bg-slate-800 transition"
-                            aria-label="Previous image"
-                          >
-                            <ChevronLeft className="w-5 h-5" />
-                          </button>
-                          <button
-                            onClick={() => {
-                              const idx = allImages.indexOf(current);
-                              const next = (idx + 1) % allImages.length;
-                              setQuickViewCurrentImage(allImages[next]);
-                            }}
-                            className="pointer-events-auto p-2 rounded-full bg-slate-950/80 text-white hover:bg-slate-800 transition self-end"
-                            aria-label="Next image"
-                          >
-                            <ChevronRight className="w-5 h-5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-                {(() => {
-                  const allImages = getAllProductImages(quickViewProduct);
-                  return allImages.length > 1 ? (
-                    <div className="flex gap-2 overflow-x-auto px-3 py-2 no-scrollbar">
-                      {allImages.map((img, i) => (
-                        <button
-                          key={i}
-                          onClick={() => setQuickViewCurrentImage(img)}
-                          className={`flex-shrink-0 w-12 h-12 rounded-lg border-2 overflow-hidden cursor-pointer ${i === 0 || quickViewCurrentImage === img ? 'border-amber-400' : 'border-transparent hover:border-slate-600'}`}
-                        >
-                          <SafeImage src={img} alt={`Gallery ${i + 1}`} className="w-full h-full object-cover" />
-                        </button>
-                      ))}
-                    </div>
-                  ) : null;
-                })()}
-              </div>
-            </div>
-
-            <div className="p-4 pt-0 space-y-3 overflow-y-auto">
-              <div>
-                <h3 className="text-lg font-black text-white leading-tight">{quickViewProduct.title}</h3>
-                {quickViewProduct.sku && (
-                  <p className="text-xs text-slate-500 mt-0.5">SKU: {quickViewProduct.sku}</p>
-                )}
-                {quickViewProduct.brand && (
-                  <p className="text-xs text-slate-500 mt-0.5">{quickViewProduct.brand}</p>
-                )}
-              </div>
-
-              {/* ── Full description (English + Bengali) ── */}
-              {(() => {
-                const descEn = String(quickViewProduct.descriptionEn || quickViewProduct.description || '').trim();
-                const descBn = String(quickViewProduct.descriptionBn || '').trim();
-                if (!descEn && !descBn) return null;
-                return (
-                  <div className="space-y-2">
-                    <p className="text-xs font-black text-slate-400 uppercase tracking-wider">Description</p>
-                    {descEn && <p className="text-sm text-slate-300 leading-relaxed">{descEn}</p>}
-                    {descBn && <p className="text-sm text-slate-300 leading-relaxed">{descBn}</p>}
-                  </div>
-                );
-              })()}
-
-              {/* ── Features / specifications ── */}
-              {(() => {
-                const fields = Array.isArray(quickViewProduct.customFields) && quickViewProduct.customFields.length
-                  ? quickViewProduct.customFields
-                  : [];
-                const variants = Array.isArray(quickViewProduct.variants) && quickViewProduct.variants.length
-                  ? quickViewProduct.variants
-                  : [];
-                if (!fields.length && !variants.length) return null;
-                return (
-                  <div className="space-y-2">
-                    <p className="text-xs font-black text-slate-400 uppercase tracking-wider">Details</p>
-                    {fields.map((f: any) => (
-                      <div key={f.id || f.fieldName} className="flex justify-between text-sm text-slate-300 border-b border-slate-800 pb-1">
-                        <span>{f.fieldName || f.name || 'Feature'}</span>
-                        <span className="text-slate-200">{f.fieldValue || f.value}</span>
-                      </div>
-                    ))}
-                    {variants.length && (
-                      <div className="text-sm text-slate-300 border-b border-slate-800 pb-1">
-                        <span className="text-slate-400">Variants</span>
-                        <span className="text-slate-200">{variants.map((v: any) => v.name).join(' · ')}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* ── Delivery info ── */}
-              {(() => {
-                const own = resolveProductDeliveryRates(quickViewProduct as any);
-                const inside = own.insideFee;
-                const outside = own.outsideFee;
-                const sub = own.subFee;
-                if (inside === null && outside === null && sub === null) return null;
-                return (
-                  <div className="flex items-start gap-2 p-3 rounded-2xl bg-slate-950 border border-slate-800">
-                    <div className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5">
-                      <Truck className="w-4 h-4" />
-                    </div>
-                    <div className="text-xs text-slate-300 space-y-0.5 leading-relaxed">
-                      {inside !== null && <div>Inside City: ৳{inside.toLocaleString()}</div>}
-                      {outside !== null && <div>Outside City: ৳{outside.toLocaleString()}</div>}
-                      {sub !== null && <div>Sub-Dhaka: ৳{sub.toLocaleString()}</div>}
-                      {(inside === null && outside === null) && sub !== null && <div>Delivery: ৳{sub.toLocaleString()}</div>}
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <div className="flex items-center justify-between p-3 rounded-2xl bg-slate-950 border border-slate-800">
-                <div>
-                  <div className="text-xs text-slate-400">Price</div>
-                  <div className="text-xl font-black text-amber-400">৳{(quickViewProduct.priceBDT ?? 0).toLocaleString()}</div>
-                </div>
-                {(() => {
-                  // Same shared pricing as the cards: shows the line-up price, the
-                  // money saved AND the percentage for an amount-only discount too.
-                  const qv = resolveProductPricing(quickViewProduct as any);
-                  if (!qv.onSale || !qv.compareAt) return null;
-                  return (
-                    <div className="text-right space-y-0.5">
-                      <span className="inline-block bg-rose-600 text-white text-[10px] font-black px-2 py-0.5 rounded">
-                        {discountLabel(qv.discountPercent)}
-                      </span>
-                      <div className="text-[10px] text-slate-500 line-through font-mono">৳{qv.compareAt.toLocaleString()}</div>
-                      <div className="text-[10px] font-black text-emerald-400">
-                        Save ৳{(qv.compareAt - qv.price).toLocaleString()}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  onClick={() => {
-                    handleAddToCart(quickViewProduct);
-                    setQuickViewProduct(null);
-                    setIsCartOpen(true);
-                  }}
-                  className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-slate-100 font-black rounded-xl text-xs transition cursor-pointer border border-slate-700 flex items-center justify-center gap-1.5"
-                >
-                  <ShoppingBag className="w-4 h-4 text-amber-400" />
-                  <span>Add to Cart</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setSelectedProduct(quickViewProduct);
-                    setQuickViewProduct(null);
-                    setCheckoutStep('checkout');
-                  }}
-                  className="w-full py-3 bg-gradient-to-r from-amber-400 via-[var(--primary-accent)] to-emerald-400 text-slate-950 font-black rounded-xl text-xs transition cursor-pointer shadow-lg flex items-center justify-center gap-1.5 hover:scale-[1.02]"
-                >
-                  <Zap className="w-4 h-4 fill-slate-950" />
-                  <span>Buy Now</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Cart Drawer Modal (Slide-Over Panel) */}
       {isCartOpen && (
         <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/80 backdrop-blur-md animate-fade-in-up">
@@ -7021,13 +6909,18 @@ The render below must not guess. A merchant may paste
                         <div className="flex justify-between items-start gap-2">
                           <h4 className="font-bold text-xs text-slate-100 line-clamp-1">{item.product.title}</h4>
                           <button
-                            onClick={() => handleUpdateCartQty(item.product.id, -item.quantity)}
+                            onClick={() => handleUpdateCartQty(item.product.id, -item.quantity, item.vendorId, item.variant)}
                             className="text-slate-500 hover:text-rose-400 transition cursor-pointer shrink-0"
                             title="Remove item"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
+                        {item.variant && item.variant !== 'Default' && item.variant !== 'Standard' && (
+                          <div className="text-[10px] font-bold text-amber-300/90 mt-0.5">
+                            {item.variant}
+                          </div>
+                        )}
                         <div className="text-sm font-black text-amber-400 mt-1">
                           ৳{((item.product.priceBDT ?? 0) * item.quantity).toLocaleString()}
                         </div>
@@ -7037,14 +6930,14 @@ The render below must not guess. A merchant may paste
                         <span className="text-[10px] text-slate-400 font-mono">৳{(item.product.priceBDT ?? 0).toLocaleString()} each</span>
                         <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl px-2 py-1">
                           <button
-                            onClick={() => handleUpdateCartQty(item.product.id, -1)}
+                            onClick={() => handleUpdateCartQty(item.product.id, -1, item.vendorId, item.variant)}
                             className="font-black px-1 text-slate-400 hover:text-amber-400 transition cursor-pointer"
                           >
                             <Minus className="w-3 h-3" />
                           </button>
                           <span className="text-xs font-black text-slate-100 min-w-[16px] text-center">{item.quantity}</span>
                           <button
-                            onClick={() => handleUpdateCartQty(item.product.id, 1)}
+                            onClick={() => handleUpdateCartQty(item.product.id, 1, item.vendorId, item.variant)}
                             className="font-black px-1 text-slate-400 hover:text-amber-400 transition cursor-pointer"
                           >
                             <Plus className="w-3 h-3" />

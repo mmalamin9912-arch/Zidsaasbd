@@ -76,6 +76,11 @@ export interface LuxuryBoutiqueProps {
   /** Real catalogue data (optional; curated fallbacks render when omitted). */
   products?: any[];
   categories?: any[];
+  /** Optional interactive storefront callbacks. */
+  onProductClick?: (product: any) => void;
+  onQuickAdd?: (product: any) => void;
+  cartCount?: number;
+  onOpenCart?: () => void;
 }
 
 export const LuxuryBoutique: React.FC<LuxuryBoutiqueProps> = ({
@@ -84,6 +89,10 @@ export const LuxuryBoutique: React.FC<LuxuryBoutiqueProps> = ({
   logoUrl,
   products,
   categories,
+  onProductClick,
+  onQuickAdd,
+  cartCount = 0,
+  onOpenCart,
 }) => {
   const [searchOpen, setSearchOpen] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState('');
@@ -144,8 +153,13 @@ export const LuxuryBoutique: React.FC<LuxuryBoutiqueProps> = ({
             <button onClick={() => setSearchOpen((v) => !v)} className="p-2 text-slate-900 hover:bg-slate-50 rounded-full" aria-label="Search">
               <Search className="w-5 h-5" />
             </button>
-            <button className="relative p-2 text-slate-900 hover:bg-slate-50 rounded-full" aria-label="Cart">
+            <button onClick={() => onOpenCart?.()} className="relative p-2 text-slate-900 hover:bg-slate-50 rounded-full cursor-pointer" aria-label="Cart">
               <ShoppingCart className="w-5 h-5" />
+              {cartCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-slate-900 px-1 text-[9px] font-black text-white">
+                  {cartCount}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -242,7 +256,11 @@ export const LuxuryBoutique: React.FC<LuxuryBoutiqueProps> = ({
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
               {filteredProducts.map((prod: any, i: number) => (
-                <div key={safeStr(prod?.id, `lux-prod-${i}`)} className="group cursor-pointer">
+                <div
+                  key={safeStr(prod?.id, `lux-prod-${i}`)}
+                  onClick={() => onProductClick?.(prod)}
+                  className="group cursor-pointer"
+                >
                   <div className="relative aspect-[3/4] bg-slate-100 overflow-hidden rounded-xl mb-2.5">
                     {productImage(prod) ? (
                       <SafeImage src={productImage(prod)} alt={productTitle(prod)} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
@@ -257,7 +275,15 @@ export const LuxuryBoutique: React.FC<LuxuryBoutiqueProps> = ({
                       <span className="absolute top-1.5 left-1.5 z-10 text-[10px] font-black uppercase tracking-wider text-white bg-slate-500 px-1.5 py-0.5 rounded">Sold Out</span>
                     ) : null}
                     <div className="absolute inset-x-0 bottom-0 p-2 opacity-0 group-hover:opacity-100 transition-opacity bg-gradient-to-t from-black/60 to-transparent">
-                      <button className="w-full bg-white text-slate-950 font-black text-xs py-2.5 uppercase tracking-widest hover:bg-slate-100 transition cursor-pointer">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (onQuickAdd) onQuickAdd(prod);
+                          else onProductClick?.(prod);
+                        }}
+                        className="w-full bg-white text-slate-950 font-black text-xs py-2.5 uppercase tracking-widest hover:bg-slate-100 transition cursor-pointer"
+                      >
                         Quick Add
                       </button>
                     </div>

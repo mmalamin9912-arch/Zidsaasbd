@@ -1372,8 +1372,9 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                       </div>
                       {vendor.lines.map((line) => {
                         const p = line.product as any;
+                        const lineVariant = String(p.variant || '').trim();
                         return (
-                          <div key={`${vendor.vendorId}-${p.id}`} className="mb-2 flex gap-2.5 last:mb-0">
+                          <div key={`${vendor.vendorId}-${p.id}-${lineVariant || 'std'}`} className="mb-2 flex gap-2.5 last:mb-0">
                           <CheckoutThumbnail
                             product={p}
                             line={line}
@@ -1389,6 +1390,11 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                               <div className="line-clamp-2 text-[11.5px] font-semibold leading-snug text-slate-800">
                                 {p.title || p.name || 'Item'}
                               </div>
+                              {lineVariant && lineVariant !== 'Default' && lineVariant !== 'Standard' && (
+                                <div className="mt-0.5 text-[10px] font-bold text-[#3b2fd6]">
+                                  {lineVariant}
+                                </div>
+                              )}
                               <div className="text-[10.5px] text-slate-500">
                                 ×{line.quantity} · {bdt(Number(p.priceBDT) * line.quantity)}
                               </div>

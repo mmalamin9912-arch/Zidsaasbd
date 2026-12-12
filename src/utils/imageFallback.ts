@@ -454,6 +454,12 @@ export function getAllProductImages(source: unknown): string[] {
     if (typeof value === 'string') {
       const trimmed = value.trim();
       if (!trimmed || trimmed === '#') return;
+      if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+        try {
+          add(JSON.parse(trimmed));
+          return;
+        } catch { /* fall through to treat as URL string */ }
+      }
       const url = toRenderableImageUrl(trimmed);
       if (url && !seen.has(url)) {
         seen.add(url);
@@ -497,6 +503,17 @@ export function getAllProductImages(source: unknown): string[] {
     // Array image keys (gallery / additional images).
     for (const key of ['images', 'gallery', 'photos', 'additionalImages', 'additional_images']) {
       add(item[key]);
+    }
+    // Color-mapped and variant-specific images uploaded by the merchant.
+    for (const colorMap of [item.colorImages, item.color_images]) {
+      if (colorMap && typeof colorMap === 'object' && !Array.isArray(colorMap)) {
+        Object.values(colorMap).forEach(add);
+      }
+    }
+    if (Array.isArray(item.variants)) {
+      item.variants.forEach((v: any) => {
+        if (v && typeof v === 'object') add(v.image || v.imageUrl || v.image_url);
+      });
     }
     // Nested product / order-line wrappers.
     add(item.product);

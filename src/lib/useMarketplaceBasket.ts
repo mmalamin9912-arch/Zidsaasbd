@@ -181,6 +181,7 @@ export function useMarketplaceBasket() {
     const next = addMarketplaceBasketLine(readPersistedBasket(), {
       productId: String(product.id),
       vendorId: product.vendor_id || (product as any).vendorId || '',
+      variant: (product as any).variant || '',
       quantity,
       product,
     });
@@ -188,13 +189,15 @@ export function useMarketplaceBasket() {
     commit(next);
   }, [commit]);
 
-  const setQuantity = useCallback((productId: string, vendorId: string, quantity: number) => {
+  const setQuantity = useCallback((productId: string, vendorId: string, quantity: number, variant?: string) => {
     // `0` removes the line — that is what the drawer's minus button means at 1.
     const wanted = Math.max(0, Math.floor(Number(quantity) || 0));
+    const normVar = variant !== undefined ? String(variant).trim().toLowerCase() : undefined;
     const next = readPersistedBasket()
       .map((line) => (String(line.product.id) === String(productId) &&
         (String(line.product.vendor_id || line.product.vendor_slug || '') === String(vendorId || '') ||
-         !vendorId)
+         !vendorId) &&
+        (normVar === undefined || String((line.product as any)?.variant || '').trim().toLowerCase() === normVar)
         ? { ...line, quantity: wanted }
         : line))
       .filter((line) => line.quantity > 0);
@@ -202,8 +205,8 @@ export function useMarketplaceBasket() {
     commit(next);
   }, [commit]);
 
-  const remove = useCallback((productId: string, vendorId: string) => {
-    const next = removeMarketplaceBasketLine(readPersistedBasket(), { productId, vendorId });
+  const remove = useCallback((productId: string, vendorId: string, variant?: string) => {
+    const next = removeMarketplaceBasketLine(readPersistedBasket(), { productId, vendorId, variant });
     persistMarketplaceBasket(next);
     commit(next);
   }, [commit]);

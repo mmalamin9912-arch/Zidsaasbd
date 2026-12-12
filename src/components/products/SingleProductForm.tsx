@@ -784,10 +784,19 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
   const [customizationFields, setCustomizationFields] = useState<CustomizationField[]>([]);
 
   // Custom Fields State
-  const [customFields, setCustomFields] = useState<CustomFieldItem[]>([
-    { id: 'cf-1', name: 'Fabric Material', value: '100% Pure Jamdani Cotton' },
-    { id: 'cf-2', name: 'Origin Region', value: 'Narayanganj, Bangladesh' }
-  ]);
+  const [customFields, setCustomFields] = useState<CustomFieldItem[]>(() => {
+    const raw = (initialData as any)?.customFields ?? (initialData as any)?.custom_fields;
+    if (Array.isArray(raw) && raw.length > 0) {
+      return raw
+        .map((cf: any, i: number) => ({
+          id: String(cf?.id || `cf-${i}`),
+          name: String(cf?.name ?? cf?.fieldName ?? '').trim(),
+          value: String(cf?.value ?? cf?.fieldValue ?? '').trim(),
+        }))
+        .filter((cf) => cf.name || cf.value);
+    }
+    return [];
+  });
   const [newCfName, setNewCfName] = useState('');
   const [newCfValue, setNewCfValue] = useState('');
 
@@ -1154,6 +1163,15 @@ export const SingleProductForm: React.FC<SingleProductFormProps> = ({
             ...buildDeliveryFeeFields(validRates),
           }),
       colorImages,
+      customFields: customFields
+        .filter((cf) => cf.name.trim() || cf.value.trim())
+        .map((cf) => ({
+          id: cf.id,
+          fieldName: cf.name.trim(),
+          fieldValue: cf.value.trim(),
+          name: cf.name.trim(),
+          value: cf.value.trim(),
+        })),
       selectedFilter,
     };
 

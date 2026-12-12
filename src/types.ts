@@ -197,6 +197,11 @@ export interface Product {
   subDhakaFee?: number;
   /** When true the product inherits the store's configured delivery rates instead of its own per-product fees. */
   useStoreDeliverySettings?: boolean;
+  /** Optional rating & review count when hydrated from the database. */
+  rating?: number;
+  review_count?: number;
+  /** Selected variant label when persisted inside a cart/basket line. */
+  variant?: string;
   selectedFilter?: string;
 }
 

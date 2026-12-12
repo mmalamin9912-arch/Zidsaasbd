@@ -62,8 +62,8 @@ export function mapApiProduct(raw: any): any {
     stock: Number(raw.stock ?? 0),
     status: raw.status || 'Active',
     image:
-      (Array.isArray(raw.images) ? String(raw.images.find((x: unknown) => typeof x === 'string' && String(x).trim()) || '').trim() : '') ||
       String(raw.image || '').trim() ||
+      (Array.isArray(raw.images) ? String(raw.images.find((x: unknown) => typeof x === 'string' && String(x).trim()) || '').trim() : '') ||
       String(raw.thumbnail || raw.thumbnailUrl || raw.thumbnail_url || '').trim() ||
       String(raw.imageUrl || raw.image_url || '').trim() ||
       '',
@@ -72,12 +72,19 @@ export function mapApiProduct(raw: any): any {
     imageUrl: raw.imageUrl || raw.image_url || '',
     image_url: raw.image_url || raw.imageUrl || '',
     additionalImages: raw.additionalImages || raw.additional_images || [],
+    colorImages: raw.colorImages || raw.color_images || undefined,
     merchantId,
     merchant_id: raw.merchant_id || merchantId,
     storeSlug,
     store_slug: raw.store_slug || storeSlug,
     slug: raw.slug || toCatalogSlug(title, 'product'),
-    descriptionEn: raw.descriptionEn || raw.description || raw.description_en || '',
+    descriptionEn: raw.descriptionEn || raw.description_en || raw.description || '',
+    descriptionBn: raw.descriptionBn || raw.description_bn || '',
+    descriptionAr: raw.descriptionAr || raw.description_ar || '',
+    brand: raw.brand || '',
+    weightKg: raw.weightKg != null ? Number(raw.weightKg) : (raw.weight_kg != null ? Number(raw.weight_kg) : undefined),
+    customFields: Array.isArray(raw.customFields) ? raw.customFields : (Array.isArray(raw.custom_fields) ? raw.custom_fields : []),
+    variants: Array.isArray(raw.variants) ? raw.variants : [],
     variantsCount: Number(raw.variantsCount ?? raw.variants_count ?? (Array.isArray(raw.variants) ? raw.variants.length : 1)),
     salesCount: Number(raw.salesCount ?? raw.sales_count ?? 0),
     // Per-product delivery charges, carried through for the storefront and
@@ -176,8 +183,8 @@ export function buildProductDbPayload(product: any, merchant?: { id?: string; st
       ? String(value.find((x) => typeof x === 'string' && String(x).trim()) || '').trim()
       : '';
   const image = String(
-    firstArrayImage(product.images) ||
     product.image ||
+    firstArrayImage(product.images) ||
     product.thumbnail ||
     product.thumbnailUrl ||
     product.thumbnail_url ||
@@ -185,6 +192,15 @@ export function buildProductDbPayload(product: any, merchant?: { id?: string; st
     product.image_url ||
     ''
   ).trim();
+  const extraImages = Array.isArray(product.additionalImages)
+    ? product.additionalImages.filter((x: unknown) => typeof x === 'string' && String(x).trim())
+    : Array.isArray(product.additional_images)
+    ? product.additional_images.filter((x: unknown) => typeof x === 'string' && String(x).trim())
+    : [];
+  const existingImages = Array.isArray(product.images)
+    ? product.images.filter((x: unknown) => typeof x === 'string' && String(x).trim())
+    : [];
+  const mergedImages = Array.from(new Set([image, ...existingImages, ...extraImages].filter(Boolean)));
   const storeId = product.storeId || product.store_id || merchant?.id || merchant?.storeId || '';
   const storeCode = product.storeCode || product.store_code || merchant?.storeCode || merchant?.store_code || '';
 
@@ -223,14 +239,17 @@ export function buildProductDbPayload(product: any, merchant?: { id?: string; st
     stock,
     stock_quantity: stock,
     image,
-    images: Array.isArray(product.images) && product.images.length > 0 ? product.images : (image ? [image] : []),
+    images: mergedImages,
     thumbnail: product.thumbnail || product.thumbnailUrl || product.thumbnail_url || image,
     imageUrl: product.imageUrl || image,
     image_url: image,
-    additionalImages: product.additionalImages || product.additional_images || [],
-    description: product.description || product.descriptionEn || '',
-    descriptionEn: product.descriptionEn || product.description_en || '',
+    additionalImages: extraImages,
+    additional_images: extraImages,
+    description: product.descriptionEn || product.description_en || product.description || '',
+    descriptionEn: product.descriptionEn || product.description_en || product.description || '',
+    description_en: product.descriptionEn || product.description_en || product.description || '',
     descriptionBn: product.descriptionBn || product.description_bn || '',
+    description_bn: product.descriptionBn || product.description_bn || '',
     descriptionAr: product.descriptionAr || product.description_ar || '',
     brand: product.brand || '',
     taxRatePercent: product.taxRatePercent || 0,

@@ -30,8 +30,7 @@ import {
   Sun, Moon,
 } from 'lucide-react';
 import SafeImage from './SafeImage';
-import { getAllProductImages } from '../utils/imageFallback';
-import { resolveProductDeliveryRates } from '../utils/deliveryCharges';
+import ProductDetailsPage from './ProductDetailsPage';
 import MarketplaceSeoFooter from './MarketplaceSeoFooter';
 import SmartSupportPanel, { type SupportIssue } from './SmartSupportPanel';
 import { useToast } from './ToastProvider';
@@ -1617,15 +1616,21 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
   const searchRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Lock body scroll while a mobile overlay is open, so the page behind a
-  // drawer/bottom sheet cannot scroll away from the user's thumb.
+  // Lock body scroll while a mobile drawer/bottom sheet is open, so the page
+  // behind it cannot scroll away from the user's thumb.
   useEffect(() => {
-    const anyOpen = showMenu || showBasket || showWishlist || showFilterSheet || Boolean(activeProduct);
+    const anyOpen = showMenu || showBasket || showWishlist || showFilterSheet;
     if (!anyOpen) return;
     const previous = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => { document.body.style.overflow = previous; };
-  }, [showMenu, showBasket, showWishlist, showFilterSheet, activeProduct]);
+  }, [showMenu, showBasket, showWishlist, showFilterSheet]);
+
+  useEffect(() => {
+    if (activeProduct && typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [activeProduct]);
 
   // The document body is dark (#0f172a) for the merchant dashboard, so the
   // marketplace's light surface must own the whole viewport — otherwise the
@@ -1654,6 +1659,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
   }, [THEME.bg]);
 
   const setFilter = useCallback((patch: Partial<MarketplaceFilters>) => {
+    setActiveProduct(null);
     setFilters((prev) => ({ ...prev, ...patch, page: 1 }));
   }, []);
 
@@ -2072,10 +2078,14 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
     [allProducts, dealsOnly],
   );
 
-  const handleAdd = (product: MarketplaceProduct) => {
-    basket.add(product, 1);
+  const handleAdd = (product: MarketplaceProduct, quantity = 1) => {
+    const qty = Math.max(1, Math.floor(Number(quantity) || 1));
+    basket.add(product, qty);
+    const variantLabel = (product as any).variant && (product as any).variant !== 'Default'
+      ? ` (${(product as any).variant})`
+      : '';
     toast.success(marketplaceCopy('added_to_basket', language), {
-      description: `${productTitle(product, language)} — ${product.vendor_name}`,
+      description: `${productTitle(product, language)}${variantLabel}${qty > 1 ? ` ×${qty}` : ''} — ${product.vendor_name}`,
     });
   };
 
@@ -2823,7 +2833,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
           <div className="ml-2 hidden shrink-0 items-center gap-1.5 border-l pl-3 lg:flex" style={{ borderColor: THEME.line }}>
             <button
               type="button"
-              onClick={() => setDealsOnly((v) => !v)}
+              onClick={() => { setActiveProduct(null); setDealsOnly((v) => !v); }}
               aria-pressed={dealsOnly}
               className="flex items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-[11.5px] font-bold transition hover:brightness-105"
               style={dealsOnly
@@ -2885,6 +2895,44 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
           313px columns. `w-full` pins it to the container and `min-w-0` lets
           it shrink. */}
       <main className={`mx-auto w-full min-w-0 max-w-[1400px] px-3 py-3 sm:px-5 sm:py-4 lg:px-6 lg:py-6 ${basket.itemCount > 0 ? 'pb-28' : 'pb-8'} lg:pb-10`}>
+        {activeProduct ? (
+          <ProductDetailsPage
+            product={activeProduct}
+            allProducts={[...allProducts, ...featuredList, ...dealsList]}
+            lang={language}
+            mode="marketplace"
+            themeVariant="marketplace"
+            theme={THEME}
+            storeName={activeProduct.vendor_name}
+            storeSlug={activeProduct.vendor_slug}
+            storeDeliveryFees={(activeProduct as any).vendor_delivery_fees || null}
+            isWishlisted={wishlist.has(String(activeProduct.id), (activeProduct as any).vendor_id)}
+            onToggleWishlist={handleToggleWishlist}
+            onBack={() => setActiveProduct(null)}
+            onAddToCart={(selectedProd, _variantLabel, qty) => {
+              handleAdd(selectedProd as MarketplaceProduct, qty);
+            }}
+            onBuyNow={(selectedProd, _variantLabel, qty) => {
+              handleAdd(selectedProd as MarketplaceProduct, qty);
+              setActiveProduct(null);
+              goToMarketplaceCheckout();
+            }}
+            onSelectProduct={(rel) => setActiveProduct(rel as MarketplaceProduct)}
+            onVisitVendor={(slug) => {
+              setActiveProduct(null);
+              onVisitVendor(slug);
+            }}
+            renderReviews={
+              <ReviewSection
+                key={`rev-${activeProduct.id}`}
+                product={activeProduct}
+                lang={language}
+                shopper={shopper}
+              />
+            }
+          />
+        ) : (
+          <>
         {/* ═════════ HERO CAROUSEL ═════════ */}
         <HeroCarousel slides={slides} onCta={handleHeroCta} lang={language} />
 
@@ -3512,6 +3560,8 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
             )}
           </section>
         </div>
+          </>
+        )}
 
         {/* ═════════ SEO + POPULAR SEARCHES FOOTER ═════════
             Sits at the very bottom of the page (after the results grid) so it
@@ -3735,8 +3785,9 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
                           .filter((line) => String(line.product.vendor_id || line.product.vendor_slug || 'unknown') === vendor.vendorId)
                           .map((line) => {
                             const p = line.product as any;
+                            const lineVariant = String(p.variant || '').trim();
                             return (
-                              <div key={`${vendor.vendorId}-${line.product.id}`} className="flex gap-2.5 p-2.5">
+                              <div key={`${vendor.vendorId}-${line.product.id}-${lineVariant || 'default'}`} className="flex gap-2.5 p-2.5">
                                 <SafeImage
                                   src={p.image || p.image_url || p.imageUrl || p.thumbnail}
                                   alt={productTitle(line.product, language)}
@@ -3746,6 +3797,11 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
                                   <div className="line-clamp-2 text-[11.5px] font-semibold leading-snug" style={{ color: THEME.ink }}>
                                     {productTitle(line.product, language)}
                                   </div>
+                                  {lineVariant && lineVariant !== 'Default' && lineVariant !== 'Standard' && (
+                                    <div className="mt-0.5 text-[10px] font-bold" style={{ color: THEME.brand }}>
+                                      {lineVariant}
+                                    </div>
+                                  )}
                                   <div className="mt-1 flex items-center justify-between">
                                     <span className="text-[12px] font-black" style={{ color: THEME.ink }}>
                                       {bdt(Number(line.product.priceBDT || 0) * line.quantity)}
@@ -3753,7 +3809,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
                                     <div className="flex items-center gap-1">
                                       <button
                                         type="button"
-                                        onClick={() => basket.setQuantity(String(line.product.id), vendor.vendorId, line.quantity - 1)}
+                                        onClick={() => basket.setQuantity(String(line.product.id), vendor.vendorId, line.quantity - 1, lineVariant || undefined)}
                                         className="mm-hover rounded border p-0.5"
                                         aria-label="Decrease quantity"
                                         style={{ borderColor: THEME.line, color: THEME.inkMuted }}
@@ -3763,7 +3819,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
                                       <span className="w-6 text-center text-[11px] font-bold" style={{ color: THEME.ink }}>{line.quantity}</span>
                                       <button
                                         type="button"
-                                        onClick={() => basket.setQuantity(String(line.product.id), vendor.vendorId, line.quantity + 1)}
+                                        onClick={() => basket.setQuantity(String(line.product.id), vendor.vendorId, line.quantity + 1, lineVariant || undefined)}
                                         className="mm-hover rounded border p-0.5"
                                         aria-label="Increase quantity"
                                         style={{ borderColor: THEME.line, color: THEME.inkMuted }}
@@ -4216,41 +4272,6 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
         </div>
       )}
 
-      {/* ═════════ QUICK-VIEW MODAL ═════════ */}
-      {activeProduct && (
-        <QuickView
-          lang={language}
-          product={activeProduct}
-          onClose={() => setActiveProduct(null)}
-          /* Add to the central basket, then dismiss the overlay in ONE place.
-             `handleAdd` only mutates the basket (no navigation), so the shopper
-             stays exactly where they were in the grid. */
-          onAdd={(p) => { handleAdd(p); setActiveProduct(null); }}
-          /* BUY NOW: one line in the shared basket, then straight to checkout.
-             `basket.add` writes `zid_marketplace_cart` SYNCHRONOUSLY (see
-             `writeBasket` in lib/useMarketplaceBasket.ts), so the checkout page
-             reads the line on mount — the same handoff the drawer's Checkout
-             button uses (see `onCheckout` in App.tsx).
-
-             This button used to call `onVisitVendor(slug)`, which is what sent
-             the shopper to `/store/<vendorSlug>` instead of buying anything.
-             It MUST NEVER navigate to a storefront: every path from here goes
-             to `/marketplace/checkout`. */
-          onBuyNow={(p) => {
-            handleAdd(p);
-            setActiveProduct(null);
-            /* ONE call: persist the line, then route to `/marketplace/checkout`.
-               `goToMarketplaceCheckout` prefers the app router (no reload, the
-               mounted CartProvider keeps its lines) and falls back to a browser
-               navigation when the parent did not pass `onCheckout`. */
-            goToMarketplaceCheckout();
-          }}
-          onVisitVendor={(slug) => { setActiveProduct(null); onVisitVendor(slug); }}
-          theme={THEME}
-          shopper={shopper}
-        />
-      )}
-
       {/* Keyframes used by the drawers and sheets (scoped inline) */}
       <style>{`
         @keyframes mmSlideIn {
@@ -4629,283 +4650,3 @@ function ReviewSection({
     </section>
   );
 }
-
-/** Compact product detail overlay — comparison review without leaving the grid. */
-const QuickView: React.FC<{
-  product: MarketplaceProduct;
-  onClose: () => void;
-  onAdd: (product: MarketplaceProduct) => void;
-  /**
-   * "Buy from store" — add this product to the basket and go straight to the
-   * unified checkout.
-   *
-   * It used to call `onVisitVendor(slug)`, which sent the shopper to that ONE
-   * merchant's storefront and made them find the product and buy it again
-   * there — abandoning everything else already in the basket. Buying now means
-   * the same thing it means on a product card: a line in the shared basket.
-   */
-  onBuyNow: (product: MarketplaceProduct) => void;
-  /**
-   * "Visit store" — open the selling vendor's own storefront. This is a
-   * browsing action, not a purchase, and is the ONLY navigation left in the
-   * modal now that "Buy from store" goes straight to checkout.
-   */
-  onVisitVendor: (slug: string) => void;
-  lang?: 'en' | 'bn';
-  /** Runtime palette — light or dark. */
-  theme?: ThemeTokens;
-  /** Current shopper session (name/phone/email) — enables the review form. */
-  shopper?: { name: string; phone: string; email: string } | null;
-}> = ({ product, onClose, onAdd, onBuyNow, onVisitVendor, lang: qvLang, theme, shopper }) => {
-  const THEME = theme || LIGHT_THEME;
-  const lang: 'en' | 'bn' = qvLang === 'bn' ? 'bn' : 'en';
-  const p = product as any;
-  const image = p.image || p.image_url || p.imageUrl;
-  const title = productTitle(p, lang);
-  const t = (key: string, vars?: Record<string, string | number>) => marketplaceCopy(key, lang, vars);
-  const tags: string[] = Array.isArray(p.category_tags) && p.category_tags.length ? p.category_tags : [p.category].filter(Boolean);
-
-  return (
-    // Mobile: bottom sheet anchored to the bottom edge (natural thumb reach) and
-    // scrollable. Desktop: a centred two-column dialog.
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-label={title}>
-      <div className="absolute inset-0 backdrop-blur-[2px]" style={{ backgroundColor: THEME.overlay }} onClick={onClose} />
-      <div
-        className="relative grid max-h-[90vh] w-full overflow-y-auto overscroll-contain rounded-t-2xl shadow-2xl sm:max-h-[92vh] sm:max-w-3xl sm:rounded-2xl md:grid-cols-2"
-        style={{ animation: 'mmSheetUp .24s cubic-bezier(.2,.8,.2,1)', backgroundColor: THEME.surface }}
-      >
-        <button
-          type="button"
-          onClick={onClose}
-          className="absolute right-2 top-2 z-10 flex h-11 w-11 items-center justify-center rounded-full shadow active:opacity-70 sm:right-3 sm:top-3 sm:h-9 sm:w-9"
-          style={{ backgroundColor: THEME.surface, color: THEME.inkMuted }}
-          aria-label="Close"
-        >
-          <X className="h-5 w-5 sm:h-4 sm:w-4" />
-        </button>
-        <div className="relative aspect-[4/3] sm:aspect-square" style={{ backgroundColor: THEME.well }}>
-          {(() => {
-            const allImages = getAllProductImages(product);
-            const main = allImages[0] || image || '';
-            return (
-              <div className="h-full w-full flex items-center justify-center overflow-hidden">
-                <SafeImage src={main} alt={title} className="h-full w-full object-cover" />
-                {allImages.length > 1 && (
-                  <div className="absolute bottom-2 left-2 flex gap-1">
-                    {allImages.slice(0, 4).map((img, i) => (
-                      <SafeImage
-                        key={i}
-                        src={img}
-                        alt={`Gallery ${i + 1}`}
-                        className="w-8 h-8 rounded object-cover border border-white/30 bg-slate-900"
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-        </div>
-        <div className="flex flex-col p-4 pb-[max(16px,env(safe-area-inset-bottom))] sm:p-5">
-          <div className="flex flex-wrap gap-1">
-            {tags.slice(0, 3).map((tag) => (
-              <span key={tag} className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide" style={{ backgroundColor: THEME.brandTint, color: THEME.brand }}>
-                {tag}
-              </span>
-            ))}
-          </div>
-          <h2 className="mt-2 text-lg font-black leading-tight" style={{ color: THEME.ink }}>{title}</h2>
-          <div className="mt-1.5">
-            <RatingStars rating={Number(p.rating || 0)} count={Number(p.review_count || 0)} />
-          </div>
-
-          <ReviewSection product={product} lang={lang} shopper={shopper} />
-
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="text-2xl font-black" style={{ color: THEME.ink }}>{bdt(Number(product.priceBDT || 0))}</span>
-            {(() => {
-              // Shared helper, so an amount-only discount also shows its
-              // original price and a clean `10% OFF` badge here.
-              const detailPricing = resolveProductPricing(product as any);
-              if (!detailPricing.onSale || !detailPricing.compareAt) return null;
-              return (
-                <>
-                  <span className="text-sm line-through" style={{ color: THEME.inkSubtle }}>{bdt(detailPricing.compareAt)}</span>
-                  <span className="rounded px-1.5 py-0.5 text-[11px] font-black text-white" style={{ backgroundColor: THEME.danger }}>
-                    {discountLabel(detailPricing.discountPercent)}
-                  </span>
-                </>
-              );
-            })()}
-          </div>
-
-          {(() => {
-            const descEn = String(p.descriptionEn || p.description_en || p.description || '').trim();
-            const descBn = String(p.descriptionBn || p.description_bn || '').trim();
-            if (!descEn && !descBn) return null;
-            return (
-              <div className="mt-3 space-y-1.5">
-                <p className="text-[10px] font-black uppercase tracking-wide text-slate-500" style={{ color: THEME.inkSubtle }}>
-                  Description
-                </p>
-                {descEn && (
-                  <p className="text-[12px] leading-relaxed" style={{ color: THEME.inkMuted }}>
-                    {descEn}
-                  </p>
-                )}
-                {descBn && (
-                  <p className="text-[12px] leading-relaxed" style={{ color: THEME.inkMuted }}>
-                    {descBn}
-                  </p>
-                )}
-              </div>
-            );
-          })()}
-
-          {/* ── Features / specifications ── */}
-          {(() => {
-            const fields = Array.isArray(p.customFields) && p.customFields.length ? p.customFields : [];
-            const variants = Array.isArray(p.variants) && p.variants.length ? p.variants : [];
-            if (!fields.length && !variants.length) return null;
-            return (
-              <div className="mt-3 space-y-1.5">
-                <p className="text-[10px] font-black uppercase tracking-wide text-slate-500" style={{ color: THEME.inkSubtle }}>
-                  Details
-                </p>
-                {fields.map((f: any) => (
-                  <div key={f.id || f.fieldName} className="flex justify-between text-[11px] leading-relaxed" style={{ color: THEME.inkMuted }}>
-                    <span className="font-semibold">{f.fieldName || f.name || 'Feature'}</span>
-                    <span>{f.fieldValue || f.value}</span>
-                  </div>
-                ))}
-                {variants.length && (
-                  <div className="flex justify-between text-[11px] leading-relaxed" style={{ color: THEME.inkMuted }}>
-                    <span className="font-semibold">Variants</span>
-                    <span>{variants.map((v: any) => v.name).join(' · ')}</span>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-
-          {/* ── Delivery info ── */}
-          {(() => {
-            const own = resolveProductDeliveryRates(product as any);
-            const inside = own.insideFee;
-            const outside = own.outsideFee;
-            const sub = own.subFee;
-            if (inside === null && outside === null && sub === null) return null;
-            return (
-              <div className="mt-3 flex items-start gap-2 px-3 py-2 rounded-xl border" style={{ borderColor: THEME.line, backgroundColor: THEME.well }}>
-                <div className="w-4 h-4 shrink-0 mt-0.5" style={{ color: THEME.success }}>
-                  <Truck className="w-4 h-4" />
-                </div>
-                <div className="text-[11px] leading-relaxed" style={{ color: THEME.inkMuted }}>
-                  {inside !== null && <div>Inside City: {bdt(inside)}</div>}
-                  {outside !== null && <div>Outside City: {bdt(outside)}</div>}
-                  {sub !== null && <div>Sub-Dhaka: {bdt(sub)}</div>}
-                  {(inside === null && outside === null) && sub !== null && <div>Delivery: {bdt(sub)}</div>}
-                </div>
-              </div>
-            );
-          })()}
-
-          <div className="mt-4 rounded-xl border p-3" style={{ borderColor: THEME.line }}>
-            <div className="text-[10px] font-black uppercase tracking-wide" style={{ color: THEME.inkSubtle }}>Sold by</div>
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <Store className="h-4 w-4 shrink-0" style={{ color: THEME.brand }} />
-                <span className="truncate text-[13px] font-black" style={{ color: THEME.ink }}>{product.vendor_name}</span>
-                {p.vendor_verified && <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
-              </span>
-              <button
-                type="button"
-                onClick={() => product.vendor_slug && onVisitVendor(product.vendor_slug)}
-                className="shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-bold"
-                style={{ borderColor: THEME.brand, color: THEME.brand }}
-              >
-                Visit store
-              </button>
-            </div>
-          </div>
-
-          {/*
-            STOCK FEEDBACK.
-
-            The button is disabled for a genuinely sold-out product, but a greyed
-            control with no explanation reads as a BROKEN button — a shopper
-            clicks it, nothing happens, and they conclude the page is stuck.
-            The status line below states the reason and the available quantity.
-          */}
-          {(() => {
-            const status = String(p.stock_status || 'in_stock');
-            const qty = Number(p.stock_quantity || 0);
-            const soldOut = status === 'out_of_stock' || (!status && qty <= 0);
-            return (
-              <div className="mt-3 flex items-center gap-1.5 text-[11.5px] font-semibold">
-                {soldOut ? (
-                  <span style={{ color: THEME.danger }}>
-                    {marketplaceCopy('sold_out', lang)} — {marketplaceCopy('out_of_stock_hint', lang)}
-                  </span>
-                ) : status === 'low_stock' ? (
-                  <span style={{ color: THEME.warningFg }}>
-                    {marketplaceCopy('only_left', lang, { n: qty })}
-                  </span>
-                ) : (
-                  <span style={{ color: THEME.success }}>
-                    {marketplaceCopy('in_stock', lang)}
-                  </span>
-                )}
-              </div>
-            );
-          })()}
-
-          <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-            <button
-              type="button"
-              onClick={(e) => {
-                // Add to the CENTRAL basket, then close the modal.
-                //
-                // `onAdd` is the only handler that runs here. It used to be
-                // followed by `onClose()`, but the parent's `onAdd` handler
-                // ALREADY closes the modal — so the second call unmounted a
-                // dialog that was already gone. The visible symptom was a modal
-                // that lingered, or an "Add to basket" click that appeared to
-                // do nothing at all.
-                //
-                // `stopPropagation` keeps the click from reaching the
-                // backdrop, whose `onClick` closes without adding.
-                e.stopPropagation();
-                onAdd(product);
-              }}
-              disabled={String(p.stock_status) === 'out_of_stock'}
-              className="min-h-[48px] flex-1 rounded-xl text-[13px] font-black text-white disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ backgroundColor: THEME.brand }}
-            >
-              {String(p.stock_status) === 'out_of_stock'
-                ? marketplaceCopy('sold_out', lang)
-                : marketplaceCopy('add_to_cart', lang)}
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                // Same backdrop guard as "Add to basket" above.
-                e.stopPropagation();
-                onBuyNow(product);
-              }}
-              disabled={String(p.stock_status) === 'out_of_stock'}
-              className="min-h-[48px] rounded-xl border px-4 text-[13px] font-bold active:opacity-80 disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ borderColor: THEME.line, color: THEME.ink }}
-            >
-              {/* The label names what the button DOES. It read "Buy from store"
-                  while its old handler navigated to `/store/<vendorSlug>`; the
-                  handler now buys directly, so the label follows: this adds the
-                  item and opens `/marketplace/checkout` in one click. */}
-              {lang === 'bn' ? 'এখনই কিনুন' : 'Buy now'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};

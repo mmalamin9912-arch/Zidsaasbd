@@ -46,9 +46,9 @@ export interface CartContextValue {
   vendors: ReturnType<ReturnType<typeof useMarketplaceBasket>['vendors']>;
   add: (product: Parameters<ReturnType<typeof useMarketplaceBasket>['add']>[0], quantity?: number) => void;
   addItem: (product: Parameters<ReturnType<typeof useMarketplaceBasket>['add']>[0], quantity?: number) => void;
-  setQuantity: (productId: string, vendorId: string, quantity: number) => void;
-  remove: (productId: string, vendorId: string) => void;
-  removeItem: (productId: string, vendorId: string) => void;
+  setQuantity: (productId: string, vendorId: string, quantity: number, variant?: string) => void;
+  remove: (productId: string, vendorId: string, variant?: string) => void;
+  removeItem: (productId: string, vendorId: string, variant?: string) => void;
   clear: () => void;
   clearCart: () => void;
 }

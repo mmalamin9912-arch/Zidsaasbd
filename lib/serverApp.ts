@@ -6897,10 +6897,53 @@ function filterActivePublished(prods: any[]): any[] {
   });
 }
 
+function parseJsonArrayOrObj<T>(val: unknown, fallback: T): T {
+  if (val == null) return fallback;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+      try {
+        return JSON.parse(trimmed) as T;
+      } catch {
+        return fallback;
+      }
+    }
+  }
+  return val as T;
+}
+
 /** Normalise a Mongo product row: _id -> id when missing, camel/snake parity. */
 function normalizeMongoProduct(p: any): any {
   const id = p.id != null ? String(p.id) : (p._id != null ? String(p._id) : `prod-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-  return { ...p, id, product_id: id, productId: id };
+  const rawImages = parseJsonArrayOrObj<any[]>(p.images, Array.isArray(p.images) ? p.images : []);
+  const rawAdditional = parseJsonArrayOrObj<any[]>(
+    p.additionalImages ?? p.additional_images,
+    Array.isArray(p.additionalImages) ? p.additionalImages : (Array.isArray(p.additional_images) ? p.additional_images : []),
+  );
+  const rawVariants = parseJsonArrayOrObj<any[]>(p.variants, Array.isArray(p.variants) ? p.variants : []);
+  const rawCustomFields = parseJsonArrayOrObj<any[]>(
+    p.customFields ?? p.custom_fields,
+    Array.isArray(p.customFields) ? p.customFields : (Array.isArray(p.custom_fields) ? p.custom_fields : []),
+  );
+  const rawColorImages = parseJsonArrayOrObj<Record<string, string> | undefined>(
+    p.colorImages ?? p.color_images,
+    (p.colorImages ?? p.color_images) && typeof (p.colorImages ?? p.color_images) === 'object' ? (p.colorImages ?? p.color_images) : undefined,
+  );
+  const descEn = String(p.descriptionEn || p.description_en || p.description || '').trim();
+  const descBn = String(p.descriptionBn || p.description_bn || '').trim();
+  return {
+    ...p,
+    id,
+    product_id: id,
+    productId: id,
+    ...(Array.isArray(rawImages) ? { images: rawImages } : {}),
+    ...(Array.isArray(rawAdditional) ? { additionalImages: rawAdditional, additional_images: rawAdditional } : {}),
+    ...(Array.isArray(rawVariants) ? { variants: rawVariants } : {}),
+    ...(Array.isArray(rawCustomFields) ? { customFields: rawCustomFields } : {}),
+    ...(rawColorImages ? { colorImages: rawColorImages } : {}),
+    ...(descEn ? { descriptionEn: descEn, description: descEn } : {}),
+    ...(descBn ? { descriptionBn: descBn } : {}),
+  };
 }
 
 /** True for an inline base64 image (`data:image/…;base64,…`). */
@@ -7011,13 +7054,20 @@ function slimProductForApi(p: any, opts: ProductListViewOptions = {}): any {
 
   const trimInlineList = (value: any): any => {
     if (!Array.isArray(value)) return value;
+    const budget = Number(opts.inlineImageBudget);
+    // Keep uploaded gallery images intact for normal storefront/product reads;
+    // only strip inline data: URLs when explicitly requested (?static=1 -> budget === 0)
+    // or when an individual inline entry exceeds a positive budget.
+    if (!Number.isFinite(budget)) return value;
     return value.filter((v) => {
-      const src = typeof v === 'string' ? v : (v?.url ?? v?.src ?? '');
-      return !INLINE_BASE64_IMAGE_RE.test(String(src || ''));
+      const src = String(typeof v === 'string' ? v : (v?.url ?? v?.src ?? '') || '');
+      if (!INLINE_BASE64_IMAGE_RE.test(src)) return true;
+      return budget > 0 && src.length <= budget;
     });
   };
   if (Array.isArray(out.images)) out.images = trimInlineList(out.images);
   if (Array.isArray(out.additionalImages)) out.additionalImages = trimInlineList(out.additionalImages);
+  if (Array.isArray(out.additional_images)) out.additional_images = trimInlineList(out.additional_images);
 
   return out;
 }
@@ -7942,6 +7992,32 @@ const handleProductUpsert = async (req: any, res: any) => {
     const normalizedImages = Array.isArray(body.images)
       ? body.images.map((v: unknown) => normalizeStoredImageUrl(typeof v === 'string' ? v : (v as any)?.url ?? (v as any)?.src ?? '')).filter(Boolean)
       : body.images;
+    const rawAdditional = Array.isArray(body.additionalImages)
+      ? body.additionalImages
+      : Array.isArray(body.additional_images)
+      ? body.additional_images
+      : [];
+    const normalizedAdditional = rawAdditional
+      .map((v: unknown) => normalizeStoredImageUrl(typeof v === 'string' ? v : (v as any)?.url ?? (v as any)?.src ?? ''))
+      .filter(Boolean);
+    const rawColorMap = body.colorImages ?? body.color_images;
+    const normalizedColorImages = rawColorMap && typeof rawColorMap === 'object' && !Array.isArray(rawColorMap)
+      ? Object.fromEntries(
+          Object.entries(rawColorMap)
+            .map(([k, v]) => [k, normalizeStoredImageUrl(String(v || ''))])
+            .filter(([, v]) => Boolean(v))
+        )
+      : undefined;
+    const normalizedVariants = Array.isArray(body.variants)
+      ? body.variants.map((v: any) =>
+          v && typeof v === 'object' && v.image
+            ? { ...v, image: normalizeStoredImageUrl(String(v.image)) }
+            : v
+        )
+      : body.variants;
+    const mergedGallery = Array.from(
+      new Set([resolvedImage, ...(Array.isArray(normalizedImages) ? normalizedImages : []), ...normalizedAdditional].filter(Boolean))
+    );
 
     const product = {
       ...body,
@@ -7954,15 +8030,18 @@ const handleProductUpsert = async (req: any, res: any) => {
       stock,
       status: body.status || 'active',
       is_published: body.is_published !== false,
+      ...(normalizedAdditional.length ? { additionalImages: normalizedAdditional, additional_images: normalizedAdditional } : {}),
+      ...(normalizedColorImages ? { colorImages: normalizedColorImages } : {}),
+      ...(Array.isArray(normalizedVariants) ? { variants: normalizedVariants } : {}),
       // One resolved image on every spelling, so any reader (marketplace,
       // storefront, checkout, dashboard) gets a loadable URL.
-      ...(resolvedImage || normalizedImages?.length ? {
-        image: resolvedImage,
-        image_url: resolvedImage,
-        imageUrl: resolvedImage,
-        thumbnail: body.thumbnail ? normalizeStoredImageUrl(body.thumbnail) : resolvedImage,
-        thumbnailUrl: body.thumbnailUrl ? normalizeStoredImageUrl(body.thumbnailUrl) : resolvedImage,
-        images: normalizedImages?.length ? normalizedImages : (resolvedImage ? [resolvedImage] : []),
+      ...(resolvedImage || mergedGallery.length ? {
+        image: resolvedImage || mergedGallery[0],
+        image_url: resolvedImage || mergedGallery[0],
+        imageUrl: resolvedImage || mergedGallery[0],
+        thumbnail: body.thumbnail ? normalizeStoredImageUrl(body.thumbnail) : (resolvedImage || mergedGallery[0]),
+        thumbnailUrl: body.thumbnailUrl ? normalizeStoredImageUrl(body.thumbnailUrl) : (resolvedImage || mergedGallery[0]),
+        images: mergedGallery.length ? mergedGallery : (resolvedImage ? [resolvedImage] : []),
       } : {}),
       // Per-product delivery charges. `resolvedDelivery` is {} when the
       // product inherits the store's settings — no ৳0 is ever fabricated for

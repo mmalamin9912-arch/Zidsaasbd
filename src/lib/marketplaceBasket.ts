@@ -167,6 +167,8 @@ function compactBasketLines(lines: BasketLine[]): any[] {
         vendorId,
         ...(p.slug ? { slug: p.slug } : {}),
         ...(p.store_slug ? { store_slug: p.store_slug } : {}),
+        ...(p.variant ? { variant: String(p.variant) } : {}),
+        ...(p.sku ? { sku: String(p.sku) } : {}),
         ...(p.inside_city_fee !== undefined ? { inside_city_fee: p.inside_city_fee } : {}),
         ...(p.insideCityFee !== undefined ? { insideCityFee: p.insideCityFee } : {}),
         ...(p.sub_dhaka_fee !== undefined ? { sub_dhaka_fee: p.sub_dhaka_fee } : {}),
@@ -231,13 +233,14 @@ export function subscribeToMarketplaceBasket(listener: () => void): () => void {
   };
 }
 
-/** Add one product (merging with an identical vendor+product line). */
+/** Add one product (merging with an identical vendor+product+variant line). */
 export function addMarketplaceBasketLine(
   lines: BasketLine[],
-  line: { productId: string; vendorId?: string; quantity?: number; product?: MarketplaceProduct },
+  line: { productId: string; vendorId?: string; variant?: string; quantity?: number; product?: MarketplaceProduct },
 ): BasketLine[] {
   const quantity = Math.max(1, Math.floor(Number(line.quantity) || 1));
-  const existing = lines.find((candidate) => sameLine(candidate, line));
+  const variant = line.variant ?? (line.product as any)?.variant ?? '';
+  const existing = lines.find((candidate) => sameLine(candidate, { ...line, variant }));
   if (existing) {
     return lines.map((candidate) =>
       candidate === existing ? { ...candidate, quantity: candidate.quantity + quantity } : candidate,
@@ -250,7 +253,7 @@ export function addMarketplaceBasketLine(
 /** Remove one product line. */
 export function removeMarketplaceBasketLine(
   lines: BasketLine[],
-  target: { productId: string; vendorId?: string },
+  target: { productId: string; vendorId?: string; variant?: string },
 ): BasketLine[] {
   return lines.filter((line) => !sameLine(line, target));
 }
@@ -261,13 +264,16 @@ const vendorKeyOf = (p: any): string =>
     p?.vendor_slug ?? p?.vendorSlug ?? p?.store_slug ?? p?.storeSlug ?? '',
   ).trim().toLowerCase();
 
-const sameLine = (a: BasketLine, b: { productId: string; vendorId?: string }) =>
+const variantKeyOf = (v: unknown): string => String(v ?? '').trim().toLowerCase();
+
+const sameLine = (a: BasketLine, b: { productId: string; vendorId?: string; variant?: string }) =>
   String(a.product.id) === String(b.productId) &&
-  vendorKeyOf(a.product) === String(b.vendorId || '').trim().toLowerCase();
+  vendorKeyOf(a.product) === String(b.vendorId || '').trim().toLowerCase() &&
+  (b.variant === undefined || variantKeyOf((a.product as any)?.variant) === variantKeyOf(b.variant));
 
 /** Stable fingerprint of the basket contents, used to skip redundant re-reads. */
 export const basketSignature = (items: BasketLine[]): string =>
   items
-    .map((line) => `${line.product?.id}:${line.quantity}`)
+    .map((line) => `${line.product?.id}:${variantKeyOf((line.product as any)?.variant)}:${line.quantity}`)
     .sort()
     .join('|');
