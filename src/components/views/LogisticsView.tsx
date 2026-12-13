@@ -21,7 +21,6 @@ import {
   saveCourierConfig,
   type CourierConfig,
 } from '../../lib/logisticsApi';
-import { saveDeliveryConfigSnapshot } from '../../lib/deliveryConfig';
 import {
   Truck,
   Key,
@@ -445,16 +444,6 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
       notes: saved.notes ?? '',
     }));
     onUpdateCodConfig({
-      ...shippingForm,
-      ...saved,
-      subDhakaAreas: Array.isArray(saved.subDhakaAreas) ? saved.subDhakaAreas : [],
-    } as CodConfig);
-
-    // Persist the just-saved config locally. The Add/Edit Product gate reads
-    // this when the async DB hydration has not landed yet (cold load, reload,
-    // a slow shipping fetch), so a store that HAS priced delivery stops being
-    // told "Store Delivery Settings Required" on the next product view.
-    saveDeliveryConfigSnapshot(merchant?.storeSlug, {
       ...shippingForm,
       ...saved,
       subDhakaAreas: Array.isArray(saved.subDhakaAreas) ? saved.subDhakaAreas : [],

@@ -8,7 +8,6 @@ import {
   Minus,
   Package,
   Plus,
-  Share2,
   ShieldCheck,
   ShoppingBag,
   Star,
@@ -22,7 +21,6 @@ import { getAllProductImages, toRenderableImageUrl } from '../utils/imageFallbac
 import { discountLabel, resolveProductPricing } from '../utils/productPricing';
 import { resolveProductDeliveryRates, toFee } from '../utils/deliveryCharges';
 import { loadShippingConfig } from '../lib/logisticsApi';
-import { buildProductShareUrl, shareProductLink } from '../lib/productShareLinks';
 
 export interface ProductDetailsThemeTokens {
   bg?: string;
@@ -296,8 +294,6 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
     outside: number | null;
   } | null>(null);
   const [storefrontReviews, setStorefrontReviews] = useState<any[]>([]);
-  // Transient "Link copied" feedback for the Share button.
-  const [shareState, setShareState] = useState<'idle' | 'copied'>('idle');
 
   // Reset selections when switching products (e.g. clicking a Related Product).
   useEffect(() => {
@@ -526,7 +522,7 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
         className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b pb-3.5"
         style={{ borderColor: palette.line }}
       >
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2 text-xs">
           <button
             type="button"
             onClick={onBack}
@@ -566,33 +562,6 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
             SKU: {activeSku}
           </span>
         )}
-
-        {/* SHARE THIS PRODUCT — copies the DIRECT storefront URL (or opens the
-            device share sheet on mobile) so the product can be posted to
-            Facebook, YouTube or Messenger and opens straight on this page. */}
-        <button
-          type="button"
-          onClick={async () => {
-            const url = buildProductShareUrl(storeSlug || p.storeSlug || p.store_slug || '', product);
-            if (!url) return;
-            const result = await shareProductLink({ url, title });
-            if (result === 'copied') {
-              setShareState('copied');
-              window.setTimeout(() => setShareState('idle'), 2200);
-            }
-          }}
-          className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition hover:opacity-85 cursor-pointer"
-          style={{ borderColor: palette.line, backgroundColor: palette.surface, color: palette.ink }}
-          title={isBn ? 'প্রোডাক্ট লিঙ্ক শেয়ার করুন' : 'Share this product link'}
-        >
-          {shareState === 'copied' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Share2 className="h-3.5 w-3.5" />}
-          <span>
-            {shareState === 'copied'
-              ? isBn ? 'লিঙ্ক কপি হয়েছে' : 'Link copied'
-              : isBn ? 'শেয়ার করুন' : 'Share'
-            }
-          </span>
-        </button>
       </nav>
 
       {/* ── Main 2-Column Product Hero (Gallery + Buy Box) ── */}
