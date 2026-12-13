@@ -81,6 +81,7 @@ import { subscribeToSubscriptionStatus } from '../lib/subscriptionStatusCache';
 import { chatWithZidAi, type ZidAiChatTurn } from '../lib/aiService';
 import { getZidAiSmartFallback } from '../lib/zidAiFallback';
 import { BrandLogo } from './BrandLogo';
+import { buildStoreShareUrl } from '../lib/productShareLinks';
 import SafeImage from './SafeImage';
 import { useToast } from './ToastProvider';
 import { detectLocation, getInitialLocation, saveManualLocation } from '../lib/locationDetection';
@@ -239,35 +240,23 @@ export const Header: React.FC<HeaderProps> = ({
 
   // ── Canonical storefront link ──────────────────────────────────────────────
   //
-  // Now that host-based routing exists (see middleware.ts), a merchant's public
-  // URL is their OWN subdomain — `storename.zidbdsaas.com` — not a hardcoded
-  // `.vercel.app/e/<slug>` path. The label used to hardcode the deployment
-  // host, so a rebrand or a custom domain left every merchant sharing a stale
-  // preview URL.
+  // Delegated to the shared `buildStoreShareUrl`, the SAME rule that builds
+  // product share links. It only generates a `<slug>.<root>` subdomain when the
+  // current host is inside a zone the platform actually controls (a configured
+  // wildcard root such as `zidbdsaas.com`).
   //
-  // The subdomain is derived from the CURRENT hostname's root so the link is
-  // correct on production, on a preview deployment, and on a custom platform
-  // domain. If the slug is missing or not a valid subdomain label, we fall back
-  // to the path form the SPA always understands.
+  // The old local builder stripped the host to its last two labels and prepended
+  // the slug, so on a provider host (`zid-marketplace.onrender.com`) it produced
+  // `mystore.zid-marketplace.onrender.com` — a host with NO certificate, which
+  // fails with ERR_SSL_VERSION_OR_CIPHER_MISMATCH. On those hosts the shared
+  // helper returns the main origin + `/store/<slug>` path form instead, which
+  // always loads.
   const storefrontUrl = React.useMemo(() => {
     const slug = String(merchant?.storeSlug || '').trim().toLowerCase();
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    // A slug that is not a legal DNS label cannot be a subdomain.
-    if (!slug || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug)) {
-      return `${origin}/e/${slug}`;
-    }
-    try {
-      const host = window.location.hostname.toLowerCase();
-      // Strip an existing store subdomain so we never build `a.b.zidbdsaas.com`.
-      const parts = host.split('.');
-      const root = parts.length >= 3 ? parts.slice(-3).join('.') : parts.slice(-2).join('.');
-      const proto = window.location.protocol || 'https:';
-      // A localhost / IP host has no meaningful root — use the path form.
-      if (/^(localhost|\d+\.\d+\.\d+\.\d+)$/.test(root)) return `${origin}/e/${slug}`;
-      return `${proto}//${slug}.${root}`;
-    } catch {
-      return `${origin}/e/${slug}`;
-    }
+    const resolved = buildStoreShareUrl(slug);
+    if (resolved) return resolved;
+    // A missing / non-DNS slug still gets a usable path link.
+    return `${typeof window !== 'undefined' ? window.location.origin : ''}/e/${slug}`;
   }, [merchant?.storeSlug]);
 
   /** Host + path only, for the visible label under the store name. */

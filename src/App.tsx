@@ -2585,6 +2585,8 @@ export default function App() {
   const storePagesMatch = currentPath.match(/^\/(store|e)\/([^/]+)\/(?:pages\/([^/]+)|about|about-us|shipping-policy|return-policy|track-order|privacy-policy|terms-of-service|faq|contact-us)\/?$/);
   if (storePagesMatch) {
     const pageStoreSlug = storePagesMatch[2];
+    // Stay on the mount the visitor actually opened (`/e/…` or `/store/…`).
+    const pageMountPrefix = storePagesMatch[1] === 'e' ? '/e' : '/store';
     const rawTail = currentPath.replace(/^\/(store|e)\/[^/]+\//, '').replace(/^pages\//, '').replace(/\/+$/, '');
     const tailKey = rawTail.toLowerCase();
     const isTrackOrder = tailKey === 'track-order';
@@ -2600,8 +2602,8 @@ export default function App() {
         storeName={pageMerchant?.storeName || pageMerchant?.name || pageStoreSlug}
         merchant={pageMerchant}
         onNavigateHome={() => {
-          window.history.pushState({}, '', `/store/${pageStoreSlug}`);
-          setCurrentPath(`/store/${pageStoreSlug}`);
+          window.history.pushState({}, '', `${pageMountPrefix}/${pageStoreSlug}`);
+          setCurrentPath(`${pageMountPrefix}/${pageStoreSlug}`);
         }}
       />
     );
@@ -2609,6 +2611,12 @@ export default function App() {
 
   if (currentPath.startsWith('/store/') || currentPath.startsWith('/e/')) {
     const isE = currentPath.startsWith('/e/');
+    // Keep the mount the URL actually used. A shareable link on a path-only
+    // deployment is `<origin>/e/<slug>?product=<id>`; the storefront's footer
+    // links and in-store navigation are derived from this prefix, so rewriting
+    // `/e/…` to `/store/…` would make every later internal link disagree with
+    // the address bar (and with the URL the shopper shares).
+    const mountPrefix = isE ? '/e' : '/store';
     const storeSlug = currentPath.replace(isE ? '/e/' : '/store/', '').split('/')[0];
 
     // Retrieve direct custom tenant store configurations from database
@@ -2656,6 +2664,7 @@ export default function App() {
         mobileBanking={targetMobileBanking}
         themes={targetThemes}
         layout={activeLayout}
+        mountPrefix={mountPrefix}
 onPlaceOrder={async (newOrder) => {
             if (merchant?.storeSlug === storeSlug) setOrders(prev => [newOrder, ...prev]);
           }}

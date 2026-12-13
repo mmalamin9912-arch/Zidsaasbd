@@ -64,6 +64,16 @@ function normalizedStoreSlug(slug: string): string {
 /**
  * Absolute, shareable URL that opens this product's details page directly.
  *
+ * Shape: `<storefront origin>/store/<storeSlug>/<product-slug>?product=<id>`
+ *
+ * The origin is whatever `storefrontOrigin(slug)` returns: the merchant
+ * SUBDOMAIN only when the current host sits inside a configured wildcard root
+ * (`storename.zidbdsaas.com`). On a provider deployment host such as
+ * `zid-marketplace.onrender.com` no `*.onrender.com` certificate exists, so a
+ * generated `mystore.zid-marketplace.onrender.com/...` link fails the TLS
+ * handshake with ERR_SSL_VERSION_OR_CIPHER_MISMATCH. There the helper returns
+ * the MAIN origin + path form and the link opens normally.
+ *
  * Never throws: an unparseable `window.location` falls back to the path form,
  * and a missing slug yields '' so callers can disable the Share action rather
  * than publish a broken link.
@@ -77,9 +87,6 @@ export function buildProductShareUrl(
   const id = String(product?.id ?? '').trim();
   if (!slug || (!key && !id)) return '';
 
-  // Custom-domain stores in middleware read `x-forwarded-host`; the storefront
-  // origin helper picks the subdomain form when possible and the path form
-  // otherwise.
   let base = '';
   try {
     base = storefrontOrigin(slug);
@@ -90,9 +97,30 @@ export function buildProductShareUrl(
 
   const path = key || id;
   try {
+    // Resolved against the origin: a subdomain base keeps the subdomain, while
+    // the path-form base stays on the MAIN host (`/store/<slug>/...`).
     const url = new URL(`/store/${slug}/${path}`, base);
     if (id) url.searchParams.set('product', id);
     return url.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Absolute, shareable URL for a STORE (no product):
+ *
+ *   subdomain root configured → `https://<slug>.zidbdsaas.com`
+ *   otherwise                 → `<main origin>/store/<slug>`
+ *
+ * Same TLS rule as `buildProductShareUrl`: a `<slug>.<provider-host>` subdomain
+ * is never generated, because that host has no wildcard certificate.
+ */
+export function buildStoreShareUrl(storeSlug: string | null | undefined): string {
+  const slug = normalizedStoreSlug(storeSlug || '');
+  if (!slug) return '';
+  try {
+    return storefrontOrigin(slug);
   } catch {
     return '';
   }
@@ -170,6 +198,7 @@ export async function shareProductLink(options: {
 
 export default {
   buildProductShareUrl,
+  buildStoreShareUrl,
   buildProductShareMessage,
   shareProductLink,
   productUrlKey,
