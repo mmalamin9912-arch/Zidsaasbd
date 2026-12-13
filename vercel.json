@@ -55,7 +55,15 @@
       "destination": "/index.html"
     },
     {
+      "source": "/store/:slug/:path*",
+      "destination": "/index.html"
+    },
+    {
       "source": "/e/:slug",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/e/:slug/:path*",
       "destination": "/index.html"
     },
     {

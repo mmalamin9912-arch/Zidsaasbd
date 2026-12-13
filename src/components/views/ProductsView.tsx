@@ -2,6 +2,16 @@ import React, { useState, useEffect } from 'react';
 import { Product, ProductSubTab, ProductType, MerchantProfile, CodConfig, CourierService } from '../../types';
 import { buildProductDbPayload, mapApiProduct, postCatalogJson, upsertProductToSupabase } from '../../utils/catalogPayload';
 import { resolveActiveStoreSlug } from '../../lib/activeStore';
+import {
+  hasDeliveryConfigured,
+  ensureStoreDeliveryConfig,
+  saveDeliveryConfigSnapshot,
+} from '../../lib/deliveryConfig';
+import {
+  buildProductShareUrl,
+  buildProductShareMessage,
+  shareProductLink,
+} from '../../lib/productShareLinks';
 import { downscaleImage } from '../../utils/imageUtils';
 import SafeImage from '../SafeImage';
 import { useToast } from '../ToastProvider';
@@ -33,7 +43,8 @@ import {
   Sparkles,
   FolderTree,
   Truck,
-  AlertCircle
+  AlertCircle,
+  Share2
 } from 'lucide-react';
 
 // Server-side product writes touch MongoDB + the file payload + a Supabase
@@ -112,6 +123,52 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   const [isTypeModalOpen, setIsTypeModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [isFormViewActive, setIsFormViewActive] = useState(false);
+
+  // Delivery-gate resolution.
+  //
+  // `codConfig` is hydrated asynchronously, so on a cold load (or a failed
+  // shipping fetch) it can be empty even though the store HAS saved fees. The
+  // form gate therefore: (1) trusts a configured live copy immediately, else
+  // (2) checks the locally saved snapshot, else (3) reads the DB once. Until
+  // that resolves we must NOT render the "Required" screen — doing so is what
+  // made it flash/keep appearing after a successful save.
+  const [deliveryCheck, setDeliveryCheck] = useState<'unknown' | 'ready'>(() =>
+    hasDeliveryConfigured(codConfig) ? 'ready' : 'unknown',
+  );
+  // The config the async fallback resolved (snapshot or DB read). It must feed
+  // the gate DIRECTLY: relying on the parent's `codConfig` prop alone left the
+  // gate re-evaluating the same empty object and showing "Required" even after
+  // the fallback had found the saved fees.
+  const [resolvedDeliveryConfig, setResolvedDeliveryConfig] = useState<CodConfig | null>(
+    () => (hasDeliveryConfigured(codConfig) ? (codConfig as CodConfig) : null),
+  );
+
+  useEffect(() => {
+    if (!isFormViewActive) {
+      // Re-arm the check for the next time the form opens.
+      setDeliveryCheck(hasDeliveryConfigured(codConfig) ? 'ready' : 'unknown');
+      return;
+    }
+    let active = true;
+    if (hasDeliveryConfigured(codConfig)) {
+      setResolvedDeliveryConfig(codConfig as CodConfig);
+      setDeliveryCheck('ready');
+      return;
+    }
+    (async () => {
+      const resolved = await ensureStoreDeliveryConfig(activeStoreSlug, codConfig);
+      if (!active) return;
+      if (resolved) {
+        setResolvedDeliveryConfig(resolved);
+        // Remember the resolved config so a later open does not re-query.
+        saveDeliveryConfigSnapshot(activeStoreSlug, resolved);
+      }
+      setDeliveryCheck('ready');
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isFormViewActive, codConfig, activeStoreSlug]);
 
   // Sub-navigation bar tabs
   const subNavItems: { id: ProductSubTab; label: string; icon: React.ElementType }[] = [
@@ -350,6 +407,33 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     }
   };
 
+  /**
+   * Copy (or share) the product's DIRECT storefront link — the URL that opens
+   * this product's details page with full ordering, for pasting into Facebook,
+   * YouTube or Messenger. Uses the device share sheet on mobile, the clipboard
+   * on desktop.
+   */
+  const handleShareProduct = async (product: Product) => {
+    const url = buildProductShareUrl(activeStoreSlug, product);
+    if (!url) {
+      toastError('Could not build this product link. Make sure the store has a slug.');
+      return;
+    }
+    const result = await shareProductLink({
+      url,
+      title: product.title,
+      text: buildProductShareMessage(activeStoreSlug, product, {
+        storeName: merchant?.storeName,
+        priceBDT: product.priceBDT,
+      }),
+    });
+    if (result === 'copied') {
+      toastSuccess('Product link copied! Paste it on Facebook, YouTube or Messenger.');
+    } else if (result === 'failed') {
+      window.prompt('Copy this product link:', url);
+    }
+  };
+
   const handleDeleteProduct = async (id: string) => {
     if (!confirm('Are you sure you want to delete this product listing?')) return;
     const previous = products;
@@ -384,25 +468,29 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   if (isFormViewActive) {
     // Require store delivery settings to be configured before adding/editing
     // products, so product pricing is never inconsistent with shipping rates.
-    // Delivery settings live in `codConfig` (saved via Delivery Zones tab), not
-    // on the `merchant` profile object — read from there.
     //
-    // A blank fee arrives as '' (the CodConfig default), NOT null, so `!= null`
-    // alone would count an unconfigured store as configured. Only a real number
-    // (0 included) or a chosen base city counts.
-    const hasFee = (raw: unknown): boolean => {
-      if (raw === null || raw === undefined) return false;
-      const text = String(raw).trim();
-      if (!text) return false;
-      const n = Number(text);
-      return Number.isFinite(n) && n >= 0;
-    };
-    const deliveryConfigured = Boolean(
-      hasFee((codConfig as any)?.insideDhakaFee ?? (codConfig as any)?.inside_dhaka_fee)
-      || hasFee((codConfig as any)?.outsideDhakaFee ?? (codConfig as any)?.outside_dhaka_fee)
-      || hasFee((codConfig as any)?.subDhakaFee ?? (codConfig as any)?.sub_dhaka_fee)
-      || String((codConfig as any)?.baseCity ?? '').trim()
-    );
+    // The predicate is shared with the Delivery Zones panel (lib/deliveryConfig)
+    // so the gate and the settings form can never disagree. A blank fee arrives
+    // as '' (the CodConfig default), NOT null — only a real number (0 included)
+    // or a chosen base city counts. While the async fallback is still resolving
+    // we show a short loading state instead of the "Required" screen, so a
+    // configured store never sees a spurious prompt.
+    const deliveryConfigured = hasDeliveryConfigured(codConfig)
+      || hasDeliveryConfigured(resolvedDeliveryConfig);
+    // The form inherits whichever copy actually holds the fees, so the
+    // "STORE DELIVERY RATES (INHERITED)" panel is never blank after the async
+    // fallback had to fetch them (e.g. a cold load where the prop was empty).
+    const effectiveCodConfig = (deliveryConfigured
+      ? (hasDeliveryConfigured(codConfig) ? (codConfig || resolvedDeliveryConfig) : resolvedDeliveryConfig)
+      : (codConfig || resolvedDeliveryConfig)) as CodConfig | undefined;
+    if (!deliveryConfigured && deliveryCheck === 'unknown') {
+      return (
+        <div className="bg-[#11141d] border border-[#2a2f45] p-6 sm:p-8 rounded-2xl shadow-xl flex items-center gap-3">
+          <Clock className="w-5 h-5 text-[#8b5cf6] animate-spin" />
+          <p className="text-sm text-slate-300">Checking your store delivery settings…</p>
+        </div>
+      );
+    }
     if (!deliveryConfigured) {
       return (
         <div className="bg-[#11141d] border border-[#2a2f45] p-6 sm:p-8 rounded-2xl shadow-xl space-y-4">
@@ -468,7 +556,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           setEditingProduct(null);
         }}
         merchant={merchant}
-        codConfig={codConfig}
+        codConfig={effectiveCodConfig}
         platformSettings={platformSettings}
         onOpenSubscriptionModal={onOpenSubscriptionModal}
       />
@@ -785,6 +873,14 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                               </button>
 
                               <button
+                                onClick={() => { void handleShareProduct(p); }}
+                                className="p-2 text-slate-300 hover:text-emerald-400 hover:bg-emerald-500/10 rounded-xl border border-[#2a2f45] transition cursor-pointer"
+                                title="Copy / share direct product link"
+                              >
+                                <Share2 className="w-4 h-4" />
+                              </button>
+
+                              <button
                                 onClick={() => handleDeleteProduct(p.id)}
                                 className="p-2 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-xl border border-[#2a2f45] transition cursor-pointer"
                                 title="Delete Product"
@@ -829,6 +925,14 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                       >
                         <Edit2 className="w-3.5 h-3.5" />
                         <span>Edit</span>
+                      </button>
+
+                      <button
+                        onClick={() => { void handleShareProduct(p); }}
+                        className="p-2 bg-emerald-500/90 text-white font-bold rounded-xl text-xs flex items-center gap-1 cursor-pointer shadow-lg"
+                        title="Copy / share product link"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
                       </button>
 
                       <button

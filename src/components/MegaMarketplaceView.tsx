@@ -50,6 +50,7 @@ import {
   type FeaturedConfig,
 } from '../lib/marketplaceStorefrontApi';
 import { fetchTaxonomy, type TaxonomyTree } from '../lib/categoryTaxonomyApi';
+import { buildProductShareUrl, buildProductShareMessage, shareProductLink } from '../lib/productShareLinks';
 import { resolveProductPricing, discountLabel } from '../utils/productPricing';
 import { useMarketplaceBasket } from '../lib/useMarketplaceBasket';
 import { useMarketplaceWishlist } from '../lib/useMarketplaceWishlist';
@@ -2923,12 +2924,22 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
               onVisitVendor(slug);
             }}
             renderReviews={
-              <ReviewSection
-                key={`rev-${activeProduct.id}`}
-                product={activeProduct}
-                lang={language}
-                shopper={shopper}
-              />
+              <>
+                {/* SHAREABLE DIRECT PRODUCT LINK — the vendor-storefront URL for
+                    this item, so a shopper can post it to Facebook, YouTube or
+                    Messenger and it opens straight on that product page. */}
+                <MarketplaceProductShare
+                  storeSlug={String((activeProduct as any).vendor_slug || (activeProduct as any).store_slug || '')}
+                  product={activeProduct as any}
+                  lang={language}
+                />
+                <ReviewSection
+                  key={`rev-${activeProduct.id}`}
+                  product={activeProduct}
+                  lang={language}
+                  shopper={shopper}
+                />
+              </>
             }
           />
         ) : (
@@ -4413,14 +4424,83 @@ interface MarketplaceReview {
   createdAt: string;
 }
 
+/**
+ * SHAREABLE PRODUCT LINK — marketplace product details page.
+ *
+ * Shows the product's DIRECT storefront URL with Copy and native Share
+ * buttons, so a seller or shopper can post it to Facebook, YouTube or
+ * Messenger. The URL opens the vendor's storefront on that product page.
+ * Renders nothing when the vendor slug is unknown (a marketplace-only row),
+ * because a link without a store would not open the product.
+ */
+function MarketplaceProductShare({
+  storeSlug,
+  product,
+  lang,
+}: {
+  storeSlug: string;
+  product: MarketplaceProduct;
+  lang: 'en' | 'bn';
+}) {
+  const [copied, setCopied] = useState(false);
+  const url = buildProductShareUrl(storeSlug, product as any);
+  if (!url) return null;
+  const isBn = lang === 'bn';
+
+  return (
+    <div className="mb-5 rounded-2xl border border-[#2a2f45] bg-[#0b0e16] p-3.5">
+      <div className="mb-2 flex items-center gap-1.5 text-xs font-black text-white">
+        <span>{isBn ? 'প্রোডাক্ট লিঙ্ক শেয়ার করুন' : 'Share this product'}</span>
+      </div>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <input
+          readOnly
+          value={url}
+          onClick={(e) => (e.currentTarget as HTMLInputElement).select()}
+          className="min-w-0 flex-1 rounded-xl border border-[#2a2f45] bg-[#11141d] px-3 py-2 text-[11px] font-mono text-slate-300 focus:outline-none focus:border-[#8b5cf6]"
+        />
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              const result = await shareProductLink({
+                url,
+                title: product.title,
+                text: buildProductShareMessage(storeSlug, product as any, {
+                  priceBDT: product.priceBDT,
+                  storeName: (product as any).vendor_name,
+                  lang,
+                }),
+              });
+              if (result === 'copied') {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 2000);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#8b5cf6] px-3 py-2 text-[11px] font-bold text-slate-950 transition hover:opacity-90 cursor-pointer"
+          >
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
+            {copied ? (isBn ? 'কপি হয়েছে' : 'Copied!') : (isBn ? 'কপি / শেয়ার' : 'Copy / Share')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ReviewSection({
   product,
   shopper,
   lang,
+  extra,
 }: {
   product: MarketplaceProduct;
   shopper: { name: string; phone: string; email: string } | null;
   lang: 'en' | 'bn';
+  /** Optional marketplace-only block (the shareable product link) rendered at
+   *  the top of this panel so the details page keeps one layout. */
+  extra?: React.ReactNode;
+  key?: string;
 }) {
   const [reviews, setReviews] = useState<MarketplaceReview[]>([]);
   const [loading, setLoading] = useState(false);
@@ -4561,6 +4641,7 @@ function ReviewSection({
 
   return (
     <section className="mt-6 border border-[#2a2f45] rounded-2xl p-4 sm:p-6" style={{ backgroundColor: '#11141d' }}>
+      {extra}
       <h3 className="text-sm font-black text-white mb-3 flex items-center gap-1.5">
         <Star className="w-4 h-4 text-[#8b5cf6]" />
         {reviewHeading}

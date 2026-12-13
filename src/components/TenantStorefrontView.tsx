@@ -26,6 +26,8 @@ import { LanguageToggle } from './LanguageToggle';
 import SafeImage from './SafeImage';
 import CheckoutThumbnail from './CheckoutThumbnail';
 import ProductDetailsPage from './ProductDetailsPage';
+import { productUrlKey } from '../lib/productShareLinks';
+import { DirectProductLinkHandler } from './DirectProductLinkHandler';
 import { useStorefrontTracking } from '../hooks/useStorefrontTracking';
 import { resolveMessengerHref } from './MessengerChatWidget';
 import ContactStoreOwnerWidget from './ContactStoreOwnerWidget';
@@ -1860,12 +1862,78 @@ The render below must not guess. A merchant may paste
   const [selectedProductVariant, setSelectedProductVariant] = useState<string>('Standard');
   const [selectedProductQuantity, setSelectedProductQuantity] = useState<number>(1);
   const [quickViewProduct, setQuickViewProduct] = useState<Product | null>(null);
+  // Set when a shared product link names a product that is no longer published.
+  // The shopper gets an honest, dismissible notice instead of an unchanged home
+  // page that silently ignored their link.
+  const [missingProductRef, setMissingProductRef] = useState<string>('');
 
   useEffect(() => {
     if (quickViewProduct && typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, [quickViewProduct]);
+
+  /*
+   * DIRECT PRODUCT DEEP LINK.
+   *
+   * A shared product URL looks like
+   *   `/store/<store-slug>/<product-slug>?product=<product-id>`
+   * (see src/lib/productShareLinks.ts). On mount we resolve it against the live
+   * catalog — the id first (authoritative, so a renamed product whose slug in an
+   * old Facebook post is stale still opens), then the slug — and open the
+   * product details page with full details + ordering.
+   *
+   * Guarded by a ref so it runs ONCE per mount: without it the effect re-fired
+   * whenever the product list identity changed and yanked a shopper back to the
+   * deep-linked product after they had browsed away.
+   */
+  const deepLinkResolvedRef = React.useRef(false);
+  useEffect(() => {
+    if (deepLinkResolvedRef.current || typeof window === 'undefined') return;
+    if (!allActiveProducts.length) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const wantedId = String(params.get('product') || params.get('p') || '').trim();
+    const path = window.location.pathname || '';
+    const tailMatch = path.match(/^\/(?:store|e)\/[^/]+\/([^/?#]+)\/?$/);
+    const wantedSlug = tailMatch ? decodeURIComponent(tailMatch[1]).toLowerCase() : '';
+    if (!wantedId && !wantedSlug) return;
+
+    const byId = wantedId
+      ? allActiveProducts.find((p) => String((p as any).id || '') === wantedId)
+      : undefined;
+    const found = byId || allActiveProducts.find((p) => {
+      const keys = [
+        (p as any).seoSlug,
+        (p as any).seo_slug,
+        (p as any).slug,
+        productUrlKey(p as any),
+      ]
+        .map((v) => String(v || '').toLowerCase())
+        .filter(Boolean);
+      return keys.includes(wantedSlug);
+    });
+
+    if (!found) return;
+    deepLinkResolvedRef.current = true;
+    setQuickViewProduct(found as Product);
+  }, [allActiveProducts]);
+
+  /**
+   * Leave the product details page and drop the deep-link marker from the URL,
+   * so "Back to store" returns to the catalog and a reload does not reopen the
+   * product the shopper just left.
+   */
+  const closeQuickView = () => {
+    setQuickViewProduct(null);
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('product') && !url.searchParams.has('p')) return;
+    url.searchParams.delete('product');
+    url.searchParams.delete('p');
+    const tail = url.pathname.replace(/^\/(store|e)\/([^/]+)\/[^/]+\/?$/, '/$1/$2');
+    window.history.replaceState({}, '', `${tail}${url.search}`);
+  };
 
   // Live countdown seconds remaining (driven by themeConfig countdownHours / countdownEndDate)
   const [countdownRemaining, setCountdownRemaining] = useState<number>(() => {
@@ -4445,6 +4513,24 @@ The render below must not guess. A merchant may paste
       {/* Main Content Area */}
       <main className="w-full">
 
+        {/* Direct product link resolution + "not found" notice (see below). */}
+        {!compact && missingProductRef && !quickViewProduct && (
+          <div className="mx-auto mt-4 flex w-full max-w-3xl items-center justify-between gap-3 rounded-2xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-amber-200">
+            <p className="text-xs font-semibold">
+              {isBn
+                ? 'এই লিঙ্কের পণ্যটি আর পাওয়া যাচ্ছে না বা আনপাবলিশ করা হয়েছে।'
+                : 'The product this link points to is no longer available or was unpublished.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => setMissingProductRef('')}
+              className="shrink-0 rounded-lg border border-amber-400/40 px-2.5 py-1 text-[11px] font-bold transition hover:bg-amber-500/20 cursor-pointer"
+            >
+              {isBn ? 'বন্ধ করুন' : 'Dismiss'}
+            </button>
+          </div>
+        )}
+
         {/* Catalog View / Product Details Page */}
         {checkoutStep === 'catalog' && quickViewProduct ? (
           <ProductDetailsPage
@@ -4463,7 +4549,7 @@ The render below must not guess. A merchant may paste
             minOrderQty={minOrderQty}
             maxOrderQty={maxOrderQty}
             allowPreOrder={merchantAllowPreOrder}
-            onBack={() => setQuickViewProduct(null)}
+            onBack={closeQuickView}
             onAddToCart={(selectedProd, variantLabel, qty) => {
               handleAddToCart(selectedProd as Product, variantLabel || 'Default', qty, true);
             }}
@@ -4478,7 +4564,17 @@ The render below must not guess. A merchant may paste
               setQuickViewProduct(null);
               setCheckoutStep('checkout');
             }}
-            onSelectProduct={(rel) => setQuickViewProduct(rel as Product)}
+            onSelectProduct={(rel) => {
+              /*
+               * Related-product navigation ("customers also bought") must NOT
+               * touch the address bar: this component only mirrors EXTERNAL
+               * deep links. Writing the URL here caused an infinite loop —
+               * deep-link → product → related → URL → handler → product…
+               * and left a stale `/store/<slug>/<product>` path behind, which
+               * re-opened the product every time the catalog refreshed.
+               */
+              setQuickViewProduct(rel as Product);
+            }}
           />
         ) : checkoutStep === 'catalog' && (
           <>
@@ -7251,6 +7347,25 @@ The render below must not guess. A merchant may paste
         messengerHref={resolveMessengerHref(messengerPageId, resolvedTheme.facebookHandle) || undefined}
         telegramHandle={(resolvedTheme.telegramHandle || (storefrontMerchant as any)?.telegramHandle || undefined) as string | undefined}
       />
+
+      {/* DIRECT PRODUCT LINKS — restores `/store/<slug>/<product>` deep links.
+          `vercel.json` rewrites every store sub-path to the SPA, and the router
+          above hands the whole path to this component; without this listener a
+          shared product URL would just render the catalog home. Mounted only on
+          the public storefront (not the compact preview / marketplace). */}
+      {!compact && (
+        <DirectProductLinkHandler
+          storeSlug={effectiveStoreSlug}
+          products={allActiveProducts as any[]}
+          onOpen={(found) => {
+            deepLinkResolvedRef.current = true;
+            setMissingProductRef('');
+            setQuickViewProduct(found as Product);
+            setCheckoutStep('catalog');
+          }}
+          onMissing={(ref) => setMissingProductRef(ref)}
+        />
+      )}
     </div>
   );
 };

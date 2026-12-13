@@ -48,6 +48,11 @@ import { getStoredSession, setStoredSession, clearStoredSession, validateSession
 import { normalizeOrders } from './utils/orderUtils';
 import { mergeStoredWallets } from './utils/paymentMethods';
 import { loadShippingConfig } from './lib/logisticsApi';
+import {
+  hasDeliveryConfigured,
+  readDeliveryConfigSnapshot,
+  saveDeliveryConfigSnapshot,
+} from './lib/deliveryConfig';
 import { writeZidStoreData } from './lib/storeData';
 import { verifySuperAdminPin } from './lib/adminAuth';
 import { isStoreCode, isUuid } from './lib/storeId';
@@ -1304,7 +1309,20 @@ export default function App() {
     (async () => {
       try {
         const shipping = await loadShippingConfig(slug);
-        if (!shipping || cancelled) return;
+        if (cancelled) return;
+        if (shipping && hasDeliveryConfigured(shipping as unknown as CodConfig)) {
+          // Remember what the database holds so the product gate stays satisfied
+          // even when a later fetch is slow or unavailable.
+          saveDeliveryConfigSnapshot(slug, shipping as unknown as CodConfig);
+        }
+        if (!shipping) {
+          // The fetch failed (offline / cold server). Rehydrate from the last
+          // SAVED copy instead of leaving the empty initial config, which
+          // re-triggered "Store Delivery Settings Required" after a reload.
+          const saved = readDeliveryConfigSnapshot(slug);
+          if (saved) setCodConfig((prev) => ({ ...saved, ...prev }));
+          return;
+        }
         setCodConfig((prev) => ({
           ...prev,
           isEnabled: shipping.isEnabled !== false,
