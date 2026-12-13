@@ -300,13 +300,6 @@ interface TenantStorefrontViewProps {
    * The public storefront never sets it and falls back to the desktop logo.
    */
   isMobile?: boolean;
-  /**
-   * URL prefix this storefront is mounted under — `/e` for the short public
-   * path (used by shareable links on path-only deployments) or `/store`
-   * (default). Internal store links are built from it so they stay on the same
-   * route the visitor opened.
-   */
-  mountPrefix?: '/e' | '/store';
 }
 
 interface CustomerReturnRequest {
@@ -454,7 +447,6 @@ export const TenantStorefrontView: React.FC<TenantStorefrontViewProps> = ({
   layout,
   previewMode = false,
   isMobile = false,
-  mountPrefix,
 }) => {
   // The storefront may be mounted in another route/tab from the editor. Subscribe
   // directly to the shared store so products and published theme changes appear
@@ -1110,9 +1102,6 @@ export const TenantStorefrontView: React.FC<TenantStorefrontViewProps> = ({
   function getStoreBasePath(): string {
     try {
       const slug = (effectiveStoreSlug || storeSlug || '').trim().toLowerCase() || 'bd';
-      // Explicit prop first, then the address bar, then the `/store` default.
-      if (mountPrefix === '/e') return `/e/${slug}`;
-      if (mountPrefix === '/store') return `/store/${slug}`;
       const path = typeof window !== 'undefined' ? window.location.pathname || '' : '';
       if (path.startsWith('/e/')) return `/e/${slug}`;
       return `/store/${slug}`;
