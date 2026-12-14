@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { BankAccount, MobileBankingConfig, CodConfig, PaymentGatewayConfig } from '../../types';
 import { useToast } from '../ToastProvider';
 import { saveShippingConfig, loadShippingConfigWithMeta } from '../../lib/logisticsApi';
+import { saveDeliveryConfigSnapshot } from '../../lib/deliveryConfig';
 // Vendor Wallet — the commission ledger written at checkout by the multi-vendor
 // order split (see `vendor_payouts` in lib/marketplace.ts).
 import {
@@ -456,6 +457,12 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         );
         return;
       }
+
+      saveDeliveryConfigSnapshot(storeSlug, {
+        ...codForm,
+        ...persisted,
+        isEnabled: codForm.isEnabled !== false,
+      } as CodConfig);
 
       toast.success(
         persistedEnabled && persistedAmount > 0

@@ -2,6 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { Product, ProductSubTab, ProductType, MerchantProfile, CodConfig, CourierService } from '../../types';
 import { buildProductDbPayload, mapApiProduct, postCatalogJson, upsertProductToSupabase } from '../../utils/catalogPayload';
 import { resolveActiveStoreSlug } from '../../lib/activeStore';
+import {
+  hasDeliveryConfigured,
+  ensureStoreDeliveryConfig,
+  saveDeliveryConfigSnapshot,
+} from '../../lib/deliveryConfig';
 import { downscaleImage } from '../../utils/imageUtils';
 import SafeImage from '../SafeImage';
 import { useToast } from '../ToastProvider';
@@ -112,6 +117,46 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   const [isTypeModalOpen, setIsTypeModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [isFormViewActive, setIsFormViewActive] = useState(false);
+
+  // Delivery-gate resolution.
+  //
+  // `codConfig` is hydrated asynchronously, so on a cold load (or a failed
+  // shipping fetch) it can be empty even though the store HAS saved fees. The
+  // form gate therefore: (1) trusts a configured live copy immediately, else
+  // (2) checks the locally saved snapshot, else (3) reads the DB once. Until
+  // that resolves we must NOT render the "Required" screen — doing so is what
+  // made it flash/keep appearing after a successful save.
+  const [deliveryCheck, setDeliveryCheck] = useState<'unknown' | 'ready'>(() =>
+    hasDeliveryConfigured(codConfig) ? 'ready' : 'unknown',
+  );
+  const [resolvedDeliveryConfig, setResolvedDeliveryConfig] = useState<CodConfig | null>(
+    () => (hasDeliveryConfigured(codConfig) ? (codConfig as CodConfig) : null),
+  );
+
+  useEffect(() => {
+    if (!isFormViewActive) {
+      setDeliveryCheck(hasDeliveryConfigured(codConfig) ? 'ready' : 'unknown');
+      return;
+    }
+    let active = true;
+    if (hasDeliveryConfigured(codConfig)) {
+      setResolvedDeliveryConfig(codConfig as CodConfig);
+      setDeliveryCheck('ready');
+      return;
+    }
+    (async () => {
+      const resolved = await ensureStoreDeliveryConfig(activeStoreSlug, codConfig);
+      if (!active) return;
+      if (resolved) {
+        setResolvedDeliveryConfig(resolved);
+        saveDeliveryConfigSnapshot(activeStoreSlug, resolved);
+      }
+      setDeliveryCheck('ready');
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isFormViewActive, codConfig, activeStoreSlug]);
 
   // Sub-navigation bar tabs
   const subNavItems: { id: ProductSubTab; label: string; icon: React.ElementType }[] = [
@@ -382,27 +427,19 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
   // If in Create / Edit Single Product Form mode
   if (isFormViewActive) {
-    // Require store delivery settings to be configured before adding/editing
-    // products, so product pricing is never inconsistent with shipping rates.
-    // Delivery settings live in `codConfig` (saved via Delivery Zones tab), not
-    // on the `merchant` profile object — read from there.
-    //
-    // A blank fee arrives as '' (the CodConfig default), NOT null, so `!= null`
-    // alone would count an unconfigured store as configured. Only a real number
-    // (0 included) or a chosen base city counts.
-    const hasFee = (raw: unknown): boolean => {
-      if (raw === null || raw === undefined) return false;
-      const text = String(raw).trim();
-      if (!text) return false;
-      const n = Number(text);
-      return Number.isFinite(n) && n >= 0;
-    };
-    const deliveryConfigured = Boolean(
-      hasFee((codConfig as any)?.insideDhakaFee ?? (codConfig as any)?.inside_dhaka_fee)
-      || hasFee((codConfig as any)?.outsideDhakaFee ?? (codConfig as any)?.outside_dhaka_fee)
-      || hasFee((codConfig as any)?.subDhakaFee ?? (codConfig as any)?.sub_dhaka_fee)
-      || String((codConfig as any)?.baseCity ?? '').trim()
-    );
+    const deliveryConfigured = hasDeliveryConfigured(codConfig)
+      || hasDeliveryConfigured(resolvedDeliveryConfig);
+    const effectiveCodConfig = (deliveryConfigured
+      ? (hasDeliveryConfigured(codConfig) ? (codConfig || resolvedDeliveryConfig) : resolvedDeliveryConfig)
+      : (codConfig || resolvedDeliveryConfig)) as CodConfig | undefined;
+    if (!deliveryConfigured && deliveryCheck === 'unknown') {
+      return (
+        <div className="bg-[#11141d] border border-[#2a2f45] p-6 sm:p-8 rounded-2xl shadow-xl flex items-center gap-3">
+          <Clock className="w-5 h-5 text-[#8b5cf6] animate-spin" />
+          <p className="text-sm text-slate-300">Checking your store delivery settings…</p>
+        </div>
+      );
+    }
     if (!deliveryConfigured) {
       return (
         <div className="bg-[#11141d] border border-[#2a2f45] p-6 sm:p-8 rounded-2xl shadow-xl space-y-4">
@@ -420,15 +457,15 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="bg-[#11141d] border border-[#2a2f45] p-3 rounded-xl">
               <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Base City / District</p>
-              <p className="text-xs text-slate-300">{codConfig?.baseCity || 'Not set'}</p>
+              <p className="text-xs text-slate-300">{effectiveCodConfig?.baseCity || 'Not set'}</p>
             </div>
             <div className="bg-[#11141d] border border-[#2a2f45] p-3 rounded-xl">
               <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Inside City Fee</p>
-              <p className="text-xs text-slate-300">{codConfig?.insideDhakaFee != null ? `৳${codConfig.insideDhakaFee}` : 'Not set'}</p>
+              <p className="text-xs text-slate-300">{effectiveCodConfig?.insideDhakaFee != null && String(effectiveCodConfig?.insideDhakaFee).trim() !== '' ? `৳${effectiveCodConfig?.insideDhakaFee}` : 'Not set'}</p>
             </div>
             <div className="bg-[#11141d] border border-[#2a2f45] p-3 rounded-xl">
               <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Outside City Fee</p>
-              <p className="text-xs text-slate-300">{codConfig?.outsideDhakaFee != null ? `৳${codConfig.outsideDhakaFee}` : 'Not set'}</p>
+              <p className="text-xs text-slate-300">{effectiveCodConfig?.outsideDhakaFee != null && String(effectiveCodConfig?.outsideDhakaFee).trim() !== '' ? `৳${effectiveCodConfig?.outsideDhakaFee}` : 'Not set'}</p>
             </div>
           </div>
           <div className="flex items-center justify-between gap-3 pt-4 border-t border-[#2a2f45]">
@@ -468,7 +505,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           setEditingProduct(null);
         }}
         merchant={merchant}
-        codConfig={codConfig}
+        codConfig={effectiveCodConfig}
         platformSettings={platformSettings}
         onOpenSubscriptionModal={onOpenSubscriptionModal}
       />

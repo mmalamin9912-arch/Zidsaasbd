@@ -15873,8 +15873,12 @@ async function readStoreConfig(name: StoreConfigName, storeRef: string) {
 
   let stored: Record<string, any> = {};
   let storedFound = false;
+  // A REACHABLE Mongo answers "not configured" authoritatively. A failed/unset
+  // database cannot, so the cache stays in play for those reads only.
+  let databaseReachable = false;
   try {
     const record = slug ? await resolveStoreRecordFlexible(slug) : null;
+    databaseReachable = Boolean(record) || mongoose.connection.readyState === 1;
     // Prefer the canonical key; fall back to a legacy one when it is absent.
     for (const k of keys) {
       const value = (record as any)?.[k];
@@ -15928,7 +15932,10 @@ async function readStoreConfig(name: StoreConfigName, storeRef: string) {
   cache.set(slug, merged);
   // Record where the answer came from. A caller that VERIFIES a write must not
   // read the write-through cache back as "the database has it".
-  storeConfigSourceCache.set(`${name}:${slug}`, storedFound ? 'database' : 'cache');
+  storeConfigSourceCache.set(
+    `${name}:${slug}`,
+    storedFound || databaseReachable ? 'database' : 'cache',
+  );
   return merged;
 }
 

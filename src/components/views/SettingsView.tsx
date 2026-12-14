@@ -7,6 +7,7 @@ import { useToast } from '../ToastProvider';
 // with the storefront checkout so the merchant picks the SAME city names the
 // customer selects.
 import { loadShippingConfig, saveShippingConfig } from '../../lib/logisticsApi';
+import { saveDeliveryConfigSnapshot } from '../../lib/deliveryConfig';
 import {
   BANGLADESH_DISTRICTS,
   deliveryZoneLabels,
@@ -1868,6 +1869,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         toastError('Delivery settings could not be saved to the database. Please try again.');
         return;
       }
+      saveDeliveryConfigSnapshot(storeRef, {
+        ...saved,
+        baseCity,
+        subDhakaAreas,
+        isEnabled: enableCod,
+      } as any);
       setConstraintsNotice({ type: 'ok', text: 'Delivery settings saved — the checkout now uses these exact values.' });
       toastSuccess('Delivery settings saved successfully');
     } catch (err: any) {

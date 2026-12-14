@@ -21,6 +21,7 @@ import {
   saveCourierConfig,
   type CourierConfig,
 } from '../../lib/logisticsApi';
+import { saveDeliveryConfigSnapshot } from '../../lib/deliveryConfig';
 import {
   Truck,
   Key,
@@ -444,6 +445,12 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
       notes: saved.notes ?? '',
     }));
     onUpdateCodConfig({
+      ...shippingForm,
+      ...saved,
+      subDhakaAreas: Array.isArray(saved.subDhakaAreas) ? saved.subDhakaAreas : [],
+    } as CodConfig);
+
+    saveDeliveryConfigSnapshot(merchant?.storeSlug, {
       ...shippingForm,
       ...saved,
       subDhakaAreas: Array.isArray(saved.subDhakaAreas) ? saved.subDhakaAreas : [],
