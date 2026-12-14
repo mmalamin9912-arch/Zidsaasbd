@@ -1184,6 +1184,12 @@ export interface MegaMarketplaceViewProps {
   /** First path segment already in the URL (e.g. `/marketplace?category=x`). */
   initialFilters?: MarketplaceFilters;
   /**
+   * Product id from the `product` query param of a shareable product link
+   * (`/marketplace?product=<id>`). When set, that product's detail view is
+   * opened directly instead of the marketplace grid.
+   */
+  initialProductId?: string;
+  /**
    * Promo slides override. When omitted (the normal case) the slides come from
    * the Admin → Marketplace Studio banner collection, falling back to the
    * built-in platform set only if the API returns nothing.
@@ -1202,6 +1208,7 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
   onGoToPlans,
   onNavigatePolicy,
   initialFilters,
+  initialProductId,
   slides: slidesOverride,
   title = 'Marketplace',
 }) => {
@@ -1687,6 +1694,15 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
     filters.q, filters.category, filters.subCategory, filters.minPrice, filters.maxPrice,
     filters.vendor, filters.vendorName, filters.sort,
   ]);
+
+  // ── Open a product directly from a shareable deep link (?product=<id>) ──
+  // When the marketplace loads with `?product=<id>`, find that product in the
+  // catalogue and render its detail view instead of the grid.
+  useEffect(() => {
+    if (!initialProductId || !data?.products?.length || activeProduct) return;
+    const target = data.products.find((p) => String(p.id || '') === String(initialProductId));
+    if (target) setActiveProduct(target);
+  }, [initialProductId, data?.products, activeProduct]);
 
   const loadMore = async () => {
     if (!data || data.page >= data.pages || appending) return;

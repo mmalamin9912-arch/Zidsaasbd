@@ -27,6 +27,7 @@ import {
   ArrowUpDown,
   Edit2,
   Trash2,
+  Share2,
   CheckCircle2,
   AlertTriangle,
   X,
@@ -72,6 +73,7 @@ import { CustomFieldsView } from '../products/CustomFieldsView';
 import { OptionsLibraryView } from '../products/OptionsLibraryView';
 import { CategoriesView } from '../products/CategoriesView';
 import { LogisticsView } from './LogisticsView';
+import { ProductShareModal } from '../products/ProductShareModal';
 
 interface ProductsViewProps {
   products: Product[];
@@ -117,6 +119,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   const [isTypeModalOpen, setIsTypeModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [isFormViewActive, setIsFormViewActive] = useState(false);
+  const [shareTargetProduct, setShareTargetProduct] = useState<Product | null>(null);
 
   // Delivery-gate resolution.
   //
@@ -822,6 +825,14 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                               </button>
 
                               <button
+                                onClick={() => setShareTargetProduct(p)}
+                                className="p-2 text-slate-400 hover:text-[#8b5cf6] hover:bg-[#11141d] rounded-xl border border-[#2a2f45] transition cursor-pointer"
+                                title="Share Product"
+                              >
+                                <Share2 className="w-4 h-4" />
+                              </button>
+
+                              <button
                                 onClick={() => handleDeleteProduct(p.id)}
                                 className="p-2 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-xl border border-[#2a2f45] transition cursor-pointer"
                                 title="Delete Product"
@@ -869,6 +880,14 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                       </button>
 
                       <button
+                        onClick={() => setShareTargetProduct(p)}
+                        className="p-2 bg-[#8b5cf6] text-slate-950 font-bold rounded-xl text-xs flex items-center gap-1 cursor-pointer shadow-lg"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span className="text-[0.6em] ml-1">Share</span>
+                      </button>
+
+                      <button
                         onClick={() => handleDeleteProduct(p.id)}
                         className="p-2 bg-red-500/90 text-white font-bold rounded-xl text-xs flex items-center gap-1 cursor-pointer shadow-lg"
                       >
@@ -909,6 +928,14 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         onOpenSubscriptionModal={onOpenSubscriptionModal}
         merchant={merchant}
       />
+
+      {/* Product Share Modal (Actions column "Share") */}
+      {shareTargetProduct && (
+        <ProductShareModal
+          product={shareTargetProduct}
+          onClose={() => setShareTargetProduct(null)}
+        />
+      )}
 
     </div>
   );

@@ -21,6 +21,7 @@ import { getAllProductImages, toRenderableImageUrl } from '../utils/imageFallbac
 import { discountLabel, resolveProductPricing } from '../utils/productPricing';
 import { resolveProductDeliveryRates, toFee } from '../utils/deliveryCharges';
 import { loadShippingConfig } from '../lib/logisticsApi';
+import { buildProductShareUrl, shareToFacebook, shareToTwitter, copyToClipboard } from '../utils/shareProduct';
 
 export interface ProductDetailsThemeTokens {
   bg?: string;
@@ -288,6 +289,7 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
   const [selectedImage, setSelectedImage] = useState<string>(() => allImages[0] || '');
   const [selectedVariantIdx, setSelectedVariantIdx] = useState<number>(0);
   const [quantity, setQuantity] = useState<number>(Math.max(1, minOrderQty));
+  const [shareCopied, setShareCopied] = useState(false);
   const [fetchedVendorFees, setFetchedVendorFees] = useState<{
     inside: number | null;
     sub: number | null;
@@ -563,6 +565,70 @@ export const ProductDetailsPage: React.FC<ProductDetailsPageProps> = ({
           </span>
         )}
       </nav>
+
+      {/* ── Share product link (copy / Facebook / YouTube / X) ── */}
+      <div className="mb-5 flex flex-wrap items-center gap-2">
+        <span
+          className="rounded-lg border px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide"
+          style={{ borderColor: palette.line, backgroundColor: palette.surface, color: palette.inkSubtle }}
+        >
+          Share this product
+        </span>
+        <div
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-2.5 py-1"
+          style={{ borderColor: palette.line, backgroundColor: palette.surface }}
+        >
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: palette.inkMuted }}>
+            {buildProductShareUrl(String(p.id || ''))}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={async () => {
+            const ok = await copyToClipboard(buildProductShareUrl(String(p.id || '')));
+            if (ok) {
+              setShareCopied(true);
+              window.setTimeout(() => setShareCopied(false), 2000);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition hover:opacity-85 cursor-pointer"
+          style={{
+            borderColor: palette.brand,
+            backgroundColor: shareCopied ? palette.success : palette.brandTint || palette.surface,
+            color: shareCopied ? '#ffffff' : palette.brand,
+          }}
+        >
+          <Check className="h-3 w-3" style={{ visibility: shareCopied ? 'visible' : 'hidden' }} />
+          <span>{shareCopied ? (isBn ? 'কপি হয়েছে!' : 'Copied!') : isBn ? 'লিংক কপি করুন' : 'Copy Link'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => shareToFacebook(buildProductShareUrl(String(p.id || '')))}
+          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition hover:opacity-85 cursor-pointer"
+          style={{ borderColor: palette.line, backgroundColor: palette.surface, color: palette.ink }}
+          title="Share to Facebook"
+        >
+          Facebook
+        </button>
+        <button
+          type="button"
+          onClick={() => shareToTwitter(buildProductShareUrl(String(p.id || '')), `Check out ${title}!`)}
+          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition hover:opacity-85 cursor-pointer"
+          style={{ borderColor: palette.line, backgroundColor: palette.surface, color: palette.ink }}
+          title="Share on X (Twitter)"
+        >
+          X / Twitter
+        </button>
+        <button
+          type="button"
+          onClick={() => window.open('https://www.youtube.com/', '_blank')}
+          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition hover:opacity-85 cursor-pointer"
+          style={{ borderColor: palette.line, backgroundColor: palette.surface, color: palette.ink }}
+          title="Share on YouTube"
+        >
+          YouTube
+        </button>
+      </div>
 
       {/* ── Main 2-Column Product Hero (Gallery + Buy Box) ── */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-10">

@@ -2775,14 +2775,18 @@ onPlaceOrder={async (newOrder) => {
 
   if (isMarketplacePath) {
     // Self-heal the URL so the address bar always shows `/marketplace`, whether
-    // the visitor arrived at `/` or an old `/store/marketplace` link.
+    // the visitor arrived at `/` or an old `/store/marketplace` link. The
+    // `?product=` deep-link param (shareable product links) is PRESERVED so a
+    // shared product link opened directly lands on that exact product.
     if (currentPath !== '/marketplace') {
-      window.history.replaceState({}, '', '/marketplace');
+      const productParam = new URLSearchParams(window.location.search).get('product');
+      window.history.replaceState({}, '', productParam ? `/marketplace?product=${encodeURIComponent(productParam)}` : '/marketplace');
     }
 
     const query = new URLSearchParams(window.location.search);
     const initialCategory = query.get('category') || undefined;
     const initialSearch = query.get('q') || undefined;
+    const initialProductId = query.get('product') || undefined;
 
     const goToVendor = (vendorSlug: string) => {
       if (!vendorSlug) return;
@@ -2793,6 +2797,7 @@ onPlaceOrder={async (newOrder) => {
     return (
       <MegaMarketplaceView
         initialFilters={{ category: initialCategory, q: initialSearch }}
+        initialProductId={initialProductId}
         onVisitVendor={goToVendor}
         /* The basket's Checkout button stays INSIDE the marketplace. Sending it
            to a single vendor's storefront (the old `goToVendor`) made the shopper
