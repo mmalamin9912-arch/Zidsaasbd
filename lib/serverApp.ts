@@ -7263,6 +7263,9 @@ async function querySupabaseProductsForStore(opts: {
   emails: Iterable<string>;
 }): Promise<{ rows: any[]; failed: boolean }> {
   const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
+  // Reset the circuit breaker so product reads always get a chance to reach Supabase,
+  // even if resolveStoreRefs previously timed out and tripped the breaker.
+  supabaseSkippedUntil = 0;
   if (!isConfigured) return { rows: [], failed: false };
   try {
     const knownColumns = await withTimeout(
@@ -7275,7 +7278,22 @@ async function querySupabaseProductsForStore(opts: {
     }
     const resolveCol = (name: string): string | null => {
       if (colByLower.size === 0) {
-        return name === 'store_slug' ? 'store_slug' : null;
+        const fallbackCols: Record<string, string> = {
+          'store_slug': 'store_slug',
+          'storeslug': 'store_slug',
+          slug: 'store_slug',
+          vendor_id: 'store_slug',
+          merchant_id: 'store_slug',
+          owner_id: 'store_slug',
+          'store_code': 'store_code',
+          storecode: 'store_code',
+          'store_id': 'store_id',
+          'storeid': 'store_id',
+          merchant_email: 'email',
+          owner_email: 'email',
+          email: 'email',
+        };
+        return fallbackCols[name.toLowerCase()] || null;
       }
       return colByLower.get(name.toLowerCase()) || null;
     };

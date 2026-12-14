@@ -1259,13 +1259,22 @@ export default function App() {
   // actually persist has changed — otherwise every setMerchant() (including the
   // categories/realtime loads above) fires a POST and re-triggers the loop.
   const merchantSyncRef = React.useRef<boolean>(false);
+  const lastSyncedMerchantRef = React.useRef<string>('');
   React.useEffect(() => {
     if (!merchant || !merchant.storeSlug) return;
     // Skip initial mount; only sync on subsequent real edits.
     if (!merchantSyncRef.current) {
       merchantSyncRef.current = true;
+      lastSyncedMerchantRef.current = JSON.stringify(merchant);
       return;
     }
+    // Compare serialized merchant state to detect actual changes vs hydration updates.
+    // The store fetch hydration (setMerchant from /api/stores/by-slug) and category
+    // loading both create new merchant objects — without this guard they'd trigger
+    // a POST loop on every dashboard load.
+    const merchantJson = JSON.stringify(merchant);
+    if (merchantJson === lastSyncedMerchantRef.current) return;
+    lastSyncedMerchantRef.current = merchantJson;
     const timer = setTimeout(() => {
       fetch('/api/stores/update', {
         method: 'POST',
