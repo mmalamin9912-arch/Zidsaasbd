@@ -15,8 +15,6 @@ import { loadShippingConfig } from '../lib/logisticsApi';
 import type { ShippingConfig } from '../lib/logisticsApi';
 import {
   normalizeCityName,
-  resolveDeliveryZoneForCity,
-  deliveryZoneLabels,
 } from '../../lib/deliveryZones';
 import { resolveDeliveryCharge } from '../utils/deliveryCharges';
 
@@ -330,7 +328,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
     name: '',
     phone: '',
     email: '',
-    district: 'Dhaka',
+    district: '',
     area: '',
     address: '',
     note: '',
@@ -613,7 +611,6 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
     return vendors.map((vendor) => {
       const cfg = vendorConfigs.get(vendor.vendorId);
       const merchantDistrict = String(cfg?.baseCity || '').trim();
-      const zoneLabelsForVendor = deliveryZoneLabels(merchantDistrict || undefined);
       const customerLower = normalizeCityName(customerDistrict);
       const merchantLower = normalizeCityName(merchantDistrict);
       const sameDistrict =
@@ -627,15 +624,8 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
       if (sameDistrict) {
         zone = hasSubAreaSelection ? 'sub' : 'inside';
       } else {
-        // Different district: use the canonical resolver for Inside City vs
-        // Outside City. Sub-Area is NOT offered across districts.
-        const resolution = resolveDeliveryZoneForCity({
-          city: customerDistrict || undefined,
-          area: customerArea || undefined,
-          baseCity: merchantDistrict || undefined,
-          subDhakaAreas: cfg?.subDhakaAreas,
-        });
-        zone = resolution.zone;
+        // Different district: Outside City forced, Sub-Area NOT offered.
+        zone = 'outside';
       }
 
       // Sum each product's own delivery charge for this zone. A product-level
@@ -668,10 +658,10 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
         selectedSubArea: vendorSubArea || '',
         zoneLabel:
           zone === 'inside'
-            ? zoneLabelsForVendor.inside
+            ? 'Inside City'
             : zone === 'sub'
-              ? zoneLabelsForVendor.sub
-              : zoneLabelsForVendor.outside,
+              ? 'Sub-Area'
+              : 'Outside City',
       };
     });
   }, [vendors, vendorConfigs, customerDistrict, customerArea, selectedSubArea, itemCount]);
@@ -1085,7 +1075,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                         className="w-full flex items-center justify-between rounded-lg border px-3 py-2.5 text-[13px] text-slate-800 focus:border-[#3b2fd6] focus:outline-none transition"
                         style={{ borderColor: THEME.line, backgroundColor: '#fff' }}
                       >
-                        {form.district}
+                        {form.district || t('Select District', 'জেলা নির্বাচন করুন')}
                         <ChevronDown
                           className="h-4 w-4 shrink-0 text-slate-400"
                           style={{ transform: districtOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
@@ -1140,11 +1130,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                   </label>
                   {/* ── SUB-AREA SELECTOR (same district + seller has Sub-Areas) ── */}
                   {perVendorDelivery.some(
-                    (d) =>
-                      d.zone === 'inside' &&
-                      vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0 &&
-                      normalizeCityName(d.merchantDistrict) ===
-                        normalizeCityName(customerDistrict)
+                    (d) => d.zone === 'inside' && vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0
                   ) && (
                     <div className="bg-[#fbfdff] rounded-xl border p-3 space-y-2" style={{ borderColor: THEME.line }}>
                       <span className="text-[11px] font-bold text-slate-600">
@@ -1153,10 +1139,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                       {perVendorDelivery
                         .filter((d) => d.zone === 'inside')
                         .filter(
-                          (d) =>
-                            vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0 &&
-                            normalizeCityName(d.merchantDistrict) ===
-                              normalizeCityName(customerDistrict)
+                          (d) => vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0
                         )
                         .map((d) => {
                           const cfg = vendorConfigs.get(d.vendorId);
@@ -1232,50 +1215,52 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                   )}
 
                   {/* ── AUTO-DETECTED DELIVERY BREAKDOWN (read-only) ── */}
-                  <label className="block">
-                    <span className="mb-1 flex items-center gap-1 text-[11px] font-bold text-slate-600">
-                      <MapPin className="h-3 w-3" />
-                      {t('Auto-detected delivery', 'স্বয়ংক্রিয় ডেলিভারি শনাক্তকরণ')}
-                    </span>
-                    <div className="mt-1 rounded-lg border px-3 py-2.5 text-[12.5px]" style={{ borderColor: THEME.line, backgroundColor: '#fbfdff' }}>
-                      {perVendorDelivery.length > 0 ? (
-                        <>
-                          <div className="mb-1.5 text-[10.5px] font-bold text-slate-700">
-                            {t('Detected district', 'শনাক্ত জেলা')}:{' '}
-                            <span className="font-black">{customerDistrict || '—'}</span>
-                          </div>
-                          {perVendorDelivery.map((d) => (
-                            <div
-                              key={d.vendorId}
-                              className="flex items-center justify-between gap-2 text-[10.5px] text-slate-600"
-                            >
-                              <span className="truncate">{d.vendorName}</span>
-                              <span className="ml-auto flex items-center gap-1">
-                                <span
-                                  className={d.zone === 'inside'
-                                    ? 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-green-50 text-green-700 border border-green-100'
-                                    : d.zone === 'sub'
-                                      ? 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-100'
-                                      : 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-slate-50 text-slate-700 border border-slate-100'}
-                                >
-                                  {d.zoneLabel}
-                                </span>
-                                <span>{bdt(d.fee)}</span>
-                              </span>
+                  {customerDistrict && (
+                    <label className="block">
+                      <span className="mb-1 flex items-center gap-1 text-[11px] font-bold text-slate-600">
+                        <MapPin className="h-3 w-3" />
+                        {t('Auto-detected delivery', 'স্বয়ংক্রিয় ডেলিভারি শনাক্তকরণ')}
+                      </span>
+                      <div className="mt-1 rounded-lg border px-3 py-2.5 text-[12.5px]" style={{ borderColor: THEME.line, backgroundColor: '#fbfdff' }}>
+                        {perVendorDelivery.length > 0 ? (
+                          <>
+                            <div className="mb-1.5 text-[10.5px] font-bold text-slate-700">
+                              {t('Detected district', 'শনাক্ত জেলা')}:{' '}
+                              <span className="font-black">{customerDistrict}</span>
                             </div>
-                          ))}
-                          <p className="mt-1.5 text-[10px] text-slate-500 leading-relaxed">
-                            {t(
-                              'Each seller charges delivery from their own store district to your district.',
-                              'প্রত্যেক সেলার তাদের স্টোরের জেলা থেকে আপনার জেলায় ডেলিভারি চার্জ নেন।'
-                            )}
-                          </p>
-                        </>
-                      ) : (
-                        <span className="text-slate-500">{t('Add items to see delivery fees.', 'ডেলিভারি ফি দেখতে পণ্য যোগ করুন।')}</span>
-                      )}
-                    </div>
-                  </label>
+                            {perVendorDelivery.map((d) => (
+                              <div
+                                key={d.vendorId}
+                                className="flex items-center justify-between gap-2 text-[10.5px] text-slate-600"
+                              >
+                                <span className="truncate">{d.vendorName}</span>
+                                <span className="ml-auto flex items-center gap-1">
+                                  <span
+                                    className={d.zone === 'inside'
+                                      ? 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-green-50 text-green-700 border border-green-100'
+                                      : d.zone === 'sub'
+                                        ? 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-100'
+                                        : 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-slate-50 text-slate-700 border border-slate-100'}
+                                  >
+                                    {d.zoneLabel}
+                                  </span>
+                                  <span>{bdt(d.fee)}</span>
+                                </span>
+                              </div>
+                            ))}
+                            <p className="mt-1.5 text-[10px] text-slate-500 leading-relaxed">
+                              {t(
+                                'Each seller charges delivery from their own store district to your district.',
+                                'প্রত্যেক সেলার তাদের স্টোরের জেলা থেকে আপনার জেলায় ডেলিভারি চার্জ নেন।'
+                              )}
+                            </p>
+                          </>
+                        ) : (
+                          <span className="text-slate-500">{t('Add items to see delivery fees.', 'ডেলিভারি ফি দেখতে পণ্য যোগ করুন।')}</span>
+                        )}
+                      </div>
+                    </label>
+                  )}
 
                   <Field
                     label={t('Area / Thana', 'এলাকা / থানা')}
