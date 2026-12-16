@@ -1856,6 +1856,27 @@ The render below must not guess. A merchant may paste
     const merged = mergeTaxonomyIntoVendorCategories(rawStorefrontCategories as any[], platformTaxonomy);
     return withLiveProductCounts(visibleStorefrontCategories(merged), allActiveProducts as any[], platformTaxonomy);
   }, [rawStorefrontCategories, platformTaxonomy, allActiveProducts]);
+
+  // ── POPULAR CATEGORIES FILTER ──────────────────────────────────────────────
+  // Show ONLY categories that are enabled (ON) AND have at least 1 active product.
+  // Fall back to categories derived from allActiveProducts when storefront categories
+  // are unavailable — these always reflect the current product catalogue.
+  const categoryTiles = useMemo(() => {
+    const catList = storefrontCategories.length
+      ? storefrontCategories
+      : (Array.from(new Set(allActiveProducts.map(p => p.category))) as string[]).map(name => ({
+          name,
+          image: '',
+          productCount: allActiveProducts.filter(p => p.category === name).length,
+        } as { name: string; image?: string; productCount: number }));
+    return catList.filter((cat) => {
+      // Explicit On/Off state when present; default to enabled when absent.
+      const status = typeof cat === 'object' && cat ? (cat as any).status : undefined;
+      const isPublished = status === undefined || status === 'published';
+      const count = typeof cat === 'object' && cat ? (cat as any).productCount ?? 0 : 0;
+      return isPublished && count > 0;
+    });
+  }, [storefrontCategories, allActiveProducts]);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [selectedProductVariant, setSelectedProductVariant] = useState<string>('Standard');
   const [selectedProductQuantity, setSelectedProductQuantity] = useState<number>(1);
@@ -4594,10 +4615,7 @@ The render below must not guess. A merchant may paste
                     <span className="text-[9px] font-bold text-slate-400">{allActiveProducts.length} Items</span>
                   </div>
 
-                  {(storefrontCategories.length
-                    ? storefrontCategories
-                    : (Array.from(new Set(displayProducts.map(p => p.category))) as string[]).map(name => ({ name, image: '' }) as { name: string; status?: string; image?: string; coverImage?: string })
-                  ).map((cat, i) => {
+                  {categoryTiles.map((cat, i) => {
                     const catName = typeof cat === 'string' ? cat : (cat?.name || '');
                     const catId = typeof cat === 'object' && cat ? (cat.id || catName) : catName;
                     const catImage = cat && typeof cat === 'object' ? (cat.image || cat.coverImage || '') : '';
