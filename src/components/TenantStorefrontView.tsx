@@ -2237,11 +2237,11 @@ The render below must not guess. A merchant may paste
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [payMethod, setPayMethod] = useState<'bkash' | 'nagad' | 'rocket' | 'bank' | 'cod'>('bkash');
-  // `inside` | `sub` | `outside` rather than a free-text city: the delivery-zone
-  // selector is the single control for this, so the shipping area can never drift
-  // out of sync with what the customer picked (and the total updates with it).
-  // `sub` is the "Sub-Dhaka / Dhaka Suburbs" rate — auto-applied from the area.
-  const [shippingArea, setShippingArea] = useState<'inside' | 'sub' | 'outside'>('inside');
+  // The delivery zone is NOT a customer choice — it is resolved automatically
+  // from the district + area below (see `deliveryZoneResolution`), so a shopper
+  // can never tick the cheaper Inside-City option from a district they do not
+  // live in. `sub` is the "Sub-Dhaka / Dhaka Suburbs" rate — auto-applied from
+  // the area.
   // The customer's location is collected as TWO fields:
   //   1. `custDistrict` — District / জেলা (Dhaka, Chattogram, Khulna, …)
   //   2. `custCityArea` — City / Area / Thana / এলাকা inside it (Uttara, …)
@@ -2513,72 +2513,34 @@ The render below must not guess. A merchant may paste
     // the resolver use its built-in defaults.
     subDhakaAreas: merchantSubDhakaAreas,
   });
-  const insideZoneAllowed = deliveryZoneResolution.insideAllowed;
-  const subZoneAllowed = deliveryZoneResolution.subAllowed;
-  const outsideZoneAllowed = deliveryZoneResolution.outsideAllowed;
-  // A district/area decision is authoritative whenever one was made — either
-  // because a base city exists, or because the area is a known suburb.
-  const deliveryZoneIsForced = deliveryZoneResolution.hasBaseCity || deliveryZoneResolution.isSubDhaka;
 
   /**
-   * Apply a city and move the customer's own zone choice onto a LEGAL one.
-   *
-   * Without this a customer who first opened the checkout (default "inside")
-   * and then picked a different district would leave the radio group pointing
-   * at the blocked Inside zone: the total and the highlighted option would
-   * disagree. Outside City is therefore selected automatically, and a customer
-   * moving back to the merchant's own city falls back to Inside if their held
-   * choice is no longer selectable.
+   * Apply a district. The zone is re-resolved automatically from the district +
+   * area (see `deliveryZoneResolution`) — picking a district outside the merchant's
+   * base city forces the Outside-City rate, and picking the merchant's own city
+   * forces the Inside-City rate.
    */
   const handleCustomerCityChange = (city: string) => {
     setCustDistrict(city);
     // The area belongs to the PREVIOUS district — clear it so a stale "Uttara"
     // can never be submitted against Khulna.
     setCustCityArea('');
-    const resolution = resolveDeliveryZoneForCity({
-      city,
-      baseCity: zoneBaseCity,
-      subDhakaAreas: merchantSubDhakaAreas,
-    });
-    if (!resolution.hasBaseCity) return;
-    setShippingArea((current) => {
-      const allowed = current === 'inside'
-        ? resolution.insideAllowed
-        : current === 'sub' ? resolution.subAllowed : resolution.outsideAllowed;
-      return allowed ? current : resolution.zone;
-    });
   };
 
   /**
-   * Apply an AREA and switch the delivery zone to the one that area entitles.
-   *
-   * This is the "sub-Dhaka" trigger: picking Savar / Kamrangirchar / Tongi
+   * Apply an AREA. The zone is re-resolved automatically from the district +
+   * area (see `deliveryZoneResolution`) — picking Savar / Kamrangirchar / Tongi
    * immediately reprices delivery as the Sub-Dhaka / suburbs fee, and picking a
-   * core thana again brings back the Inside-City rate. Without it the customer
-   * had to notice a zone radio button that the area silently invalidated.
+   * core thana again brings back the Inside-City rate.
    */
   const handleCustomerAreaChange = (area: string) => {
     setCustCityArea(area);
-    const resolution = resolveDeliveryZoneForCity({
-      city: custDistrict,
-      area,
-      baseCity: zoneBaseCity,
-      subDhakaAreas: merchantSubDhakaAreas,
-    });
-    setShippingArea((current) => {
-      const allowed = current === 'inside'
-        ? resolution.insideAllowed
-        : current === 'sub' ? resolution.subAllowed : resolution.outsideAllowed;
-      return allowed ? current : resolution.zone;
-    });
   };
 
-  // The zone actually applied to the order. When the merchant has a base city
-  // or the customer's area is a known suburb, that decision wins — never the
-  // customer's own choice.
-  const effectiveShippingArea: 'inside' | 'sub' | 'outside' = deliveryZoneIsForced
-    ? deliveryZoneResolution.zone
-    : shippingArea;
+  // The zone actually applied to the order. It is ALWAYS resolved from the
+  // district + area — never from a customer-held choice — so a shopper can
+  // never tick the cheaper Inside-City option from a district they do not live in.
+  const effectiveShippingArea: 'inside' | 'sub' | 'outside' = deliveryZoneResolution.zone;
 
   // ── Delivery charge ───────────────────────────────────────────────────────
   //
@@ -5554,7 +5516,7 @@ The render below must not guess. A merchant may paste
                     </div>
                   </div>
 
-                  {deliveryZoneIsForced && custDistrict && (
+                  {custDistrict && (
                     <p
                       data-testid="checkout-zone-hint"
                       className="text-[11px] font-medium text-amber-300"
@@ -5569,74 +5531,30 @@ The render below must not guess. A merchant may paste
 
                   <div>
                     <label className="block mb-1.5 font-bold text-xs text-slate-300">Delivery Zone</label>
-                    {/* Two explicit zones. The amount shown is the price the
-                        merchant actually saved for this product / store — and
-                        when none was saved the zone is shown WITHOUT a price,
-                        never as a phantom "৳0".
-
-                        When the merchant has a base city, the zone the customer
-                        is NOT entitled to is DISABLED, so they cannot pick the
-                        cheaper Inside-City rate from another district. */}
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      {([
-                        { value: 'inside', label: checkoutZoneLabels.inside, fee: insideAreaFee, configured: insideConfigured, allowed: insideZoneAllowed },
-                        { value: 'sub', label: checkoutZoneLabels.sub, fee: subAreaFee, configured: subConfigured, allowed: subZoneAllowed },
-                        { value: 'outside', label: checkoutZoneLabels.outside, fee: outsideAreaFee, configured: outsideConfigured, allowed: outsideZoneAllowed },
-                      ] as const).map((zone) => {
-                        const checked = effectiveShippingArea === zone.value;
-                        const blocked = !zone.allowed;
-                        return (
-                          <label
-                            key={zone.value}
-                            data-testid={`delivery-zone-${zone.value}`}
-                            aria-disabled={blocked}
-                            title={blocked
-                              ? (zone.value === 'inside'
-                                ? `${checkoutZoneLabels.inside} is only available in ${merchantBaseCity}.`
-                                : zone.value === 'sub'
-                                  ? `The ${checkoutZoneLabels.sub} rate applies automatically to the sub-area you selected.`
-                                  : `${checkoutZoneLabels.outside} is not available in ${merchantBaseCity}.`)
-                              : undefined}
-                            className={`flex items-center gap-2.5 rounded-xl px-3.5 py-3 border text-xs font-semibold transition ${
-                              blocked
-                                ? 'bg-slate-950/60 border-slate-800/60 text-slate-500 cursor-not-allowed opacity-60'
-                                : checked
-                                  ? 'bg-amber-400/10 border-amber-400 text-amber-300 cursor-pointer'
-                                  : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700 cursor-pointer'
-                            }`}
-                          >
-                            <input
-                              type="radio"
-                              name="delivery-zone"
-                              value={zone.value}
-                              disabled={blocked}
-                              checked={checked}
-                              onChange={() => setShippingArea(zone.value)}
-                              className="w-4 h-4 accent-amber-400"
-                            />
-                            <span className="leading-tight">
-                              {/* "Inside City (৳60)" — the price shown is the one
-                                  the merchant actually saved in Mongo, and it is
-                                  omitted entirely when nothing was saved, so an
-                                  unconfigured zone never reads "৳0". */}
-                              {zone.label}
-                              {qualifiesForFreeShipping ? (
-                                <span className="text-emerald-400 font-black"> (FREE)</span>
-                              ) : zone.configured ? (
-                                ` (৳${zone.fee.toLocaleString()})`
-                              ) : (
-                                ''
-                              )}
-                              {blocked && (
-                                <span className="block text-[10px] font-bold text-red-400/80">
-                                  Not available for your city
-                                </span>
-                              )}
-                            </span>
-                          </label>
-                        );
-                      })}
+                    {/* The zone is resolved automatically from the district + area —
+                        there is no manual picker, so a shopper can never tick the
+                        cheaper Inside-City option from a district they do not live in. */}
+                    <div
+                      data-testid="checkout-zone-auto"
+                      className="flex items-center justify-between gap-3 rounded-xl px-3.5 py-3 border bg-amber-400/10 border-amber-400 text-amber-300"
+                    >
+                      <span className="leading-tight font-semibold">
+                        {effectiveZoneLabel}
+                        {qualifiesForFreeShipping ? (
+                          <span className="text-emerald-400 font-black"> (FREE)</span>
+                        ) : effectiveZoneConfigured ? (
+                          ` (৳${effectiveZoneFee.toLocaleString()})`
+                        ) : (
+                          ''
+                        )}
+                      </span>
+                      <span className="text-[10px] font-bold uppercase tracking-wide text-amber-400/80">
+                        Auto-applied
+                      </span>
                     </div>
+                    <p className="mt-1.5 text-[10px] text-slate-400">
+                      This zone is set automatically from your district and area — it cannot be changed manually.
+                    </p>
                   </div>
 
                   {/* Gift options (Settings -> Gift options) */}
@@ -7026,9 +6944,9 @@ The render below must not guess. A merchant may paste
                       </span>
                     </div>
                   )}
-                  {/* The delivery zone is chosen on the checkout step below, so
-                      the drawer shows the currently-selected zone and links to
-                      the picker instead of leaving the customer to guess. */}
+                  {/* The delivery zone is auto-applied from the district + area on
+                      the checkout step below, so the drawer shows the current zone
+                      and links to the checkout instead of leaving the customer to guess. */}
                   <div className="flex justify-between items-center text-[10px] text-slate-500 pt-0.5">
                     <span>Delivery zone</span>
                     <button
@@ -7039,7 +6957,7 @@ The render below must not guess. A merchant may paste
                       }}
                       className="font-bold text-amber-400 hover:text-amber-300 transition cursor-pointer"
                     >
-                      {freeRemaining > 0 ? `Add ৳${freeRemaining.toLocaleString()} — min order` : 'Change zone at checkout'}
+                      {freeRemaining > 0 ? `Add ৳${freeRemaining.toLocaleString()} — min order` : 'View zone at checkout'}
                     </button>
                   </div>
                   <div className="border-t border-slate-800 pt-2 flex justify-between items-center text-sm">
