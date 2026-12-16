@@ -339,6 +339,10 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
     top: number;
     width: number;
   } | null>(null);
+  /** VendorId whose Sub-Area dropdown is currently open (null = none open). */
+  const [openSubAreaVendorId, setOpenSubAreaVendorId] = useState<string | null>(
+    null
+  );
   /** Anchors the fixed-position district menu so it is never clipped by the
    * delivery section's `overflow-hidden` and always sits above overlays. */
   const districtBtnRef = useRef<HTMLButtonElement>(null);
@@ -386,6 +390,34 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
       document.removeEventListener('keydown', onKey);
     };
   }, [districtOpen]);
+
+  // Close the Sub-Area dropdown when clicking outside or pressing Escape.
+  useEffect(() => {
+    const handleMouseDown = (e: MouseEvent) => {
+      if (openSubAreaVendorId == null) return;
+      const target = e.target as Node;
+      const trigger =
+        document.getElementById(`subarea-trigger-${openSubAreaVendorId}`);
+      const dropdown =
+        document.getElementById(`subarea-dropdown-${openSubAreaVendorId}`);
+      const isInsideTrigger = trigger?.contains(target);
+      const isInsideDropdown = dropdown?.contains(target);
+      if (!isInsideTrigger && !isInsideDropdown) {
+        setOpenSubAreaVendorId(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && openSubAreaVendorId != null) {
+        setOpenSubAreaVendorId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openSubAreaVendorId]);
 
   /**
    * PAYMENT — same rails as the merchant storefront's own checkout.
@@ -1154,59 +1186,84 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                               <div className="relative">
                                 <button
                                   type="button"
+                                  id={`subarea-trigger-${d.vendorId}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenSubAreaVendorId((prev) =>
+                                      prev === d.vendorId ? null : d.vendorId
+                                    );
+                                  }}
                                   className="w-full flex items-center justify-between rounded-lg border px-3 py-2 text-[12.5px] text-slate-800 focus:border-[#3b2fd6] focus:outline-none transition"
                                   style={{ borderColor: THEME.line, backgroundColor: '#fff' }}
                                 >
-                                  {current || t('Choose Sub-Area', 'সাব-er回答说 নিন')}
-                                  <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                                  {current || t('Choose Sub-Area', 'সাব-এরিয়া নির্বাচন করুন')}
+                                  <ChevronDown
+                                    className="h-4 w-4 shrink-0 text-slate-400"
+                                    style={{
+                                      transform:
+                                        openSubAreaVendorId === d.vendorId
+                                          ? 'rotate(180deg)'
+                                          : 'rotate(0deg)',
+                                    }}
+                                  />
                                 </button>
-                                <div className="z-50 rounded-xl border bg-white py-1 shadow-xl text-slate-900 max-h-48 overflow-y-auto" style={{ borderColor: THEME.line }}>
-                                  <button
-                                    key="__none__"
-                                    type="button"
-                                    onClick={() =>
-                                      setSelectedSubArea((m) => {
-                                        const next = new Map(m);
-                                        next.delete(d.vendorId);
-                                        return next;
-                                      })
-                                    }
-                                    className="w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-left transition cursor-pointer"
+                                {openSubAreaVendorId === d.vendorId && (
+                                  <div
+                                    id={`subarea-dropdown-${d.vendorId}`}
+                                    className="z-50 rounded-xl border bg-white py-1 shadow-xl text-slate-900 max-h-48 overflow-y-auto"
+                                    style={{ borderColor: THEME.line }}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onScroll={(e) => e.stopPropagation()}
                                   >
-                                    {t('None — Inside City', 'কোনোটিই নয় — Inside City')}
-                                    {!current && (
-                                      <Check className="w-3 h-3 shrink-0 text-[#3b2fd6]" />
-                                    )}
-                                  </button>
-                                  {subAreas.map((area) => (
                                     <button
-                                      key={area}
+                                      key="__none__"
                                       type="button"
-                                      onClick={() =>
+                                      onClick={() => {
                                         setSelectedSubArea((m) => {
                                           const next = new Map(m);
-                                          next.set(d.vendorId, area);
+                                          next.delete(d.vendorId);
                                           return next;
-                                        })
-                                      }
-                                      className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-left transition cursor-pointer ${
-                                        current === area
-                                          ? 'font-bold bg-[#f4f5ff] text-[#3b2fd6]'
-                                          : 'text-slate-800 hover:bg-[#f4f5ff]'
-                                      }`}
+                                        });
+                                        setOpenSubAreaVendorId(null);
+                                      }}
+                                      className="w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-left transition cursor-pointer"
                                     >
-                                      {area}
-                                      {current === area && (
+                                      {t('None — Inside City', 'কোনোটিই নয় — Inside City')}
+                                      {!current && (
                                         <Check className="w-3 h-3 shrink-0 text-[#3b2fd6]" />
                                       )}
                                     </button>
-                                  ))}
-                                </div>
+                                    {subAreas.map((area) => (
+                                      <button
+                                        key={area}
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedSubArea((m) => {
+                                            const next = new Map(m);
+                                            next.set(d.vendorId, area);
+                                            return next;
+                                          });
+                                          setOpenSubAreaVendorId(null);
+                                        }}
+                                        className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-left transition cursor-pointer ${
+                                          current === area
+                                            ? 'font-bold bg-[#f4f5ff] text-[#3b2fd6]'
+                                            : 'text-slate-800 hover:bg-[#f4f5ff]'
+                                        }`}
+                                      >
+                                        {area}
+                                        {current === area && (
+                                          <Check className="w-3 h-3 shrink-0 text-[#3b2fd6]" />
+                                        )}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                               <p className="mt-0.5 text-[9.5px] text-slate-500">
                                 {t(
                                   'Sub-Area fee applies when selected.',
-                                  'সাব-er回答说 élect kori ফি প্রযোজ্য হবে।'
+                                  'সাব-এরিয়া ফি নির্বাচন করলে প্রযোজ্য হবে।'
                                 )}
                               </p>
                             </div>
