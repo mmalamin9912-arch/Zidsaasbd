@@ -818,7 +818,7 @@ export function deliveryZoneLabels(baseCity?: string | null): DeliveryZoneLabels
   const city = String(baseCity ?? '').trim() || 'Dhaka';
   return {
     inside: `Inside ${city} Fee`,
-    sub: `Sub-${city} / Sub-District Fee`,
+    sub: `Sub-${city} Area Fee`,
     outside: `Outside ${city} Fee`,
   };
 }
@@ -838,7 +838,7 @@ export function deliveryZoneHints(baseCity?: string | null): DeliveryZoneHints {
   const city = String(baseCity ?? '').trim() || 'Dhaka';
   return {
     inside: `${city} metro / your own city — courier city rate.`,
-    sub: `Optional separate rate for sub-areas around ${city} (saved as comma-separated sub-areas).`,
+    sub: `Optional separate rate for Sub-Areas around ${city} (saved as comma-separated Sub-Areas).`,
     outside: `All other districts — courier upazila rate.`,
   };
 }

@@ -826,14 +826,14 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
           <div className="space-y-2 bg-[#181B26] border border-[#00D68F]/35 p-4 rounded-2xl">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-semibold text-slate-300 block">
-                Sub-Districts around {shippingForm.baseCity || 'your district'}
+                Sub-Areas around {shippingForm.baseCity || 'your district'}
               </label>
               <span className="text-[10px] font-bold text-[#00D68F] bg-[#00D68F]/10 border border-[#00D68F]/25 px-2 py-0.5 rounded">
                 {shippingForm.subDhakaAreas.length} saved
               </span>
             </div>
             <p className="text-[10px] text-slate-500">
-              Tick the sub-districts around {shippingForm.baseCity || 'your district'} that
+              Tick the Sub-Areas around {shippingForm.baseCity || 'your district'} that
               cost the{' '}
               {shippingZoneLabels.sub.toLowerCase()} instead of the city rate. Only the
               ticked areas are saved — nothing is added on your behalf.

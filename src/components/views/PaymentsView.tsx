@@ -1352,20 +1352,20 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             </div>
           </div>
 
-          {/* ── Sub-Dhaka / Suburb area selection ─────────────────────────────
-              The MERCHANT decides exactly which areas count as "Sub-Dhaka".
+          {/* ── Sub-Area selection ─────────────────────────────
+              The MERCHANT decides exactly which areas count as "Sub-Area".
               Nothing is hardcoded on the storefront: the checkout matches the
               customer's selected area against THIS list (alias-aware, so
-              "Savar Sadar" still matches "Savar") and applies the Sub-Dhaka
+              "Savar Sadar" still matches "Savar") and applies the Sub-Area
               fee ONLY when the area is ticked here. Unticked areas pay the
               standard Inside-City fee. Leaving every box unticked means no
-              area is treated as a suburb. */}
+              area is treated as a Sub-Area. */}
           <div className="bg-[#181B26] border border-[#2E3548] p-4 rounded-xl space-y-3">
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
-                <span className="text-white font-semibold text-xs">Sub-Dhaka / Suburb Areas</span>
+                <span className="text-white font-semibold text-xs">Sub-Area / Suburb Areas</span>
                 <p className="text-[10px] text-slate-500 mt-0.5">
-                  Tick the areas that should pay the Sub-Dhaka fee. Unticked areas pay the standard Inside-City fee.
+                  Tick the areas that should pay the Sub-Area fee. Unticked areas pay the standard Inside-City fee.
                 </p>
               </div>
               <div className="flex items-center gap-2">

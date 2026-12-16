@@ -257,7 +257,7 @@ export function resolveDeliveryCharge(options: {
     : isInside ? product.insideFee : product.outsideFee;
   if (productFee !== null) {
     const label = zone === 'sub'
-      ? product.subLabel || 'Sub-Dhaka / Suburbs'
+      ? product.subLabel || 'Sub-Area / Suburbs'
       : isInside
         ? product.insideLabel || 'Inside City'
         : product.outsideLabel || 'Outside City';
@@ -270,7 +270,7 @@ export function resolveDeliveryCharge(options: {
       : isInside ? options.storeInsideFee : options.storeOutsideFee,
   );
   if (storeFee !== null) {
-    return { fee: storeFee, source: 'store', isInside, zone, label: zone === 'sub' ? 'Sub-Dhaka / Suburbs' : isInside ? 'Inside City' : 'Outside City', configured: true };
+    return { fee: storeFee, source: 'store', isInside, zone, label: zone === 'sub' ? 'Sub-Area / Suburbs' : isInside ? 'Inside City' : 'Outside City', configured: true };
   }
 
   // Nothing was ever configured for this zone. Report `configured: false` so the
@@ -280,7 +280,7 @@ export function resolveDeliveryCharge(options: {
     source: 'none',
     isInside,
     zone,
-    label: zone === 'sub' ? 'Sub-Dhaka / Suburbs' : isInside ? 'Inside City' : 'Outside City',
+    label: zone === 'sub' ? 'Sub-Area / Suburbs' : isInside ? 'Inside City' : 'Outside City',
     configured: false,
   };
 }

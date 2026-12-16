@@ -13,7 +13,11 @@ import { type BasketLine, readPersistedBasket } from '../lib/marketplaceBasket';
 import { notifyOrdersChanged } from '../lib/orderSync';
 import { loadShippingConfig } from '../lib/logisticsApi';
 import type { ShippingConfig } from '../lib/logisticsApi';
-import { normalizeCityName } from '../../lib/deliveryZones';
+import {
+  normalizeCityName,
+  resolveDeliveryZoneForCity,
+  deliveryZoneLabels,
+} from '../../lib/deliveryZones';
 import { resolveDeliveryCharge } from '../utils/deliveryCharges';
 
 /**
@@ -585,31 +589,28 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
   };
 
   // Per-vendor delivery: each merchant charges by THEIR store district vs the
-  // customer's district. An unconfigured older merchant defaults to Dhaka.
+  // customer's district. Uses the canonical resolver so Sub-Area is checked
+  // FIRST when the customer is in the same district as the seller, then Inside
+  // City, then Outside City — never the other way around.
   const perVendorDelivery = useMemo(() => {
     if (itemCount === 0) return [];
     return vendors.map((vendor) => {
       const cfg = vendorConfigs.get(vendor.vendorId);
       const merchantDistrict = String(cfg?.baseCity || '').trim();
-      const customerDistrictTrimmed = String(customerDistrict || '').trim();
-      const customerLower = customerDistrictTrimmed.toLowerCase();
-      const merchantLower = merchantDistrict.toLowerCase();
-      // Case-insensitive, trimmed match. "Dhaka City" matches "Dhaka", "dhaka"
-      // matches "Dhaka", etc. An empty merchant base city never forces "inside".
-      const sameCity =
-        merchantLower.length > 0 &&
-        (customerLower === merchantLower ||
-          customerLower.includes(merchantLower) ||
-          merchantLower.includes(customerLower));
-      const inSavedSubAreas = areaIsMerchantSubDistrict(cfg?.subDhakaAreas);
-      let zone: 'inside' | 'sub' | 'outside';
-      if (sameCity) {
-        zone = 'inside';
-      } else if (inSavedSubAreas) {
-        zone = 'sub';
-      } else {
-        zone = 'outside';
-      }
+      const zoneLabelsForVendor = deliveryZoneLabels(merchantDistrict || undefined);
+
+      // Canonical zone resolution:
+      //   1. Same district + area is a Sub-Area  → 'sub'   (Sub-Area rate)
+      //   2. Same district + area is not sub     → 'inside' (Inside City rate)
+      //   3. Different district                  → 'outside' (Outside City rate)
+      const resolution = resolveDeliveryZoneForCity({
+        city: customerDistrict || undefined,
+        area: customerArea || undefined,
+        baseCity: merchantDistrict || undefined,
+        subDhakaAreas: cfg?.subDhakaAreas,
+      });
+      const zone: 'inside' | 'sub' | 'outside' = resolution.zone;
+
       // Sum each product's own delivery charge for this zone. A product-level
       // charge always wins; the store's shipping config is the fallback; when
       // neither is configured the zone contributes ৳0 (never a hardcoded 60/120).
@@ -644,6 +645,12 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
         zone,
         fee,
         merchantDistrict,
+        zoneLabel:
+          zone === 'inside'
+            ? zoneLabelsForVendor.inside
+            : zone === 'sub'
+              ? zoneLabelsForVendor.sub
+              : zoneLabelsForVendor.outside,
       };
     });
   }, [vendors, vendorConfigs, customerDistrict, customerArea, itemCount]);
@@ -779,7 +786,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                 customerNote: form.note.trim() || undefined,
                 deliveryZone:
                   detectedZone === 'inside' ? 'Inside City'
-                    : detectedZone === 'sub' ? 'Sub-Dhaka / Suburbs'
+                    : detectedZone === 'sub' ? 'Sub-Area / Suburbs'
                       : 'Outside City',
                 customerDistrict: customerDistrict,
                 perVendorDelivery: perVendorDelivery,
@@ -1137,11 +1144,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                                       ? 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-100'
                                       : 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[9px] font-bold bg-slate-50 text-slate-700 border border-slate-100'}
                                 >
-                                  {d.zone === 'inside'
-                                    ? t('Inside City', 'শহরের ভিতরে')
-                                    : d.zone === 'sub'
-                                      ? t('Sub-Dhaka', 'সাব-ঢাকা')
-                                      : t('Outside City', 'শহরের বাইরে')}
+                                  {d.zoneLabel}
                                 </span>
                                 <span>{bdt(d.fee)}</span>
                               </span>
@@ -1433,11 +1436,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                           value={
                             bdt(d.fee) +
                             ' · ' +
-                            (d.zone === 'inside'
-                              ? t('Inside City', 'শহরের ভিতরে')
-                              : d.zone === 'sub'
-                                ? t('Sub-Dhaka', 'সাব-ঢাকা')
-                                : t('Outside City', 'শহরের বাইরে')) +
+                            d.zoneLabel +
                             ' (' +
                             d.merchantDistrict +
                             ')'

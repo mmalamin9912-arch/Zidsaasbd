@@ -55,9 +55,9 @@ export const PRODUCT_DELIVERY_ZONES: readonly DeliveryZoneDefinition[] = [
   },
   {
     key: 'sub',
-    label: 'Sub-Dhaka / Suburbs',
+    label: 'Sub-Area / Suburbs',
     hint: 'Optional separate rate for Keraniganj, Savar, Tongi, Demra, Uttarkhan, Rupganj, …',
-    checkoutLabel: 'Sub-Dhaka / Suburbs',
+    checkoutLabel: 'Sub-Area / Suburbs',
     required: false, // Sub stays optional: an unpriced Sub zone falls back to Inside fee.
     legacyNames: [
       'sub dhaka', 'sub-dhaka', 'subdhaka', 'suburbs', 'dhaka suburbs',
