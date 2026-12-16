@@ -468,6 +468,14 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
     window.setTimeout(() => setCopiedNumber(false), 1800);
   };
 
+  // Per-vendor Sub-Area selection: when the customer's district matches a
+  // seller's district, the seller's configured Sub-Areas are offered as a
+  // dropdown. The customer picks one (or none) — picking one applies the
+  // Sub-Area rate; leaving it blank falls back to Inside City for that vendor.
+  const [selectedSubArea, setSelectedSubArea] = useState<Map<string, string>>(
+    new Map()
+  );
+
   const [placing, setPlacing] = useState(false);
   /**
    * THE SUBMISSION LOCK.
@@ -589,27 +597,46 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
   };
 
   // Per-vendor delivery: each merchant charges by THEIR store district vs the
-  // customer's district. Uses the canonical resolver so Sub-Area is checked
-  // FIRST when the customer is in the same district as the seller, then Inside
-  // City, then Outside City — never the other way around.
+  // customer's district. The zone is resolved as:
+  //
+  //   1. Customer District === Seller District:
+  //      - Customer selected a Sub-Area  → 'sub'   (Sub-Area rate)
+  //      - No Sub-Area selected          → 'inside' (Inside City rate)
+  //   2. Customer District !== Seller District:
+  //      - District matches Inside City rule → 'inside'
+  //      - Otherwise                         → 'outside' (Outside City rate)
+  //
+  // Sub-Area selection is a deliberate customer choice via the dropdown below;
+  // it is never auto-detected from the free-text area field.
   const perVendorDelivery = useMemo(() => {
     if (itemCount === 0) return [];
     return vendors.map((vendor) => {
       const cfg = vendorConfigs.get(vendor.vendorId);
       const merchantDistrict = String(cfg?.baseCity || '').trim();
       const zoneLabelsForVendor = deliveryZoneLabels(merchantDistrict || undefined);
+      const customerLower = normalizeCityName(customerDistrict);
+      const merchantLower = normalizeCityName(merchantDistrict);
+      const sameDistrict =
+        Boolean(customerLower) &&
+        Boolean(merchantLower) &&
+        customerLower === merchantLower;
+      const vendorSubArea = selectedSubArea.get(vendor.vendorId);
+      const hasSubAreaSelection = Boolean(vendorSubArea && vendorSubArea.trim());
 
-      // Canonical zone resolution:
-      //   1. Same district + area is a Sub-Area  → 'sub'   (Sub-Area rate)
-      //   2. Same district + area is not sub     → 'inside' (Inside City rate)
-      //   3. Different district                  → 'outside' (Outside City rate)
-      const resolution = resolveDeliveryZoneForCity({
-        city: customerDistrict || undefined,
-        area: customerArea || undefined,
-        baseCity: merchantDistrict || undefined,
-        subDhakaAreas: cfg?.subDhakaAreas,
-      });
-      const zone: 'inside' | 'sub' | 'outside' = resolution.zone;
+      let zone: 'inside' | 'sub' | 'outside';
+      if (sameDistrict) {
+        zone = hasSubAreaSelection ? 'sub' : 'inside';
+      } else {
+        // Different district: use the canonical resolver for Inside City vs
+        // Outside City. Sub-Area is NOT offered across districts.
+        const resolution = resolveDeliveryZoneForCity({
+          city: customerDistrict || undefined,
+          area: customerArea || undefined,
+          baseCity: merchantDistrict || undefined,
+          subDhakaAreas: cfg?.subDhakaAreas,
+        });
+        zone = resolution.zone;
+      }
 
       // Sum each product's own delivery charge for this zone. A product-level
       // charge always wins; the store's shipping config is the fallback; when
@@ -624,20 +651,13 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
           storeSubFee: cfg?.subDhakaFee,
           storeOutsideFee: cfg?.outsideDhakaFee,
         });
-        // If the product has its own configured rate, use it.
-        // Otherwise, if the store has a configured rate, use that.
-        // Only add 0 (skip) when neither product nor store has a configured fee.
         if (resolved.source === 'product') {
           fee += resolved.fee;
         } else if (resolved.source === 'store') {
           fee += resolved.fee;
         } else if (resolved.configured) {
-          // Fallback: resolved.configured is true but source is 'none' — shouldn't happen
-          // but handle defensively by adding the fee anyway.
           fee += resolved.fee;
         }
-        // When configured: false, the fee stays 0 and does not contribute — this is
-        // intentional so unconfigured zones don't phantom-charge the shopper.
       }
       return {
         vendorId: vendor.vendorId,
@@ -645,6 +665,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
         zone,
         fee,
         merchantDistrict,
+        selectedSubArea: vendorSubArea || '',
         zoneLabel:
           zone === 'inside'
             ? zoneLabelsForVendor.inside
@@ -653,7 +674,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
               : zoneLabelsForVendor.outside,
       };
     });
-  }, [vendors, vendorConfigs, customerDistrict, customerArea, itemCount]);
+  }, [vendors, vendorConfigs, customerDistrict, customerArea, selectedSubArea, itemCount]);
 
   const totalDeliveryCharge = perVendorDelivery.reduce(
     (sum, d) => sum + d.fee,
@@ -786,7 +807,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                 customerNote: form.note.trim() || undefined,
                 deliveryZone:
                   detectedZone === 'inside' ? 'Inside City'
-                    : detectedZone === 'sub' ? 'Sub-Area / Suburbs'
+                    : detectedZone === 'sub' ? 'Sub-Area'
                       : 'Outside City',
                 customerDistrict: customerDistrict,
                 perVendorDelivery: perVendorDelivery,
@@ -1117,6 +1138,99 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                       )}
                     </div>
                   </label>
+                  {/* ── SUB-AREA SELECTOR (same district + seller has Sub-Areas) ── */}
+                  {perVendorDelivery.some(
+                    (d) =>
+                      d.zone === 'inside' &&
+                      vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0 &&
+                      normalizeCityName(d.merchantDistrict) ===
+                        normalizeCityName(customerDistrict)
+                  ) && (
+                    <div className="bg-[#fbfdff] rounded-xl border p-3 space-y-2" style={{ borderColor: THEME.line }}>
+                      <span className="text-[11px] font-bold text-slate-600">
+                        {t('Sub-Area selection', 'সাব-এরিয়া নির্বাচন')}
+                      </span>
+                      {perVendorDelivery
+                        .filter((d) => d.zone === 'inside')
+                        .filter(
+                          (d) =>
+                            vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0 &&
+                            normalizeCityName(d.merchantDistrict) ===
+                              normalizeCityName(customerDistrict)
+                        )
+                        .map((d) => {
+                          const cfg = vendorConfigs.get(d.vendorId);
+                          const subAreas = cfg?.subDhakaAreas || [];
+                          const current = d.selectedSubArea || '';
+                          return (
+                            <div key={d.vendorId} className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-slate-700">
+                                {d.vendorName}
+                              </span>
+                              <div className="relative">
+                                <button
+                                  type="button"
+                                  className="w-full flex items-center justify-between rounded-lg border px-3 py-2 text-[12.5px] text-slate-800 focus:border-[#3b2fd6] focus:outline-none transition"
+                                  style={{ borderColor: THEME.line, backgroundColor: '#fff' }}
+                                >
+                                  {current || t('Choose Sub-Area', 'সাব-er回答说 নিন')}
+                                  <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                                </button>
+                                <div className="z-50 rounded-xl border bg-white py-1 shadow-xl text-slate-900 max-h-48 overflow-y-auto" style={{ borderColor: THEME.line }}>
+                                  <button
+                                    key="__none__"
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedSubArea((m) => {
+                                        const next = new Map(m);
+                                        next.delete(d.vendorId);
+                                        return next;
+                                      })
+                                    }
+                                    className="w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-left transition cursor-pointer"
+                                  >
+                                    {t('None — Inside City', 'কোনোটিই নয় — Inside City')}
+                                    {!current && (
+                                      <Check className="w-3 h-3 shrink-0 text-[#3b2fd6]" />
+                                    )}
+                                  </button>
+                                  {subAreas.map((area) => (
+                                    <button
+                                      key={area}
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedSubArea((m) => {
+                                          const next = new Map(m);
+                                          next.set(d.vendorId, area);
+                                          return next;
+                                        })
+                                      }
+                                      className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] text-left transition cursor-pointer ${
+                                        current === area
+                                          ? 'font-bold bg-[#f4f5ff] text-[#3b2fd6]'
+                                          : 'text-slate-800 hover:bg-[#f4f5ff]'
+                                      }`}
+                                    >
+                                      {area}
+                                      {current === area && (
+                                        <Check className="w-3 h-3 shrink-0 text-[#3b2fd6]" />
+                                      )}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <p className="mt-0.5 text-[9.5px] text-slate-500">
+                                {t(
+                                  'Sub-Area fee applies when selected.',
+                                  'সাব-er回答说 élect kori ফি প্রযোজ্য হবে।'
+                                )}
+                              </p>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+
                   {/* ── AUTO-DETECTED DELIVERY BREAKDOWN (read-only) ── */}
                   <label className="block">
                     <span className="mb-1 flex items-center gap-1 text-[11px] font-bold text-slate-600">
@@ -1568,5 +1682,8 @@ const Row: React.FC<{ label: string; value: string }> = ({ label, value }) => (
 );
 
 export default MarketplaceCheckoutView;
+
+
+
 
 

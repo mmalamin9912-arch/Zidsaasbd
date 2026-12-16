@@ -851,7 +851,7 @@ export interface Order {
   district?: string;
   /** City / Area / Thana / এলাকা inside the district (Uttara, Mirpur, …). */
   cityArea?: string;
-  deliveryZone: 'Inside Dhaka' | 'Outside Dhaka' | 'Sub Dhaka';
+  deliveryZone: 'Inside City' | 'Outside City' | 'Sub-Area';
   address: string;
   platform?: 'Mobile web' | 'iOS App' | 'Android App' | 'Desktop Web' | 'POS';
   subtotalBDT?: number;
