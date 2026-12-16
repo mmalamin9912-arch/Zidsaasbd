@@ -656,6 +656,7 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
         fee,
         merchantDistrict,
         selectedSubArea: vendorSubArea || '',
+        sameDistrict,
         zoneLabel:
           zone === 'inside'
             ? 'Inside City'
@@ -1130,14 +1131,14 @@ export const MarketplaceCheckoutView: React.FC<Props> = ({ onBack, onOrderPlaced
                   </label>
                   {/* ── SUB-AREA SELECTOR (same district + seller has Sub-Areas) ── */}
                   {perVendorDelivery.some(
-                    (d) => d.zone === 'inside' && vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0
+                    (d) => d.sameDistrict && vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0
                   ) && (
                     <div className="bg-[#fbfdff] rounded-xl border p-3 space-y-2" style={{ borderColor: THEME.line }}>
                       <span className="text-[11px] font-bold text-slate-600">
                         {t('Sub-Area selection', 'সাব-এরিয়া নির্বাচন')}
                       </span>
                       {perVendorDelivery
-                        .filter((d) => d.zone === 'inside')
+                        .filter((d) => d.sameDistrict)
                         .filter(
                           (d) => vendorConfigs.get(d.vendorId)?.subDhakaAreas?.length > 0
                         )
