@@ -10,8 +10,6 @@ import {
   getDistrictAreas,
   isSubDhakaArea,
   resolveDeliveryZoneForCity,
-  deliveryZoneLabels,
-  deliveryZoneHints,
   normalizeCityName,
   normalizeDistrictName,
 } from '../../lib/deliveryZones';
@@ -2458,12 +2456,11 @@ The render below must not guess. A merchant may paste
 
   // Customer-visible delivery-fee labels derived from the merchant's base city
   // so the checkout is never hardcoded to "Dhaka" (e.g. Khulna → "Inside Khulna Fee").
-  const checkoutZoneLabels = React.useMemo(() => deliveryZoneLabels(merchantBaseCity), [
-    merchantBaseCity,
-  ]);
-  const checkoutZoneHints = React.useMemo(() => deliveryZoneHints(merchantBaseCity), [
-    merchantBaseCity,
-  ]);
+  const checkoutZoneLabels = React.useMemo(() => ({
+    inside: 'Inside Area',
+    sub: custCityArea.trim() ? `Sub Area — ${custCityArea.trim()}` : 'Sub Area',
+    outside: 'Outside Area',
+  }), [custCityArea]);
 
   /**
    * The area options for the district the customer picked. Empty means this
@@ -2479,10 +2476,11 @@ The render below must not guess. A merchant may paste
     const direct = checkoutCityAreas[custDistrict];
     const builtIn =
       Array.isArray(direct) && direct.length > 0 ? direct : getDistrictAreas(custDistrict);
-    const subAreas =
-      custDistrict === zoneBaseCity && merchantSubDhakaAreas
-        ? [...merchantSubDhakaAreas]
-        : [];
+    const isMerchantBaseDistrict =
+      Boolean(zoneBaseCity) && normalizeCityName(custDistrict) === normalizeCityName(zoneBaseCity);
+    const subAreas = isMerchantBaseDistrict && merchantSubDhakaAreas
+      ? [...merchantSubDhakaAreas]
+      : [];
     return [...new Set([...builtIn, ...subAreas])];
   }, [checkoutCityAreas, custDistrict, zoneBaseCity, merchantSubDhakaAreas]);
 
@@ -2502,8 +2500,7 @@ The render below must not guess. A merchant may paste
    */
   const deliveryZoneResolution = resolveDeliveryZoneForCity({
     city: custDistrict,
-    // The AREA (not just the district) decides whether this is a suburb: a
-    // Dhaka customer picking "Savar" is charged the Sub-Dhaka rate.
+    // Seller-configured sub-areas only qualify within their own base district.
     area: custCityArea,
     // A real district only — see `zoneBaseCity` (placeholder refs like 'bd'
     // must never force "Outside City").
@@ -2585,6 +2582,18 @@ The render below must not guess. A merchant may paste
     storefrontShippingConfig?.subDhakaFee,
     storefrontCodConfig?.subDhakaFee,
   );
+  const selectedSubAreaFee = (() => {
+    if (deliveryZoneResolution.zone !== 'sub') return null;
+    const configuredFees = (storefrontShippingConfig as any)?.subDistrictFees
+      ?? (storefrontShippingConfig as any)?.sub_district_fees
+      ?? (storefrontCodConfig as any)?.subDistrictFees
+      ?? (storefrontCodConfig as any)?.sub_district_fees;
+    if (!configuredFees || typeof configuredFees !== 'object' || Array.isArray(configuredFees)) return null;
+    const selectedAreaKey = normalizeCityName(custCityArea);
+    const matchingFee = Object.entries(configuredFees as Record<string, unknown>)
+      .find(([area]) => normalizeCityName(area) === selectedAreaKey)?.[1];
+    return readMerchantFee(matchingFee);
+  })();
   const storeOutsideFee = readMerchantFee(
     storefrontDeliveryFees?.outside,
     storefrontShippingConfig?.outsideDhakaFee,
@@ -2595,7 +2604,7 @@ The render below must not guess. A merchant may paste
   // the merchant never priced Sub-Dhaka (the Inside fee).
   const zoneArgument = (area: 'inside' | 'sub' | 'outside') =>
     area === 'inside' ? 'dhaka' : area === 'sub' ? 'sub' : 'outside';
-  const effectiveSubFee = storeSubFee ?? storeInsideFee;
+  const effectiveSubFee = selectedSubAreaFee ?? storeSubFee ?? storeInsideFee;
 
   // Free-shipping offer: when the cart total reaches the merchant's threshold
   // the delivery charge is waived. This threshold was previously saved by three
@@ -3376,10 +3385,7 @@ The render below must not guess. A merchant may paste
       // Sub-Dhaka is recorded as its own zone so the merchant, the courier sheet
       // and every report can see that a suburban rate (not the core city rate)
       // was charged.
-      deliveryZone:
-        effectiveShippingArea === 'inside' ? 'Inside Dhaka'
-          : effectiveShippingArea === 'sub' ? 'Sub Dhaka'
-            : 'Outside Dhaka',
+      deliveryZone: effectiveZoneLabel,
       address: custAddress,
       platform: 'Mobile web',
       totalBDT: total,
@@ -5490,7 +5496,7 @@ The render below must not guess. A merchant may paste
                           className="w-full rounded-xl px-3.5 py-2.5 bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-amber-400 disabled:opacity-60 disabled:cursor-not-allowed"
                         >
                           <option value="">
-                            {custDistrict ? 'Select area / thana' : 'Select a district first'}
+                            {custDistrict ? 'Select area / clear sub-area' : 'Select a district first'}
                           </option>
                           {areaOptionsForDistrict.map((area) => (
                             <option key={area} value={area}>

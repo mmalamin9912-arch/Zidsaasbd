@@ -8964,7 +8964,9 @@ app.get('/api/storefront/:slug?', async (req, res) => {
           (codConfig as any)?.subDhakaAreas,
         ];
         for (const list of candidates) {
-          if (Array.isArray(list) && list.length > 0) {
+          // Preserve an explicitly empty seller list: it means this store has
+          // no sub-area options, not that checkout should restore global defaults.
+          if (Array.isArray(list)) {
             return list.map((a: any) => String(a ?? '').trim()).filter(Boolean);
           }
         }

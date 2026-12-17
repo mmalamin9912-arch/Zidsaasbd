@@ -608,11 +608,10 @@ function subDhakaKeys(): ReadonlySet<string> {
  */
 export function isSubDhakaArea(area: unknown, customAreas?: readonly string[]): boolean {
   // A merchant-provided selection wins outright: it IS the definition of which
-  // areas this store prices as suburbs. An empty list means "none configured"
-  // and falls back to the built-in list (so a fresh merchant still gets the
-  // sensible defaults) — pass `[]` explicitly only when "no suburbs" is wanted.
-  if (customAreas && customAreas.length > 0) {
-    return matchesAreaList(area, customAreas);
+  // areas this store prices as suburbs. An explicit empty list means none are
+  // configured; only an omitted list uses the legacy built-in defaults.
+  if (customAreas !== undefined) {
+    return customAreas.length > 0 && matchesAreaList(area, customAreas);
   }
   return matchesAreaList(area, SUB_DHAKA_AREAS);
 }
@@ -710,14 +709,24 @@ export function resolveDeliveryZoneForCity(options: {
   const area = String(options.area ?? '').trim();
   const hasBaseCity = Boolean(baseCity) && Boolean(normalizeCityName(baseCity));
   const subAreas = options.subDhakaAreas;
-  // An area from ANY district is checked, so a customer who picks Gazipur →
-  // Tongi (or Narayanganj → Rupganj) is priced as a Dhaka suburb too. Even
-  // when the district itself is suburban (Savar / Keraniganj are their own
-  // upazila entries on some courier sheets) the area check still wins.
-  // With a merchant selection, ONLY the selected areas qualify; anything else
-  // falls back to the standard Inside-City rate.
-  const isSubDhaka =
-    isSubDhakaArea(area, subAreas) || (Boolean(area) && isSubDhakaArea(city, subAreas));
+  const isBaseCity = Boolean(city) && normalizeCityName(city) === normalizeCityName(baseCity);
+
+  // The district is authoritative: an area name can never turn an outside
+  // district into a cheaper inside/sub-area delivery. Sub-area matching only
+  // applies within the merchant's own base city.
+  if (hasBaseCity && city && !isBaseCity) {
+    return {
+      zone: 'outside',
+      insideAllowed: false,
+      subAllowed: false,
+      outsideAllowed: true,
+      isBaseCity: false,
+      hasBaseCity: true,
+      isSubDhaka: false,
+    };
+  }
+
+  const isSubDhaka = isBaseCity && isSubDhakaArea(area, subAreas);
 
   if (isSubDhaka) {
     return {
@@ -755,7 +764,6 @@ export function resolveDeliveryZoneForCity(options: {
     };
   }
 
-  const isBaseCity = normalizeCityName(city) === normalizeCityName(baseCity);
   return isBaseCity
     ? {
         zone: 'inside',
