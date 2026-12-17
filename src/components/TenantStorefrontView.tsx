@@ -2430,6 +2430,20 @@ The render below must not guess. A merchant may paste
   })();
 
   /**
+   * Does the district the customer picked match the store's base city?
+   *
+   * ONE predicate for the WHOLE checkout: the helper text, the Delivery Zone
+   * box and the fee resolver all read this, so a district can never be
+   * described as "outside our city" while the zone box quotes the inside fee.
+   * Empty / unresolvable base city → `null` (the store never said where it is),
+   * which is NOT a match.
+   */
+  const districtMatchesBaseCity: boolean | null = React.useMemo(() => {
+    if (!zoneBaseCity || !custDistrict) return null;
+    return normalizeCityName(custDistrict) === normalizeCityName(zoneBaseCity);
+  }, [zoneBaseCity, custDistrict]);
+
+  /**
    * The merchant's OWN Sub-Dhaka area selection from their COD settings.
    *
    * The checkout does NOT hardcode which areas are suburbs: the merchant picks
@@ -2454,13 +2468,14 @@ The render below must not guess. A merchant may paste
     return undefined;
   })();
 
-  // Customer-visible delivery-fee labels derived from the merchant's base city
-  // so the checkout is never hardcoded to "Dhaka" (e.g. Khulna → "Inside Khulna Fee").
+  // The three customer-visible zone names. They are fixed, district-agnostic
+  // labels — the checkout is never hardcoded to "Dhaka", and the label the
+  // customer reads always comes from the SAME resolved zone as the fee.
   const checkoutZoneLabels = React.useMemo(() => ({
     inside: 'Inside Area',
-    sub: custCityArea.trim() ? `Sub Area — ${custCityArea.trim()}` : 'Sub Area',
+    sub: 'Sub Area',
     outside: 'Outside Area',
-  }), [custCityArea]);
+  }), []);
 
   /**
    * The area options for the district the customer picked. Empty means this
@@ -2512,6 +2527,26 @@ The render below must not guess. A merchant may paste
   });
 
   /**
+   * The SINGLE source of truth for which zone this checkout is in.
+   *
+   * The district decides it and nothing else can override it:
+   *   • district !== store base city  → `outside` (no sub-area, no inside fee)
+   *   • base city + a seller sub-area → `sub`
+   *   • base city, no sub-area        → `inside`
+   *
+   * The label, the fee and the order summary all read THIS value, so the
+   * Delivery Zone box can never show `Inside Area` for a Cumilla customer
+   * while the helper text below says the Outside fee applies. `false` marks
+   * "the store never configured a base city", where the resolver's own
+   * answer stands.
+   */
+  const storefrontDeliveryZone: 'inside' | 'sub' | 'outside' = (() => {
+    if (districtMatchesBaseCity === false) return 'outside';
+    if (districtMatchesBaseCity === null) return deliveryZoneResolution.zone;
+    return deliveryZoneResolution.isSubDhaka ? 'sub' : 'inside';
+  })();
+
+  /**
    * Apply a district. The zone is re-resolved automatically from the district +
    * area (see `deliveryZoneResolution`) — picking a district outside the merchant's
    * base city forces the Outside-City rate, and picking the merchant's own city
@@ -2537,7 +2572,7 @@ The render below must not guess. A merchant may paste
   // The zone actually applied to the order. It is ALWAYS resolved from the
   // district + area — never from a customer-held choice — so a shopper can
   // never tick the cheaper Inside-City option from a district they do not live in.
-  const effectiveShippingArea: 'inside' | 'sub' | 'outside' = deliveryZoneResolution.zone;
+  const effectiveShippingArea: 'inside' | 'sub' | 'outside' = storefrontDeliveryZone;
 
   // ── Delivery charge ───────────────────────────────────────────────────────
   //
@@ -2583,7 +2618,7 @@ The render below must not guess. A merchant may paste
     storefrontCodConfig?.subDhakaFee,
   );
   const selectedSubAreaFee = (() => {
-    if (deliveryZoneResolution.zone !== 'sub') return null;
+    if (storefrontDeliveryZone !== 'sub') return null;
     const configuredFees = (storefrontShippingConfig as any)?.subDistrictFees
       ?? (storefrontShippingConfig as any)?.sub_district_fees
       ?? (storefrontCodConfig as any)?.subDistrictFees
@@ -2722,9 +2757,16 @@ The render below must not guess. A merchant may paste
   const subConfigured = subArea.configured;
   const outsideConfigured = outsideArea.configured;
 
-  // Human-readable zone label for the order review / summary lines.
-  const zoneLabel = (area: 'inside' | 'sub' | 'outside'): string =>
-    area === 'inside' ? checkoutZoneLabels.inside : area === 'sub' ? checkoutZoneLabels.sub : checkoutZoneLabels.outside;
+  // Human-readable zone label for the order review / summary lines. The label
+  // is derived from the SAME zone the fee was resolved for, so `Sub Area`
+  // carries the selected seller sub-area name the customer actually picked.
+  const zoneLabel = (area: 'inside' | 'sub' | 'outside'): string => {
+    if (area === 'sub') {
+      const selectedSubArea = custCityArea.trim();
+      return selectedSubArea ? `${checkoutZoneLabels.sub} — ${selectedSubArea}` : checkoutZoneLabels.sub;
+    }
+    return area === 'inside' ? checkoutZoneLabels.inside : checkoutZoneLabels.outside;
+  };
   const effectiveZoneLabel = zoneLabel(effectiveShippingArea);
   const effectiveZoneFee = effectiveShippingArea === 'inside'
     ? insideAreaFee
@@ -5527,11 +5569,11 @@ The render below must not guess. A merchant may paste
                       data-testid="checkout-zone-hint"
                       className="text-[11px] font-medium text-amber-300"
                     >
-                      {deliveryZoneResolution.isSubDhaka
-                        ? `You selected ${[custCityArea, custDistrict].filter(Boolean).join(', ')} — a sub-area. Delivery applies the ${checkoutZoneLabels.sub}.`
-                        : deliveryZoneResolution.isBaseCity
-                          ? `You selected ${custDistrict} — our city. Delivery applies the ${checkoutZoneLabels.inside}.`
-                          : `You selected ${custDistrict} — outside our city (${zoneBaseCity || merchantBaseCity || 'our base city'}). Delivery applies the ${checkoutZoneLabels.outside}.`}
+                      {effectiveShippingArea === 'sub'
+                        ? `You selected ${[custCityArea, custDistrict].filter(Boolean).join(', ')} — a seller sub-area. Delivery applies the ${checkoutZoneLabels.sub}.`
+                        : effectiveShippingArea === 'outside'
+                          ? `You selected ${custDistrict} — outside our city (${zoneBaseCity || merchantBaseCity || 'our base city'}). Delivery applies the ${checkoutZoneLabels.outside}.`
+                          : `You selected ${custDistrict} — our city. Delivery applies the ${checkoutZoneLabels.inside}.`}
                     </p>
                   )}
 
