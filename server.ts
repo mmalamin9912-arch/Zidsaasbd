@@ -41,8 +41,13 @@ async function startServer() {
     // HTML there as "blocked by robots.txt"). The route above always matches.
     app.get('*', (req, res) => {
       if (/^\/robots\.txt$/i.test(req.path)) {
+        // Served by the same Express app, so the sitemap lives on this request's
+        // own host - never a hardcoded deployment domain.
+        const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').trim();
+        const sitemapUrl = host ? `${proto}://${host}/sitemap.xml` : '/sitemap.xml';
         res.status(200).type('text/plain').send(
-          'User-agent: *\nAllow: /\nSitemap: https://zid-marketplace.onrender.com/sitemap.xml\n'
+          `User-agent: *\nAllow: /\nSitemap: ${sitemapUrl}\n`
         );
         return;
       }

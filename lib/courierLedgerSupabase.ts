@@ -4,7 +4,7 @@
  * THE PRODUCTION FAILURE THIS FIXES
  * ---------------------------------------------------------------------------
  * The courier ledger used to be written ONLY to MongoDB. The deployed runtime
- * (`zid-marketplace.onrender.com`) reports `provider: "Supabase Data Layer"`,
+ * reports `provider: "Supabase Data Layer"`,
  * and there MongoDB is optional / often unreachable. So:
  *
  *   • `recordCourierDispatchAttempt()` returned `{ok:false}` (“MongoDB is

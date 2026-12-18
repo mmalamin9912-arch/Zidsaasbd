@@ -10,13 +10,7 @@
       "maxDuration": 30
     }
   },
-  "redirects": [
-    {
-      "source": "/((?!google14a1f9eaabc43dba\\.html|marketplace/google14a1f9eaabc43dba\\.html|robots\\.txt|sitemap\\.xml).*)",
-      "destination": "https://zid-marketplace.onrender.com/$1",
-      "statusCode": 301
-    }
-  ],
+
   "rewrites": [
     {
       "source": "/api/(.*)",

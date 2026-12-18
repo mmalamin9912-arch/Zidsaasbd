@@ -1234,8 +1234,10 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
  * internal address, a preview URL), and GSC ignores a Sitemap line that is not
  * an absolute URL on the verified property.
  */
-const PUBLIC_SITEMAP_URL = 'https://zid-marketplace.onrender.com/sitemap.xml';
-const PUBLIC_SITE_ORIGIN = PUBLIC_SITEMAP_URL.replace(/\/sitemap\.xml$/, '');
+const PUBLIC_SITE_ORIGIN = String(
+  process.env.PUBLIC_SITE_URL || process.env.SITE_URL || process.env.APP_URL || 'https://zidbdsaas.com'
+).trim().replace(/\/+$/, '');
+const PUBLIC_SITEMAP_URL = `${PUBLIC_SITE_ORIGIN}/sitemap.xml`;
 
 /**
  * Hosts that must never appear in a crawler-facing URL: loopback and any
@@ -1253,12 +1255,11 @@ const INTERNAL_HOST_PATTERN = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+
 const ROBOTS_TXT_BODY = [
   'User-agent: *',
   'Allow: /',
-  `Sitemap: ${PUBLIC_SITEMAP_URL}`,
   '',
 ].join('\n');
 
 /** Send the canonical robots.txt: 200, strong text/plain, exact bytes. */
-function sendRobotsTxt(res: express.Response): void {
+function sendRobotsTxt(res: express.Response, _req?: express.Request): void {
   res.status(200);
   // `res.type('text/plain')` alone is not enough: Express only sets a media type
   // with NO charset on that call, and our global `res.json` `Content-Type`
@@ -1272,11 +1273,19 @@ function sendRobotsTxt(res: express.Response): void {
   // Cached at the CDN, but only for an hour: a stale robots.txt is how a crawl
   // verdict got stuck on the old Disallow rules. Proxies/crawlers revalidate.
   res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.send(ROBOTS_TXT_BODY);
+  // The Sitemap line points at the host that served this file, so the app
+  // advertises its own deployment (Vercel / custom domain) rather than any
+  // hardcoded origin.
+  let sitemapUrl = PUBLIC_SITEMAP_URL;
+  try {
+    const origin = siteOrigin(_req);
+    if (origin) sitemapUrl = `${origin}/sitemap.xml`;
+  } catch { /* keep the configured fallback */ }
+  res.send(ROBOTS_TXT_BODY.replace(/\n$/, `\nSitemap: ${sitemapUrl}\n`));
 }
 
-app.get('/robots.txt', (_req, res) => sendRobotsTxt(res));
-app.head('/robots.txt', (_req, res) => sendRobotsTxt(res));
+app.get('/robots.txt', (req, res) => sendRobotsTxt(res, req));
+app.head('/robots.txt', (req, res) => sendRobotsTxt(res, req));
 
 /*
  * MIDDLEWARE fallback, so EVERY spelling reaches the same answer.
@@ -1298,7 +1307,7 @@ app.use((req, res, next) => {
     return next();
   }
   if (name.replace(/\.+/g, '.').toLowerCase() !== 'robots.txt') return next();
-  return sendRobotsTxt(res);
+  return sendRobotsTxt(res, req);
 });
 
 /*
@@ -28261,7 +28270,7 @@ app.get('/api/admin/courier-orders', async (req, res) => {
     /*
      * THE DISPATCH LEDGER — the real source of this list.
      *
-     * PRODUCTION READS SUPABASE. `zid-marketplace.onrender.com` reports
+     * PRODUCTION READS SUPABASE. The deployed runtime reports
      * `provider: "Supabase Data Layer"`; MongoDB may be absent there, and this
      * route used to read ONLY `mongoose.connection.db`, so it answered
      * `orders: []` and the portal showed “NO COURIER ORDERS YET” even after a

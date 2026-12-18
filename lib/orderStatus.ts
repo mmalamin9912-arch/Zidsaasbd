@@ -846,7 +846,7 @@ export async function recordCourierDispatchAttempt(input: CourierDispatchAttempt
   /*
    * THE ROW IS BUILT FIRST, THEN WRITTEN TO BOTH STORES INDEPENDENTLY.
    *
-   * Production (`zid-marketplace.onrender.com`) runs on Supabase/PostgREST and
+   * Production runs on Supabase/PostgREST and
    * MongoDB may be missing or unreachable. The previous version returned early
    * with `MONGODB_URI is not set` / `MongoDB is unavailable` BEFORE anything was
    * persisted, so every "Send to Courier" click (including the 11:10 one for

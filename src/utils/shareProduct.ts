@@ -1,10 +1,10 @@
 /**
  * Build a shareable, deep-linked URL for a single product on the main
- * marketplace origin (e.g. https://zid-marketplace.onrender.com).
+ * marketplace origin (e.g. https://zidbdsaas.com).
  *
  * IMPORTANT: this never prepends a store slug as a subdomain. The link stays
- * on the current main origin and routes by path + query, so it works on
- * onrender.com, vercel.app, or the root domain alike.
+ * on the current main origin (`window.location.origin`) and routes by path +
+ * query, so it works on vercel.app, a preview URL, or the root domain alike.
  *
  * The deep link is `/marketplace?product=<id>`. App.tsx reads the `product`
  * param and hands `initialProductId` to MegaMarketplaceView, which opens that

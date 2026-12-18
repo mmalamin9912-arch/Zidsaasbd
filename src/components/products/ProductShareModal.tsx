@@ -2,9 +2,9 @@
  * Product share modal — one-click copy/share of a shareable product link.
  *
  * The link is built by `buildProductShareUrl()` on the CURRENT MAIN ORIGIN
- * (`window.location.origin`), never on a store-slug subdomain: an onrender.com
- * deployment stays on `https://…onrender.com/marketplace?product=<id>` with
- * plain path/query routing.
+ * (`window.location.origin`), never on a store-slug subdomain: any deployment
+ * (vercel.app or custom domain) stays on
+ * `https://<current-host>/marketplace?product=<id>` with plain path/query routing.
  */
 import React, { useState } from 'react';
 import { X, Copy, Check, Share2, Facebook, Instagram, Youtube, Twitter } from 'lucide-react';
