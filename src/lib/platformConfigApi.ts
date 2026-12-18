@@ -8,6 +8,7 @@
  */
 
 import type { AdminPaymentGatewayConfig, AuditLog, PlatformSecuritySettings, PlatformSettings } from '../types';
+import { SUPPORT_EMAIL } from './supportEmail';
 
 async function safeJson<T>(res: Response): Promise<T | null> {
   try {
@@ -78,7 +79,7 @@ export interface SupportContactConfig {
  */
 export const DEFAULT_SUPPORT_CONTACT: SupportContactConfig = {
   supportPhone: '+8801844990011',
-  supportEmail: 'support@zid.com',
+  supportEmail: SUPPORT_EMAIL,
   whatsappNumber: '8801844990011',
   termsUrl: '',
   platformRules: '',
@@ -112,12 +113,19 @@ export function resolveSupportConfig(config: PlatformConfigDocument | null | und
     settings.support_contact_phone,
     DEFAULT_SUPPORT_CONTACT.supportPhone
   );
-  const supportEmail = firstString(
+  // The OFFICIAL platform support inbox is the canonical address on Seller /
+  // Admin surfaces. A legacy stored value (e.g. the old `support@zid.com` that
+  // may still sit in platform_config) must never shadow it; an operator who
+  // deliberately saved the official address keeps their value.
+  const storedEmail = firstString(
     settings.supportEmail,
     settings.supportContactEmail,
-    settings.support_contact_email,
-    DEFAULT_SUPPORT_CONTACT.supportEmail
+    settings.support_contact_email
   );
+  const officialEmail = DEFAULT_SUPPORT_CONTACT.supportEmail;
+  const isLegacyEmail =
+    !storedEmail || /^support@zid\.com$/i.test(storedEmail) || !storedEmail.includes('@');
+  const supportEmail = isLegacyEmail ? officialEmail : storedEmail;
 
   // Derive the WhatsApp number from the support phone when it is not set
   // explicitly, so a merchant who fills in one field still gets a wa.me link.

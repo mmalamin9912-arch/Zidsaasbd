@@ -25,7 +25,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, FileText, Phone, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, FileText, Mail, Phone, ShieldCheck } from 'lucide-react';
 import { loadStorefrontModules } from '../lib/storeModulesApi';
 import type { CustomPage } from '../lib/storeModulesApi';
 import { resolveActiveStoreSlug } from '../lib/activeStore';
@@ -40,6 +40,13 @@ export interface StorefrontPageViewProps {
   storeName?: string;
   /** Live merchant record, used for the contact block and store branding. */
   merchant?: Record<string, any> | null;
+  /**
+   * Official PLATFORM support email — passed ONLY for platform-level policy
+   * pages (e.g. `/store/marketplace/pages/terms-of-service`). Tenant pages
+   * (`/e/:storeSlug/...`) must leave this undefined so the storefront shows
+   * ONLY the seller's own contact details.
+   */
+  platformSupportEmail?: string;
   /** Navigate back to the storefront without a full reload. */
   onNavigateHome?: () => void;
 }
@@ -215,6 +222,7 @@ export function StorefrontPageView({
   storeSlug,
   storeName,
   merchant,
+  platformSupportEmail,
   onNavigateHome,
 }: StorefrontPageViewProps) {
   const target = normalizeSlug(slug);
@@ -292,6 +300,9 @@ export function StorefrontPageView({
       : savedPage?.title || fallback.title;
   const phone = String(merchant?.supportPhone || merchant?.phone || '').trim();
   const email = String(merchant?.supportEmail || merchant?.email || '').trim();
+  // Platform-only support inbox (marketplace legal pages); never shown on a
+  // tenant storefront page where `platformSupportEmail` is undefined.
+  const platformEmail = String(platformSupportEmail || '').trim();
 
   useEffect(() => {
     document.title = title ? `${title} — ${displayName}` : displayName;
@@ -354,7 +365,7 @@ export function StorefrontPageView({
             </div>
           )}
 
-          {(phone || email) && (
+          {(phone || email || platformEmail) && (
             <div className="mt-8 pt-5 border-t border-slate-100">
               <h2 className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2">
                 Contact
@@ -373,6 +384,14 @@ export function StorefrontPageView({
                     <FileText className="w-3.5 h-3.5 text-slate-400" />
                     <a href={`mailto:${email}`} className="hover:underline">
                       {email}
+                    </a>
+                  </div>
+                )}
+                {platformEmail && (
+                  <div className="flex items-center gap-2 text-xs text-slate-700">
+                    <Mail className="w-3.5 h-3.5 text-slate-400" />
+                    <a href={`mailto:${platformEmail}`} className="hover:underline">
+                      {platformEmail}
                     </a>
                   </div>
                 )}

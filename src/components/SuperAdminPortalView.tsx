@@ -7,6 +7,7 @@ import LiveThemePreview from './LiveThemePreview';
 import { resolveLayoutForTheme, LAYOUT_LABELS } from '../lib/themeRegistry';
 import { readAndDownscaleImage } from '../utils/imageUtils';
 import { fetchAuditLogs } from '../lib/platformConfigApi';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../lib/supportEmail';
 import { saveBroadcastDetailed } from '../lib/supportCommsApi';
 import { MarketplaceStudioPanel } from './admin/MarketplaceStudioPanel';
 import { MasterCategoryPanel } from './admin/MasterCategoryPanel';
@@ -1364,7 +1365,14 @@ export const SuperAdminPortalView: React.FC<SuperAdminPortalViewProps> = ({
   // MongoDB), so without this effect the form would keep showing the seed data
   // and a save would overwrite the loaded configuration.
   useEffect(() => {
-    setSettingsForm(platformSettings);
+    // Normalise a legacy placeholder support email to the official inbox so the
+    // Admin Panel form always shows (and re-saves) the canonical address.
+    const email = String((platformSettings as any)?.supportEmail || '').trim();
+    if (!email || /^support@zid\.com$/i.test(email)) {
+      setSettingsForm({ ...(platformSettings as any), supportEmail: SUPPORT_EMAIL });
+    } else {
+      setSettingsForm(platformSettings);
+    }
   }, [platformSettings]);
 
   useEffect(() => {
@@ -5550,7 +5558,7 @@ if (m.storeSlug) {
                           value={settingsForm.supportEmail}
                           onChange={(e) => setSettingsForm({...settingsForm, supportEmail: e.target.value})}
                           className="w-full bg-[#181B26] border border-[#3A435E] rounded-xl px-4 py-2.5 text-sm text-white focus:ring-2 focus:ring-indigo-500/50 outline-none"
-                          placeholder="support@..."
+                          placeholder="zidsaasbd.support@gmail.com"
                         />
                       </div>
                     </div>
@@ -5562,6 +5570,21 @@ if (m.storeSlug) {
                         className="w-full bg-[#181B26] border border-[#3A435E] rounded-xl px-4 py-2.5 text-sm text-white focus:ring-2 focus:ring-indigo-500/50 outline-none min-h-[80px] resize-none"
                         placeholder="Enter full office address..."
                       />
+                    </div>
+                    {/* Official platform support inbox — shown in the Admin Panel
+                        as the canonical sender/support address for automated
+                        emails. Never rendered on merchant storefronts. */}
+                    <div className="flex flex-col gap-1 rounded-xl border border-[#3A435E] bg-[#181B26] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <div className="text-[10px] uppercase font-black text-slate-500">Official Platform Support Email</div>
+                        <a
+                          href={SUPPORT_EMAIL_MAILTO}
+                          className="text-sm font-bold text-[#D4AF37] hover:underline break-all"
+                        >
+                          {SUPPORT_EMAIL}
+                        </a>
+                      </div>
+                      <span className="text-[10px] text-slate-500">Used in automated platform emails (From / Reply-To)</span>
                     </div>
                   </div>
                 </div>

@@ -123,7 +123,7 @@ import {
   writeSubscriptionRequest,
   writeThemeRequest,
 } from './adminRequests.js';
-import { pick, toNumber } from './hybridDb.js';
+import { pick, toNumber, querySupabaseTable } from './hybridDb.js';
 // Shared Bangladesh delivery-zone rules. The server resolves the merchant's
 // base city and the canonical delivery fees for the storefront payload; the
 // browser bundle imports the SAME module so the checkout's zone picker and
@@ -307,7 +307,7 @@ import { PLACEHOLDER_IMAGE } from '../src/utils/imageFallback.js';
 // Central email transport (Resend first, SMTP/Nodemailer fallback). Every
 // broadcast and automation-trigger email goes through `sendEmail` so delivery
 // attempts and failures produce one consistent, greppable log line.
-import { sendEmail, isEmailConfigured, buildBrandedEmailHtml, escapeHtml, paragraphsFromText } from './emailService.js';
+import { sendEmail, isEmailConfigured, buildBrandedEmailHtml, escapeHtml, paragraphsFromText, OFFICIAL_SUPPORT_EMAIL } from './emailService.js';
 import {
   notifyMerchantCourierUpdate,
   normaliseWhatsAppNumber,
@@ -348,8 +348,8 @@ import {
 /**
  * Resolve the real email addresses of the merchants a broadcast/notification
  * should reach. Accepts a mix of store ids / slugs / emails and looks each up
- * across both Mongo collections ('stores' and 'merchants'). When `cohort` is
- * 'all' (no explicit ids), EVERY merchant email in the database is returned —
+ * across MongoDB ('stores' and 'merchants') AND Supabase ('stores'). When
+ * `cohort` is 'all' (no explicit ids), EVERY merchant email found is returned —
  * the audience filter ('free_trial' / 'paid') is applied to the rows so a
  * Free-Trial broadcast never lands in a paid merchant's inbox.
  */
@@ -399,6 +399,25 @@ async function resolveBroadcastRecipients(options: {
     console.warn('[Email] recipient lookup error:', err?.message || err);
   }
 
+  // Supabase is the canonical store for newer signups — include it so an
+  // "all sellers" notification actually reaches merchants only present there.
+  try {
+    const supa = await querySupabaseTable<Record<string, any>>('stores', { limit: 2000 });
+    for (const row of supa.rows || []) {
+      const cohort = String(options.audienceFilter || 'all');
+      if (cohort === 'paid' && String(row?.subscription_status || '').toLowerCase() !== 'active') continue;
+      if (cohort === 'free_trial') {
+        const plan = String(row?.subscription_plan || row?.subscriptionPlan || '').toLowerCase();
+        const status = String(row?.subscription_status || '').toLowerCase();
+        const isTrial = ['free_trial', 'trial', ''].includes(plan) || ['', 'trial', 'pending_approval'].includes(status);
+        if (!isTrial) continue;
+      }
+      addRow(row);
+    }
+  } catch (err: any) {
+    console.warn('[Email] Supabase recipient lookup warning:', err?.message || err);
+  }
+
   return [...out.values()];
 }
 
@@ -440,18 +459,48 @@ async function dispatchBroadcastEmail(options: {
     footerNote: options.footerNote,
   });
 
-  const result = await sendEmail({
-    to: options.recipients,
-    subject: options.subject,
-    html,
-    text: options.body,
-  });
+  // Deduplicate + drop anything that is not a valid address up front.
+  const recipients = [...new Set(
+    options.recipients
+      .map((r) => String(r || '').trim().toLowerCase())
+      .filter((r) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r))
+  )];
+  if (!recipients.length) {
+    console.warn(`[Email] broadcast "${options.subject}" skipped: no valid recipient emails.`);
+    return { ok: false, delivered: 0, error: 'No valid merchant emails resolved for the selected audience.' };
+  }
+
+  // Send one-by-one with per-recipient error handling: a single rejected
+  // address (bounced, typo'd, Gmail rate-limited) must never fail the batch.
+  let delivered = 0;
+  let provider: string | undefined;
+  let lastError: string | undefined;
+  for (const recipient of recipients) {
+    try {
+      const result = await sendEmail({
+        to: recipient,
+        subject: options.subject,
+        html,
+        text: options.body,
+      });
+      if (result.ok) {
+        delivered += 1;
+        provider = result.provider || provider;
+      } else {
+        lastError = result.error || lastError;
+        console.warn(`[Email] recipient ${recipient} not delivered: ${result.error || 'unknown error'}`);
+      }
+    } catch (err: any) {
+      lastError = err?.message || 'Email dispatch failed.';
+      console.error(`[Email] recipient ${recipient} threw:`, lastError);
+    }
+  }
 
   return {
-    ok: result.ok,
-    delivered: result.ok ? options.recipients.length : 0,
-    provider: result.provider,
-    error: result.error,
+    ok: delivered > 0,
+    delivered,
+    provider,
+    error: delivered > 0 ? undefined : (lastError || 'Email delivery failed for all recipients.'),
   };
 }
 
@@ -2079,10 +2128,11 @@ app.post('/api/auth/merchant/register', async (req, res) => {
             `Your store ${merchant.storeName || ''} has been created on the Zid BD merchant platform.` +
             ` You can now add products, take orders and start selling.\n\n` +
             `Your store address: /${merchant.storeSlug || ''}\n\n` +
-            `If you need a hand getting set up, reply to this email — our team is here to help.`,
+            `If you need a hand getting set up, reply to this email or write to our official support team at ` +
+            `zidsaasbd.support@gmail.com — we are here to help.`,
           actionUrl: '/dashboard',
           heading: 'Welcome to Zid BD 🎉',
-          footerNote: 'Sent automatically because your store has the Welcome Email automation enabled.',
+          footerNote: 'Sent automatically to the email you registered with. For help, reply to this email or contact zidsaasbd.support@gmail.com.',
         });
         welcomeEmailSent = mailResult.ok && mailResult.delivered > 0;
         welcomeEmailError = mailResult.error;
@@ -2398,8 +2448,9 @@ async function sendOtpEmail(options: {
     return { ok: false, delivered: false, error: 'A valid recipient email is required.' };
   }
 
-  const resendApiKey = process.env.RESEND_API_KEY || process.env.RESEND_KEY || process.env.VITE_RESEND_API_KEY;
-  const fromEmail = process.env.RESEND_FROM || process.env.SMTP_FROM || 'Zid SaaS BD <onboarding@resend.dev>';
+  // Route EVERY automated platform email through the central transport so the
+  // From / Reply-To is always the official support inbox (Gmail SMTP first,
+  // Resend and generic SMTP as fallbacks — see lib/emailService.ts).
   const heading = purpose === 'password-reset' ? 'Password Reset Verification' : 'Account Verification';
 
   const htmlContent = `
@@ -2427,50 +2478,17 @@ async function sendOtpEmail(options: {
     ? 'Zid SaaS BD — Your Password Reset Code'
     : 'Zid SaaS BD — Your Verification Code';
 
-  // 1. Resend HTTP API (preferred — no SMTP setup needed).
-  if (resendApiKey) {
-    try {
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ from: fromEmail, to: [cleanTo], subject, html: htmlContent, text: textContent }),
-        signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
-      });
-      if (res.ok) {
-        const data: any = await res.json().catch(() => ({}));
-        return { ok: true, delivered: true, provider: 'Resend', ...(data?.id ? { provider: `Resend (${data.id})` } : {}) };
-      }
-      const errText = await res.text().catch(() => '');
-      console.warn('[Server] Resend OTP dispatch failed:', res.status, errText.slice(0, 200));
-    } catch (err: any) {
-      console.warn('[Server] Resend OTP exception:', err?.message || err);
-    }
-  }
-
-  // 2. SMTP / NodeMailer fallback.
-  if (process.env.SMTP_HOST) {
-    try {
-      const nodemailer = await import('nodemailer');
-      const transport = nodemailer.default.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT) || 587,
-        secure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS || '' },
-      });
-      await transport.sendMail({ from: fromEmail, to: cleanTo, subject, text: textContent, html: htmlContent });
-      return { ok: true, delivered: true, provider: 'SMTP / NodeMailer' };
-    } catch (err: any) {
-      console.warn('[Server] SMTP OTP dispatch error:', err?.message || err);
-    }
-  }
-
+  const sent = await sendEmail({
+    to: cleanTo,
+    subject,
+    html: htmlContent,
+    text: textContent,
+  });
   return {
-    ok: false,
-    delivered: false,
-    error: 'No email provider (Resend/SMTP) is configured or delivery failed.',
+    ok: sent.ok,
+    delivered: sent.delivered,
+    provider: sent.provider,
+    error: sent.error,
   };
 }
 
@@ -2480,8 +2498,6 @@ async function sendPasswordResetEmail(options: {
   otpCode: string;
 }): Promise<{ ok: boolean; delivered: boolean; provider?: string; error?: string }> {
   const { to, subject, otpCode } = options;
-  const resendApiKey = process.env.RESEND_API_KEY || process.env.RESEND_KEY || process.env.VITE_RESEND_API_KEY;
-  const fromEmail = process.env.RESEND_FROM || process.env.SMTP_FROM || 'Zid SaaS BD <onboarding@resend.dev>';
 
   const htmlContent = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; background: #0b0f19; color: #ffffff; border-radius: 12px; border: 1px solid #1e293b;">
@@ -2506,63 +2522,19 @@ async function sendPasswordResetEmail(options: {
 
   const textContent = `Your Password Reset OTP Code - Zid SaaS BD\n\nYour OTP code is: ${otpCode}. Valid for 10 minutes.`;
 
-  // 1. Trigger immediate asynchronous API delivery via Resend
-  if (resendApiKey) {
-    try {
-      const res = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          from: fromEmail,
-          to: [to],
-          subject,
-          text: textContent,
-          html: htmlContent
-        })
-      });
-
-      if (res.ok) {
-        return { ok: true, delivered: true, provider: 'Resend API' };
-      }
-
-      const errText = await res.text().catch(() => '');
-      console.warn('[Server] Resend API error response:', res.status, errText);
-    } catch (err: any) {
-      console.warn('[Server] Resend API dispatch error:', err?.message || err);
-    }
-  }
-
-  // 2. Direct delivery via SMTP if configured
-  if (process.env.SMTP_HOST && process.env.SMTP_USER) {
-    try {
-      const nodemailer = await import('nodemailer');
-      const transport = nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: process.env.SMTP_SECURE === 'true',
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS || '' }
-      });
-      await transport.sendMail({
-        from: fromEmail,
-        to,
-        subject,
-        text: textContent,
-        html: htmlContent
-      });
-      return { ok: true, delivered: true, provider: 'SMTP / NodeMailer' };
-    } catch (err: any) {
-      console.warn('[Server] SMTP dispatch error:', err?.message || err);
-    }
-  }
-
-  // If neither provider succeeded or was configured, report failure for clear feedback
+  // One central transport (Gmail SMTP → Resend → generic SMTP) so the From /
+  // Reply-To is always the official support inbox.
+  const sent = await sendEmail({
+    to,
+    subject,
+    text: textContent,
+    html: htmlContent,
+  });
   return {
-    ok: false,
-    delivered: false,
-    error: 'Failed to send OTP email. Please try again.'
+    ok: sent.ok,
+    delivered: sent.delivered,
+    provider: sent.provider,
+    error: sent.ok ? undefined : 'Failed to send OTP email. Please try again.',
   };
 }
 
@@ -3518,14 +3490,31 @@ app.post('/api/admin/verify-pin', async (req, res) => {
  */
 function redactPlatformConfigSecrets(data: Record<string, any> | null): Record<string, any> | null {
   if (!data || typeof data !== 'object') return data;
-  const adminPaymentConfig = (data as any).adminPaymentConfig;
-  if (!adminPaymentConfig || typeof adminPaymentConfig !== 'object') return data;
+  // Normalise the platform support email on READ: a legacy placeholder stored
+  // in platform_config (e.g. support@zid.com) must never reach the UI — the
+  // official support inbox is the canonical address on Seller / Admin surfaces.
+  // Phone and WhatsApp values are never touched.
+  const officialSupportEmail =
+    String(process.env.SUPPORT_EMAIL || '').trim() || OFFICIAL_SUPPORT_EMAIL;
+  const platformSettings = (data as any).platformSettings;
+  const normalised: Record<string, any> = { ...data };
+  if (platformSettings && typeof platformSettings === 'object') {
+    const stored = String(platformSettings.supportEmail || '').trim();
+    const isLegacy = !stored || /^support@zid\.com$/i.test(stored) || !stored.includes('@');
+    normalised.platformSettings = {
+      ...platformSettings,
+      supportEmail: isLegacy ? officialSupportEmail : stored,
+    };
+  }
+
+  const adminPaymentConfig = (normalised as any).adminPaymentConfig;
+  if (!adminPaymentConfig || typeof adminPaymentConfig !== 'object') return normalised;
   const centralCourier = adminPaymentConfig.centralCourier;
-  if (!centralCourier || typeof centralCourier !== 'object') return data;
+  if (!centralCourier || typeof centralCourier !== 'object') return normalised;
 
   const mask = (value: unknown) => (String(value || '').trim() ? '••configured••' : '');
   return {
-    ...data,
+    ...normalised,
     adminPaymentConfig: {
       ...adminPaymentConfig,
       centralCourier: {
@@ -4018,18 +4007,27 @@ app.post('/api/notifications', async (req, res) => {
     // must reach the merchant's inbox, not only their bell. Previously the
     // channel selector here was decorative too — nothing was ever emailed.
     let emailDelivered = false;
+    let emailDeliveredCount = 0;
     let emailError: string | undefined;
     let emailProvider: string | undefined;
     const message = String(payload?.message || payload?.body || '').trim();
-    if (message) {
+    // Shopper-facing support escalations from the marketplace Help & Support
+    // Center POST here as an internal platform feed entry (title starts with
+    // "Marketplace support request"). They must NOT email every seller.
+    // Admin-sent notifications (specific sellers or all sellers) DO email.
+    const isShopperSupportEscalation = /^marketplace support request/i.test(title);
+    const shouldEmail = Boolean(message) && !isShopperSupportEscalation;
+    if (shouldEmail) {
       try {
         let recipients: string[] = [];
         if (wantsSpecific) {
-          const emails = await Promise.all(created.length ? created.map(() => '') : []);
-          void emails;
           for (const id of [...new Set(merchantIds)]) {
-            const email = await resolveMerchantEmail(id);
-            if (email) recipients.push(email);
+            try {
+              const email = await resolveMerchantEmail(id);
+              if (email) recipients.push(email);
+            } catch (resolveErr: any) {
+              console.warn(`[Server] Could not resolve email for merchant ${id}:`, resolveErr?.message || resolveErr);
+            }
           }
         } else {
           recipients = await resolveBroadcastRecipients({
@@ -4044,6 +4042,7 @@ app.post('/api/notifications', async (req, res) => {
           actionUrl: payload?.actionUrl || payload?.action_url || payload?.actionLink,
           heading: 'Platform Notification',
         });
+        emailDeliveredCount = mailResult.delivered;
         emailDelivered = mailResult.ok && mailResult.delivered > 0;
         emailError = mailResult.error;
         emailProvider = mailResult.provider;
@@ -4059,6 +4058,7 @@ app.post('/api/notifications', async (req, res) => {
       notifications: created,
       delivered,
       emailDelivered,
+      emailDeliveredCount,
       emailProvider,
       emailError,
       message: delivered > 0
@@ -4337,6 +4337,43 @@ app.post('/api/admin/announcement', async (req, res) => {
     const announcement = body.announcement && typeof body.announcement === 'object' ? body.announcement : body;
     const result = await writeAnnouncement(announcement);
 
+    // ── Admin Panel announcement → automated email leg ────────────────────
+    // Publishing an ACTIVE notice banner must also reach sellers' inboxes, not
+    // just the dashboard banner. Audience comes from the form's Target Audience
+    // selector. Best-effort: an email failure never fails the banner save.
+    let emailDelivered = false;
+    let emailDeliveredCount = 0;
+    let emailError: string | undefined;
+    let emailProvider: string | undefined;
+    const announcementMessage = String(announcement?.message || '').trim();
+    if (result.ok && announcement?.isActive && announcementMessage) {
+      try {
+        const audienceRaw = String(announcement?.targetAudience || 'All Merchants');
+        const audienceFilter = /free\s*trial/i.test(audienceRaw)
+          ? 'free_trial'
+          : /subscri|paid/i.test(audienceRaw)
+            ? 'paid'
+            : 'all';
+        const recipients = await resolveBroadcastRecipients({ audienceFilter });
+        const mailResult = await dispatchBroadcastEmail({
+          channel: 'Both',
+          recipients,
+          subject: `Zid BD Notice: ${announcement?.type || 'Announcement'}`,
+          body: announcementMessage,
+          actionUrl: announcement?.ctaUrl || undefined,
+          heading: 'Platform Announcement',
+          footerNote: 'Sent automatically to Zid BD sellers because a platform notice was published.',
+        });
+        emailDeliveredCount = mailResult.delivered;
+        emailDelivered = mailResult.ok && mailResult.delivered > 0;
+        emailError = mailResult.error;
+        emailProvider = mailResult.provider;
+      } catch (emailErr: any) {
+        console.error('[Server] announcement email dispatch error:', emailErr?.message || emailErr);
+        emailError = emailErr?.message || 'Email dispatch failed.';
+      }
+    }
+
     void appendAuditLog({
       adminUser: String(body.adminUser || body.admin_user || 'Super Admin'),
       action: `Updated global notice banner (${announcement?.isActive ? 'active' : 'hidden'})`,
@@ -4349,6 +4386,10 @@ app.post('/api/admin/announcement', async (req, res) => {
       ok: result.ok,
       announcement: result.data,
       sources: result.sources,
+      emailDelivered,
+      emailDeliveredCount,
+      emailProvider,
+      emailError,
       message: result.ok ? 'Notice banner saved.' : (result.error || 'Could not save notice banner.'),
     });
   } catch (err: any) {
@@ -14542,33 +14583,33 @@ app.post('/api/store/test-email', async (req, res) => {
     const templateId = String(body.templateId || body.template || 'order_confirmation');
     const subject = String(body.subject || '').trim() || 'Your store test email';
 
-    const smtpHost = process.env.SMTP_HOST;
-    const smtpUser = process.env.SMTP_USER;
-    if (!smtpHost || !smtpUser) {
+    if (!isEmailConfigured()) {
       return res.status(200).json({
         ok: false,
         delivered: false,
-        error: 'SMTP is not configured. Set SMTP_HOST / SMTP_USER / SMTP_PASS to send real email.',
+        error: 'Email is not configured. Set SMTP_EMAIL / SMTP_PASS (Gmail App Password), or SMTP_HOST / SMTP_USER / SMTP_PASS, or RESEND_API_KEY to send real email.',
       });
     }
 
-    // SMTP configured — attempt delivery via nodemailer.
+    // Route the test send through the central transport (Gmail SMTP → Resend
+    // → generic SMTP) so it uses the same From / Reply-To identity as every
+    // other automated platform email.
     try {
-      const nodemailer = await import('nodemailer');
-      const transport = nodemailer.createTransport({
-        host: smtpHost,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: process.env.SMTP_SECURE === 'true',
-        auth: { user: smtpUser, pass: process.env.SMTP_PASS || '' },
-      });
-      await transport.sendMail({
-        from: process.env.SMTP_FROM || smtpUser,
+      const sent = await sendEmail({
         to,
         subject,
         text: String(body.body || `This is a test of the "${templateId}" template.`),
         html: String(body.html || '') || undefined,
       });
-      return res.status(200).json({ ok: true, delivered: true, message: `Test email sent to ${to}.` });
+      if (!sent.ok) {
+        return res.status(200).json({ ok: false, delivered: false, error: sent.error || 'Could not send the test email.' });
+      }
+      return res.status(200).json({
+        ok: true,
+        delivered: true,
+        provider: sent.provider,
+        message: `Test email sent to ${to}.`,
+      });
     } catch (sendErr: any) {
       console.warn('[Server] test-email send warning:', sendErr?.message || sendErr);
       return res.status(200).json({ ok: false, delivered: false, error: sendErr?.message || 'Could not send the test email.' });

@@ -6,6 +6,7 @@ import SafeImage from './SafeImage';
 import { BrandLogo } from './BrandLogo';
 import { useLanguage } from '../lib/i18n';
 import { safeSetItem, safeRemoveItem } from '../utils/safeStorage';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../lib/supportEmail';
 import {
   Mail,
   KeyRound,
@@ -2568,6 +2569,15 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onLoginSuccess, defaultMerch
       {/* Footer branding — static text, no hidden triggers */}
       <div className="mt-6 text-center text-[11px] text-slate-500 select-none leading-relaxed">
         Powered by ZID SAAS E-Commerce Operating System • Bangladesh
+        <div className="mt-1.5">
+          Support:{' '}
+          <a
+            href={SUPPORT_EMAIL_MAILTO}
+            className="text-[#D4AF37] font-semibold hover:underline"
+          >
+            {SUPPORT_EMAIL}
+          </a>
+        </div>
       </div>
 
       {/* Google Sign-In Modal */}

@@ -430,7 +430,7 @@ export const initialPlatformSettings: PlatformSettings = {
   logoUrl: '',
   faviconUrl: '',
   supportPhone: '+8801844990011',
-  supportEmail: 'support@zid.com',
+  supportEmail: 'zidsaasbd.support@gmail.com',
   supportAddress: '123 Tech Plaza, Dhaka, Bangladesh',
   currencySymbol: '৳ BDT',
   taxRate: 5,

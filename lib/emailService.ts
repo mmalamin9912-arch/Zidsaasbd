@@ -3,21 +3,34 @@
  *
  * WHY THIS EXISTS
  * ---------------
- * The platform previously had several ad-hoc email paths (OTP codes, password
- * resets) each duplicating the Resend + SMTP/Nodemailer fallback chain, while
- * the broadcast / automation-trigger flows never sent a real email at all.
- * This module consolidates the transport into one function so every caller —
- * broadcasts, automation triggers, merchant comms — sends a REAL email through
- * the first configured provider and, on failure, the fallback, with a single
- * consistent log line for tracking delivery problems.
+ * Every automated platform email (seller welcome, admin notifications,
+ * broadcasts, automation triggers, OTPs) goes through one barrel so the From /
+ * Reply-To identity and the provider fallback chain are consistent and every
+ * delivery attempt produces one greppable log line.
  *
- * Provider priority:
- *   1. Resend HTTP API   (RESEND_API_KEY / RESEND_KEY)
- *   2. SMTP via Nodemailer (SMTP_HOST / SMTP_USER / SMTP_PASS)
+ * PROVIDER PRIORITY
+ * -----------------
+ *   1. Gmail SMTP via Nodemailer — `SMTP_EMAIL` (the sender account) and
+ *      `SMTP_PASS` (Gmail 16-character App Password). `service: 'gmail'` is
+ *      used so no host/port configuration is required.
+ *   2. Resend HTTP API           — `RESEND_API_KEY` / `RESEND_KEY`
+ *   3. Generic SMTP via Nodemailer — `SMTP_HOST` / `SMTP_USER` / `SMTP_PASS`
  *
- * Both are optional: when neither is configured the caller gets a structured
- * `{ ok: false, delivered: false, error }` result instead of a throw, so a
- * missing provider degrades to a loud log line rather than a broken request.
+ * OFFICIAL SUPPORT IDENTITY
+ * -------------------------
+ * Automated platform mail is sent FROM the official support inbox
+ * (`zidsaasbd.support@gmail.com`, overridable with `SUPPORT_EMAIL`) and the
+ * Reply-To points at the same inbox, so replies from sellers land in the
+ * platform support mailbox. This address is NEVER exposed on individual
+ * merchant storefronts — only on Marketplace / Seller Account / Admin surfaces
+ * and in these automated emails.
+ *
+ * RESILIENCE
+ * ----------
+ * No password or secret is ever hardcoded. When no provider is configured the
+ * caller receives a structured `{ ok: false, delivered: false, error }` result
+ * (and a clear warning is logged) instead of a throw — a missing mail setup
+ * must never crash signup or an admin notification.
  */
 
 export interface EmailAttachment {
@@ -45,6 +58,9 @@ export interface EmailDeliveryResult {
   detail?: string;
 }
 
+/** Official platform support inbox — used as the From / Reply-To identity. */
+export const OFFICIAL_SUPPORT_EMAIL = 'zidsaasbd.support@gmail.com';
+
 const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Normalise + validate the recipient list so one bad row never blocks the batch. */
@@ -57,22 +73,68 @@ function normalizeRecipients(to: string | string[] | undefined | null): string[]
     .filter((value) => EMAIL_ADDRESS_RE.test(value));
 }
 
-/** The From header. Resend requires a verified domain; the default is its sandbox sender. */
-export function platformFromAddress(): string {
-  return process.env.RESEND_FROM || process.env.SMTP_FROM || 'Zid SaaS BD <onboarding@resend.dev>';
+const env = (key: string): string => String(process.env[key] || '').trim();
+
+/** The sender account for Gmail SMTP — `SMTP_EMAIL`, else the official support inbox. */
+export function gmailSenderEmail(): string {
+  const explicit = env('SMTP_EMAIL');
+  if (explicit && EMAIL_ADDRESS_RE.test(explicit)) return explicit;
+  return OFFICIAL_SUPPORT_EMAIL;
 }
 
-/** Whether ANY email provider is configured. Used to warn loudly at boot. */
+/**
+ * The From header, formatted with a friendly display name.
+ *
+ * When Gmail SMTP is configured (SMTP_EMAIL / SMTP_PASS) the From is ALWAYS
+ * the sender account (the official support inbox, `zidsaasbd.support@gmail.com`)
+ * — Gmail rejects a spoofed From that does not match the authenticated user.
+ * Without Gmail SMTP, an explicit SMTP_FROM / RESEND_FROM is honoured.
+ */
+export function platformFromAddress(): string {
+  const gmailConfigured = Boolean(env('SMTP_EMAIL') && env('SMTP_PASS'));
+  if (gmailConfigured) return `Zid SaaS BD <${gmailSenderEmail()}>`;
+  const explicitFrom = env('SMTP_FROM') || env('RESEND_FROM');
+  if (explicitFrom) return explicitFrom;
+  return `Zid SaaS BD <${gmailSenderEmail()}>`;
+}
+
+/** The Reply-To header — replies always route to the official support inbox. */
+export function platformReplyToAddress(): string {
+  return env('SUPPORT_EMAIL') || OFFICIAL_SUPPORT_EMAIL;
+}
+
+/**
+ * Whether ANY email provider is configured. Used to warn loudly, and to tell
+ * the admin UI whether the notification's email leg can actually deliver.
+ */
 export function isEmailConfigured(): boolean {
+  const hasGmail = Boolean(env('SMTP_EMAIL') && env('SMTP_PASS'));
   const hasResend = Boolean(
     process.env.RESEND_API_KEY || process.env.RESEND_KEY || process.env.VITE_RESEND_API_KEY
   );
   const hasSmtp = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
-  return hasResend || hasSmtp;
+  return hasGmail || hasResend || hasSmtp;
+}
+
+type NodemailerModule = typeof import('nodemailer');
+let cachedNodemailer: NodemailerModule | null = null;
+
+/** Lazily load nodemailer; tolerates both CJS default and interop shapes. */
+async function loadNodemailer(): Promise<NodemailerModule | null> {
+  if (cachedNodemailer) return cachedNodemailer;
+  try {
+    const mod: any = await import('nodemailer');
+    cachedNodemailer = (mod?.default || mod) as NodemailerModule;
+    return cachedNodemailer;
+  } catch (err: any) {
+    console.error('[Email] Failed to load nodemailer:', err?.message || err);
+    return null;
+  }
 }
 
 /**
- * Send a transactional email through Resend first, then SMTP/Nodemailer.
+ * Send a transactional email through the first configured provider:
+ * Gmail SMTP (SMTP_EMAIL / SMTP_PASS) → Resend → generic SMTP.
  * Never throws — callers decide how to surface failure in their response.
  */
 export async function sendEmail(options: SendEmailOptions): Promise<EmailDeliveryResult> {
@@ -85,11 +147,50 @@ export async function sendEmail(options: SendEmailOptions): Promise<EmailDeliver
   }
 
   const from = platformFromAddress();
+  const replyTo = options.replyTo || platformReplyToAddress();
   const subject = String(options.subject).trim();
-  const text = options.text || (options.html ? String(options.html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '');
+  const text =
+    options.text ||
+    (options.html ? String(options.html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '');
   const logPrefix = `[Email] to=${recipients.join(',')} subject="${subject}"`;
 
-  // ── 1. Resend HTTP API ────────────────────────────────────────────────────
+  // ── 1. Gmail SMTP via Nodemailer (SMTP_EMAIL + SMTP_PASS) ────────────────
+  const gmailEmail = env('SMTP_EMAIL');
+  const gmailPass = env('SMTP_PASS');
+  if (gmailEmail && gmailPass) {
+    const nodemailer = await loadNodemailer();
+    if (nodemailer) {
+      try {
+        const transport = nodemailer.createTransport({
+          service: 'gmail',
+          auth: { user: gmailEmail, pass: gmailPass },
+        });
+        await transport.sendMail({
+          from,
+          to: recipients,
+          subject,
+          text: text || undefined,
+          html: options.html || undefined,
+          replyTo,
+          attachments: options.attachments?.map((a) => ({
+            filename: a.filename,
+            content: a.content,
+            contentType: a.contentType,
+          })),
+        });
+        console.log(`${logPrefix} ✅ DELIVERED via Gmail SMTP (Nodemailer)`);
+        return { ok: true, delivered: true, provider: 'Gmail SMTP (Nodemailer)' };
+      } catch (err: any) {
+        console.error(`${logPrefix} ❌ Gmail SMTP dispatch error: ${err?.message || err}`);
+      }
+    }
+  } else if (!gmailEmail || !gmailPass) {
+    console.warn(
+      `${logPrefix} ⚠️ SMTP_EMAIL / SMTP_PASS not fully set — skipping Gmail SMTP provider.`
+    );
+  }
+
+  // ── 2. Resend HTTP API ────────────────────────────────────────────────────
   const resendApiKey =
     process.env.RESEND_API_KEY || process.env.RESEND_KEY || process.env.VITE_RESEND_API_KEY;
   if (resendApiKey) {
@@ -109,7 +210,7 @@ export async function sendEmail(options: SendEmailOptions): Promise<EmailDeliver
           subject,
           html: options.html || undefined,
           text: text || undefined,
-          reply_to: options.replyTo || undefined,
+          reply_to: replyTo,
           attachments: options.attachments?.map((a) => ({
             filename: a.filename,
             content: a.content.toString('base64'),
@@ -125,8 +226,6 @@ export async function sendEmail(options: SendEmailOptions): Promise<EmailDeliver
       }
       const errText = await res.text().catch(() => '');
       console.error(`${logPrefix} ❌ Resend rejected (${res.status}): ${errText.slice(0, 300)}`);
-      // A 4xx from Resend (bad sender, unverified domain) will not improve on
-      // retry — but SMTP may still be configured, so fall through.
     } catch (err: any) {
       console.error(`${logPrefix} ❌ Resend exception: ${err?.message || err}`);
     }
@@ -134,48 +233,43 @@ export async function sendEmail(options: SendEmailOptions): Promise<EmailDeliver
     console.warn(`${logPrefix} ⚠️ RESEND_API_KEY not set — skipping Resend provider.`);
   }
 
-  // ── 2. SMTP / Nodemailer fallback ────────────────────────────────────────
+  // ── 3. Generic SMTP / Nodemailer fallback ────────────────────────────────
   if (process.env.SMTP_HOST && process.env.SMTP_USER) {
-    try {
-      const nodemailer = await import('nodemailer');
-      const transport = nodemailer.default
-        ? nodemailer.default.createTransport({
-            host: process.env.SMTP_HOST,
-            port: Number(process.env.SMTP_PORT) || 587,
-            secure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
-            auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS || '' },
-          })
-        : (nodemailer as any).createTransport({
-            host: process.env.SMTP_HOST,
-            port: Number(process.env.SMTP_PORT) || 587,
-            secure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
-            auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS || '' },
-          });
-      await transport.sendMail({
-        from,
-        to: recipients,
-        subject,
-        text: text || undefined,
-        html: options.html || undefined,
-        replyTo: options.replyTo || undefined,
-        attachments: options.attachments?.map((a) => ({
-          filename: a.filename,
-          content: a.content,
-          contentType: a.contentType,
-        })),
-      });
-      console.log(`${logPrefix} ✅ DELIVERED via SMTP / NodeMailer`);
-      return { ok: true, delivered: true, provider: 'SMTP / NodeMailer' };
-    } catch (err: any) {
-      console.error(`${logPrefix} ❌ SMTP dispatch error: ${err?.message || err}`);
+    const nodemailer = await loadNodemailer();
+    if (nodemailer) {
+      try {
+        const transport = nodemailer.createTransport({
+          host: process.env.SMTP_HOST,
+          port: Number(process.env.SMTP_PORT) || 587,
+          secure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
+          auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS || '' },
+        });
+        await transport.sendMail({
+          from,
+          to: recipients,
+          subject,
+          text: text || undefined,
+          html: options.html || undefined,
+          replyTo,
+          attachments: options.attachments?.map((a) => ({
+            filename: a.filename,
+            content: a.content,
+            contentType: a.contentType,
+          })),
+        });
+        console.log(`${logPrefix} ✅ DELIVERED via SMTP / NodeMailer`);
+        return { ok: true, delivered: true, provider: 'SMTP / NodeMailer' };
+      } catch (err: any) {
+        console.error(`${logPrefix} ❌ SMTP dispatch error: ${err?.message || err}`);
+      }
     }
   } else {
-    console.warn(`${logPrefix} ⚠️ SMTP_HOST/SMTP_USER not set — skipping SMTP provider.`);
+    console.warn(`${logPrefix} ⚠️ SMTP_HOST/SMTP_USER not set — skipping generic SMTP provider.`);
   }
 
   const error = isEmailConfigured()
     ? 'All configured email providers failed to deliver this message.'
-    : 'No email provider is configured. Set RESEND_API_KEY or SMTP_HOST / SMTP_USER / SMTP_PASS.';
+    : 'No email provider is configured. Set SMTP_EMAIL / SMTP_PASS (Gmail App Password), or RESEND_API_KEY, or SMTP_HOST / SMTP_USER / SMTP_PASS.';
   console.error(`${logPrefix} ❌ NOT DELIVERED — ${error}`);
   return { ok: false, delivered: false, error };
 }
@@ -184,8 +278,8 @@ export async function sendEmail(options: SendEmailOptions): Promise<EmailDeliver
 
 /**
  * Wrap message content in the platform's dark-gold brand shell so automated
- * emails (broadcasts, automation triggers) look like the product, not like a
- * system notification from a stranger.
+ * emails (welcome, broadcasts, notifications) look like the product, not like
+ * a system notification from a stranger.
  */
 export function buildBrandedEmailHtml(options: {
   heading: string;
@@ -194,16 +288,15 @@ export function buildBrandedEmailHtml(options: {
   actionLabel?: string;
   footerNote?: string;
 }): string {
-  const actionBlock =
-    options.actionUrl
-      ? `<div style="margin:28px 0 8px;">
+  const actionBlock = options.actionUrl
+    ? `<div style="margin:28px 0 8px;">
            <a href="${String(options.actionUrl)}"
               style="display:inline-block;background:#D4AF37;color:#0b1020;font-weight:700;
                      padding:12px 28px;border-radius:10px;text-decoration:none;font-size:14px;">
              ${options.actionLabel || 'Open Dashboard'}
            </a>
          </div>`
-      : '';
+    : '';
   return `<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -222,6 +315,9 @@ export function buildBrandedEmailHtml(options: {
       <div style="padding:16px 32px;border-top:1px solid #2E3852;">
         <p style="margin:0;font-size:11px;color:#64748b;">
           ${options.footerNote || 'You are receiving this because you are a Zid BD merchant.'}
+        </p>
+        <p style="margin:8px 0 0;font-size:11px;color:#64748b;">
+          Platform support: <a href="mailto:${platformReplyToAddress()}" style="color:#D4AF37;text-decoration:none;">${platformReplyToAddress()}</a>
         </p>
       </div>
     </div>
@@ -257,6 +353,9 @@ export default {
   sendEmail,
   isEmailConfigured,
   platformFromAddress,
+  platformReplyToAddress,
+  gmailSenderEmail,
+  OFFICIAL_SUPPORT_EMAIL,
   buildBrandedEmailHtml,
   escapeHtml,
   paragraphsFromText,

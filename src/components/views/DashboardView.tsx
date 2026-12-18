@@ -32,8 +32,10 @@ import {
   HelpCircle,
   CreditCard as CreditCardIcon,
   Store,
-  Layout
+  Layout,
+  Mail
 } from 'lucide-react';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../../lib/supportEmail';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { useToast } from '../ToastProvider';
 
@@ -399,6 +401,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Platform Support — Seller Dashboard support/contact section.
+          Shows the official platform support inbox. This is the SELLER
+          dashboard, never a customer-facing storefront. */}
+      <div className="bg-[#11141d] border border-[#2a2f45] p-4 sm:p-5 rounded-2xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#8b5cf6]/15 text-[#a78bfa] border border-[#8b5cf6]/30">
+            <HelpCircle className="w-4 h-4" />
+          </span>
+          <div>
+            <h3 className="text-sm font-bold text-white">Need help with your Zid BD account?</h3>
+            <p className="text-[11px] text-slate-400">Contact the official platform support team for onboarding, billing or dashboard help.</p>
+          </div>
+        </div>
+        <a
+          href={SUPPORT_EMAIL_MAILTO}
+          className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#353b55] bg-[#161a26] px-4 py-2.5 text-xs font-bold text-[#e2e8f0] transition hover:border-[#8b5cf6] hover:text-white"
+        >
+          <Mail className="w-3.5 h-3.5 text-[#a78bfa]" />
+          <span className="break-all">{SUPPORT_EMAIL}</span>
+        </a>
       </div>
 
       {/* Onboarding Setup Checklist (Zid-style 5 Steps) */}

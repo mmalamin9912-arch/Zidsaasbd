@@ -1,6 +1,7 @@
 import React from 'react';
-import { CheckCircle2, ArrowRight, Sparkles } from 'lucide-react';
+import { CheckCircle2, ArrowRight, Sparkles, Mail } from 'lucide-react';
 import { subscriptionPlans } from '../data/initialData';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../lib/supportEmail';
 import { monthlyPriceOf, resolvePlanPricing, sortPlansByTier, derivePlanFeatures, isFreeTierPlan } from '../lib/planPricing';
 import { LanguageToggle } from './LanguageToggle';
 import { BrandLogo } from './BrandLogo';
@@ -174,6 +175,19 @@ export const PublicPricingLanding: React.FC<PublicPricingLandingProps> = ({
 
         </div>
       </div>
+
+      {/* Seller onboarding / signup page footer — official platform support.
+          This is a seller-facing surface, not a merchant storefront. */}
+      <footer className="border-t border-slate-800 px-6 py-5 text-center text-xs text-slate-500">
+        <span>Need help getting started? Contact platform support: </span>
+        <a
+          href={SUPPORT_EMAIL_MAILTO}
+          className="inline-flex items-center gap-1 font-semibold text-[#D4AF37] hover:underline"
+        >
+          <Mail className="w-3.5 h-3.5" />
+          {SUPPORT_EMAIL}
+        </a>
+      </footer>
     </div>
   );
 };

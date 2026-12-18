@@ -4,8 +4,9 @@ import {
   Smartphone, Laptop, HeadphonesIcon, Shirt,
   Home as HomeIcon, Sparkles, Users, Package,
   Facebook, Instagram, Youtube, Twitter, Linkedin, Send,
-  Baby, Crown, CreditCard, Banknote, ChevronRight, Apple, Play,
+  Baby, Crown, CreditCard, Banknote, ChevronRight, Apple, Play, Mail,
 } from 'lucide-react';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../lib/supportEmail';
 
 /**
  * Noon-style SEO footer for the marketplace homepage.
@@ -709,6 +710,17 @@ export const MarketplaceSeoFooter: React.FC<Props> = ({
               <HeadphonesIcon className="h-3 w-3" />
               {t('Customer support 9am–9pm', 'কাস্টমার সাপোর্ট সকাল ৯টা–রাত ৯টা')}
             </span>
+            {/* Official platform support inbox — marketplace pages only.
+                Tenant storefronts (/e/:storeSlug, /store/:slug) never render
+                this footer, so the platform address never leaks onto a shop. */}
+            <a
+              href={SUPPORT_EMAIL_MAILTO}
+              className="flex items-center gap-1 hover:underline"
+              style={{ color: THEME.inkMuted }}
+            >
+              <Mail className="h-3 w-3" />
+              {SUPPORT_EMAIL}
+            </a>
           </span>
         </div>
       </div>

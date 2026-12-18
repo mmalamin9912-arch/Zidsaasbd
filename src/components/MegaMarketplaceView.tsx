@@ -27,11 +27,12 @@ import {
   MapPin, TruckIcon, HeadphonesIcon, RotateCcw, Check, Plus, Minus,
   LayoutGrid, Flame, Sparkles, ArrowRight, Menu, ArrowUpDown, LogOut,
   Heart, Receipt, Globe, TrendingUp, Clock, Smartphone, Watch, Gamepad2,
-  Sun, Moon,
+  Sun, Moon, Mail,
 } from 'lucide-react';
 import SafeImage from './SafeImage';
 import ProductDetailsPage from './ProductDetailsPage';
 import MarketplaceSeoFooter from './MarketplaceSeoFooter';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../lib/supportEmail';
 import SmartSupportPanel, { type SupportIssue } from './SmartSupportPanel';
 import { useToast } from './ToastProvider';
 import {
@@ -3640,6 +3641,24 @@ export const MegaMarketplaceView: React.FC<MegaMarketplaceViewProps> = ({
             </div>
             <div className="p-5">
               <p className="mb-3 text-xs text-slate-500">Select your issue below — critical problems are routed to the responsible team, others get instant answers.</p>
+              {/* Official platform support inbox — marketplace Help & Support
+                  Center only; never rendered on tenant storefronts. */}
+              <a
+                href={SUPPORT_EMAIL_MAILTO}
+                className="mb-4 flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-left transition hover:border-slate-300 hover:bg-slate-100"
+              >
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white">
+                  <Mail className="h-4 w-4" />
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-[10px] font-black uppercase tracking-wider text-slate-400">
+                    {language === 'bn' ? 'অফিসিয়াল সাপোর্ট ইমেইল' : 'Official support email'}
+                  </span>
+                  <span className="block truncate text-[13px] font-bold text-slate-800">
+                    {SUPPORT_EMAIL}
+                  </span>
+                </span>
+              </a>
               <SmartSupportPanel
                 orders={[]}
                 customerPhone=""

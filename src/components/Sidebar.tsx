@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { NavigationTab, ProductSubTab, CustomerSubTab, StoreSubTab, SettingsSubTab } from '../types';
 import { fetchSupportContactConfig } from '../lib/platformConfigApi';
 import type { SupportContactConfig } from '../lib/platformConfigApi';
+import { SUPPORT_EMAIL, SUPPORT_EMAIL_MAILTO } from '../lib/supportEmail';
 import { BrandLogo } from './BrandLogo';
 import {
   LayoutDashboard,
@@ -621,6 +622,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <LifeBuoy className="w-4 h-4" />
               <span>Support & Help</span>
             </button>
+            {/* Official platform support inbox — Seller Dashboard only.
+                Tenant storefronts never render this sidebar. */}
+            <a
+              href={SUPPORT_EMAIL_MAILTO}
+              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium transition ${isDarkMode ? 'text-slate-300 hover:text-[var(--glow-active)] hover:bg-glow-active' : 'text-slate-600 hover:text-amber-700 hover:bg-slate-50'}`}
+              title={SUPPORT_EMAIL}
+            >
+              <Mail className="w-4 h-4" />
+              <span className="truncate">{SUPPORT_EMAIL}</span>
+            </a>
           </div>
 
           <div className="bg-[var(--glow-card)] border border-glow-border rounded-xl p-3 text-left">
@@ -713,13 +724,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">Call</span>
                     </a>
                   )}
-                  {supportConfig?.supportEmail && (
-                    <a href={`mailto:${supportConfig.supportEmail}`} className="flex items-center gap-3 p-3 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-200 hover:border-glow-border transition">
-                      <Mail className="w-4 h-4 text-[var(--glow-active)]" />
-                      <span className="font-medium">{supportConfig.supportEmail}</span>
-                      <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">Email</span>
-                    </a>
-                  )}
+                  {/* Official platform support email is always shown here,
+                      regardless of what the platform config endpoint returned. */}
+                  <a href={`mailto:${supportConfig?.supportEmail || SUPPORT_EMAIL}`} className="flex items-center gap-3 p-3 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-200 hover:border-glow-border transition">
+                    <Mail className="w-4 h-4 text-[var(--glow-active)]" />
+                    <span className="font-medium break-all">{supportConfig?.supportEmail || SUPPORT_EMAIL}</span>
+                    <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">Email</span>
+                  </a>
                   {supportConfig?.whatsappNumber && (
                     <a href={`https://wa.me/${supportConfig.whatsappNumber.replace(/[^0-9]/g, '')}`} target="_blank" rel="noreferrer" className="flex items-center gap-3 p-3 bg-[var(--glow-card)] border border-glow-border rounded-xl text-slate-200 hover:border-emerald-500/40 transition">
                       <MessageCircle className="w-4 h-4 text-emerald-400" />
@@ -727,8 +738,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <span className="ml-auto text-[10px] uppercase tracking-wider text-slate-500">WhatsApp</span>
                     </a>
                   )}
-                  {!supportConfig?.supportPhone && !supportConfig?.supportEmail && !supportConfig?.whatsappNumber && (
-                    <p className="text-slate-400">Support contact details have not been configured by the platform administrator yet.</p>
+                  {!supportConfig?.supportPhone && !supportConfig?.whatsappNumber && (
+                    <p className="text-slate-400">Phone support details have not been configured by the platform administrator yet.</p>
                   )}
                 </>
               )}

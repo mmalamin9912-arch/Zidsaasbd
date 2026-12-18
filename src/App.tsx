@@ -37,6 +37,7 @@ import { SubscriptionModal } from './components/SubscriptionModal';
 import { StorefrontPreviewModal } from './components/StorefrontPreviewModal';
 import { TenantStorefrontView } from './components/TenantStorefrontView';
 import { StorefrontPageView } from './components/StorefrontPageView';
+import { SUPPORT_EMAIL } from './lib/supportEmail';
 import { SuperAdminPortalView } from './components/SuperAdminPortalView';
 // The platform's OWN marketplace theme — a separate design from every tenant
 // storefront (TenantStorefrontView), deliberately.
@@ -1508,7 +1509,14 @@ export default function App() {
   const [platformSettings, setPlatformSettings] = useState<any>(() => {
     try {
       const saved = localStorage.getItem('ZID_PLATFORM_SETTINGS');
-      return saved ? JSON.parse(saved) : initialPlatformSettings;
+      const parsed = saved ? JSON.parse(saved) : initialPlatformSettings;
+      // A cached value may still carry the legacy placeholder support email —
+      // normalise it to the official platform inbox (phone/WhatsApp untouched).
+      const email = String(parsed?.supportEmail || '').trim();
+      if (!email || /^support@zid\.com$/i.test(email)) {
+        return { ...parsed, supportEmail: SUPPORT_EMAIL };
+      }
+      return parsed;
     } catch (e) {
       return initialPlatformSettings;
     }
@@ -1652,7 +1660,17 @@ export default function App() {
           setAdminPaymentConfig(prev => ({ ...prev, ...config.adminPaymentConfig }));
         }
         if (config.platformSettings && typeof config.platformSettings === 'object') {
-          setPlatformSettings((prev: any) => ({ ...prev, ...config.platformSettings }));
+          setPlatformSettings((prev: any) => {
+            const merged = { ...prev, ...config.platformSettings };
+            // The official platform support inbox must always win on Seller /
+            // Admin surfaces — a stale stored value (e.g. legacy support@zid.com)
+            // must never shadow it. Phone / WhatsApp values are left untouched.
+            const mergedEmail = String(merged.supportEmail || '').trim();
+            if (!mergedEmail || /^support@zid\.com$/i.test(mergedEmail)) {
+              merged.supportEmail = SUPPORT_EMAIL;
+            }
+            return merged;
+          });
         }
         if (config.automationSettings && typeof config.automationSettings === 'object') {
           setAutomationSettings((prev: any) => ({ ...prev, ...config.automationSettings }));
@@ -2610,12 +2628,27 @@ export default function App() {
     let pageMerchant: Record<string, any> | null = null;
     if (!pageMerchant && merchant?.storeSlug === pageStoreSlug) pageMerchant = merchant;
 
+    // Legal / policy pages under the platform's own marketplace slug are
+    // PLATFORM pages (not a merchant storefront), so they carry the official
+    // platform support email. Tenant pages (/e/:storeSlug/..., /store/:slug/...
+    // for any seller slug) stay untouched and show only the seller's contact.
+    const isPlatformPolicyPage =
+      pageStoreSlug === 'marketplace' &&
+      ['about-us', 'terms-of-service', 'privacy-policy', 'contact-us', 'faq'].includes(pageSlug);
+
     return (
       <StorefrontPageView
         slug={pageSlug}
         storeSlug={pageStoreSlug}
-        storeName={pageMerchant?.storeName || pageMerchant?.name || pageStoreSlug}
+        storeName={
+          isPlatformPolicyPage
+            ? 'Zid Marketplace'
+            : pageMerchant?.storeName || pageMerchant?.name || pageStoreSlug
+        }
         merchant={pageMerchant}
+        platformSupportEmail={
+          isPlatformPolicyPage ? String(platformSettings?.supportEmail || SUPPORT_EMAIL) : undefined
+        }
         onNavigateHome={() => {
           window.history.pushState({}, '', `/store/${pageStoreSlug}`);
           setCurrentPath(`/store/${pageStoreSlug}`);
@@ -3147,7 +3180,9 @@ onPlaceOrder={async (newOrder) => {
   // setIsSubscriptionModalOpen(true) while <SubscriptionModal> sat below this
   // return. The modals the lock screen needs are therefore rendered HERE.
   if (isHardLocked) {
-    const supportEmail = String(platformSettings?.supportEmail || '').trim();
+    // The official platform support inbox is always shown on the Seller Account
+    // lock screen (Seller Account surface — not a tenant storefront).
+    const supportEmail = String(platformSettings?.supportEmail || SUPPORT_EMAIL).trim() || SUPPORT_EMAIL;
     const supportPhone = String(platformSettings?.supportPhone || '').trim();
     const supportWhatsApp = String(platformSettings?.whatsappNumber || '').trim();
     const hasAnySupportChannel = Boolean(supportEmail || supportPhone || supportWhatsApp);
