@@ -183,7 +183,7 @@ export async function findMerchantOrderEmailForStore(input: {
   const emails: string[] = [];
   const push = (doc: any) => {
     if (!doc) return;
-    for (const field of ['merchant_email', 'merchantEmail', 'notification_email', 'notificationEmail', 'owner_email', 'ownerEmail', 'email', 'store_email', 'storeEmail']) {
+    for (const field of ['merchant_email', 'merchantEmail', 'notification_email', 'notificationEmail', 'owner_email', 'ownerEmail', 'email', 'email_lower', 'emailLower', 'store_email', 'storeEmail']) {
       const e = looksLikeEmail((doc as any)?.[field]);
       if (e && !emails.includes(e)) emails.push(e);
     }
@@ -495,9 +495,11 @@ export async function sendMerchantOrderEmail(
     });
     if (!to) {
       console.warn('[MerchantOrderEmail] skipped — no merchant email found for store:', {
+        orderId: orderNumber,
         order: orderNumber,
-        storeSlug: input.storeSlug,
-        storeId: input.storeId,
+        storeSlug: input.storeSlug || '(empty)',
+        storeId: input.storeId || '(empty)',
+        storeCode: input.storeCode || '(empty)',
       });
       return { ok: false, emailed: false, error: 'No merchant email address found for this store.' };
     }

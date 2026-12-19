@@ -25642,11 +25642,15 @@ async function persistVendorChildren(masterOrder: Record<string, any>, masterRec
         vendorStoreDoc?.merchant_email ||
           vendorStoreDoc?.merchantEmail ||
           vendorStoreDoc?.notification_email ||
+          vendorStoreDoc?.notificationEmail ||
           vendorStoreDoc?.owner_email ||
+          vendorStoreDoc?.ownerEmail ||
           vendorStoreDoc?.email ||
+          vendorStoreDoc?.email_lower ||
+          vendorStoreDoc?.emailLower ||
           ''
       ).trim() || null;
-      await sendMerchantOrderEmail({
+      const childEmailResult = await sendMerchantOrderEmail({
         orderNumber: childNumber,
         storeSlug: vendorSlug,
         storeId: vendorStoreId,
@@ -25669,6 +25673,15 @@ async function persistVendorChildren(masterOrder: Record<string, any>, masterRec
         subtotalBDT: Number(child.subtotal_bdt ?? 0),
         channel: 'marketplace',
         orderSource: 'Marketplace',
+      });
+      console.log('[MerchantOrderEmail] vendor child hook result:', {
+        orderId: childNumber,
+        storeSlug: vendorSlug || '(empty)',
+        ok: childEmailResult.ok,
+        emailed: childEmailResult.emailed,
+        duplicate: childEmailResult.duplicate,
+        to: childEmailResult.to,
+        error: childEmailResult.error,
       });
     } catch (childMailErr: any) {
       console.warn('[MerchantOrderEmail] vendor child hook warning (ignored):', childMailErr?.message || childMailErr);
@@ -26631,9 +26644,9 @@ app.post('/api/orders', async (req, res) => {
         ).trim();
         const isMarketplaceOrder =
           orderChannel === 'marketplace' ||
-          masterRecord.marketplace_order === true ||
           masterRecord.order_source_channel === 'marketplace' ||
-          (!resolvedStoreSlug || resolvedStoreSlug === 'marketplace');
+          masterRecord.marketplace_order === true ||
+          (orderChannel !== 'store_link' && (!resolvedStoreSlug || resolvedStoreSlug === 'marketplace'));
 
         /*
          * ── AUTOMATED ORDER EMAIL TO THE MERCHANT ─────────────────────────
@@ -26670,8 +26683,12 @@ app.post('/api/orders', async (req, res) => {
                 storeDocForAlerts?.merchant_email ||
                   storeDocForAlerts?.merchantEmail ||
                   storeDocForAlerts?.notification_email ||
+                  storeDocForAlerts?.notificationEmail ||
                   storeDocForAlerts?.owner_email ||
+                  storeDocForAlerts?.ownerEmail ||
                   storeDocForAlerts?.email ||
+                  storeDocForAlerts?.email_lower ||
+                  storeDocForAlerts?.emailLower ||
                   ''
               ) || null,
               customerName: String(masterRecord.customer_name || ''),
@@ -26690,12 +26707,15 @@ app.post('/api/orders', async (req, res) => {
               isManual,
             });
             console.log('[MerchantOrderEmail] order hook result:', {
+              orderId: masterRecord.order_number,
               order: masterRecord.order_number,
               store: resolvedStoreName,
+              storeSlug: resolvedStoreSlug || '(empty)',
               ok: emailResult.ok,
               emailed: emailResult.emailed,
               duplicate: emailResult.duplicate,
               to: emailResult.to,
+              provider: emailResult.provider,
               error: emailResult.error,
             });
           } catch (merchantMailErr: any) {
@@ -30780,8 +30800,17 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
     /*
      * Stop the spinner NOW, before the cold-start/config/database work. This is
      * fire-and-forget: the definitive toast is sent at the end of the decision.
+     *
+     * EXCEPTION — the payment-approval callbacks (`tvp:approve:<id>` /
+     * `tvp:reject:<id>`). Telegram accepts only the FIRST `answerCallbackQuery`
+     * for a callback and rejects later ones with "query is too old"; sending
+     * "⏳ Processing…" here would therefore swallow the real
+     * "✅ Payment approved" / "❌ Could not approve" toast. Those callbacks skip
+     * the interim toast and answer exactly once, with the outcome.
      */
-    if (callbackId) void answer('⏳ Processing…');
+    const earlyCallbackData = String((req.body as any)?.callback_query?.data || '');
+    const isPaymentApprovalCallback = /^tvp:(approve|reject)[:\s]/i.test(earlyCallbackData);
+    if (callbackId && !isPaymentApprovalCallback) void answer('⏳ Processing…');
 
     if (!expectedSecret) {
       console.warn('[TelegramWebhook] TELEGRAM_WEBHOOK_SECRET is not set — refusing all updates.');
@@ -30830,16 +30859,179 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
         return res.status(200).json({ ok: false, error: 'This chat is not authorised.' });
       }
 
+      const who = String(
+        [callback?.from?.first_name, callback?.from?.last_name].filter(Boolean).join(' ') ||
+          callback?.from?.username || 'Telegram admin'
+      ).trim();
+
+      /*
+       * ── PAYMENT-APPROVAL CALLBACKS (Approve Payment / Reject Payment) ───
+       *
+       * The admin payment alert renders two inline buttons whose callback_data
+       * is `tvp:approve:<orderId>` / `tvp:reject:<orderId>` (see
+       * `sendAdminPaymentAlertTelegram`). `orderId` may be the order NUMBER
+       * (`ZID-674466521`) or an internal id. Telegram caps callback_data at 64
+       * bytes so the order is ALWAYS re-read from MongoDB by that identifier —
+       * a forged payload cannot redirect the decision to another store's order.
+       *
+       * Also accepts the human label shape (`Order: ZID-674466521` / `ZID-…`)
+       * so a button created before the `tvp:` prefix existed still approves.
+       *
+       * `answerCallbackQuery` is called on EVERY path — validation failure,
+       * order not found, update failure, success — so the button never hangs.
+       * The decision itself runs through `applyPaymentVerification`, the SAME
+       * function the admin panel PATCH uses, so a Telegram approval marks the
+       * order Paid / Processing, credits the merchant wallet (idempotent
+       * atomic claim) and advances the payout ledger exactly like the dashboard.
+       */
+      const tvpMatch = /^tvp:(approve|reject)[:\s]+(.+)$/i.exec(data);
+      const labelTvpMatch = tvpMatch
+        ? null
+        : /^(?:(?:order)\s*[:#]?\s*|#?)(ZID-[A-Za-z0-9-]+)(?:\s*[:|]\s*(approve|reject))?$/i.exec(data.trim());
+      if (tvpMatch || labelTvpMatch) {
+        const tvpAction = String((tvpMatch ? tvpMatch[1] : (labelTvpMatch?.[2] || 'approve'))).toLowerCase() === 'reject'
+          ? 'reject'
+          : 'approve';
+        const orderRef = String((tvpMatch ? tvpMatch[2] : labelTvpMatch?.[1]) || '')
+          .replace(/^#/, '')
+          .trim();
+
+        if (!orderRef) {
+          await answerCallbackQuery(tg.token, callbackId, '❌ Missing order id in button.', true);
+          return res.status(200).json({ ok: false, error: 'Missing order id.', action: tvpAction });
+        }
+
+        console.log('[TelegramWebhook] payment callback received:', { action: tvpAction, orderRef, callbackId, who });
+
+        try {
+          const result = await applyPaymentVerification({
+            id: orderRef,
+            action: tvpAction,
+            extra: { order_number: orderRef, orderNumber: orderRef, orderId: orderRef, order_id: orderRef },
+            body: {
+              processed_by: `telegram:${who}`,
+              order_number: orderRef,
+              orderNumber: orderRef,
+            },
+          });
+
+          const ok = Boolean(result?.ok);
+          const orderNumber = String(result?.orderNumber || orderRef);
+          if (!ok) {
+            // Validation / not-found / update failure — answer with an alert
+            // and log the orderId so the failure is traceable in Vercel logs.
+            console.error('[TelegramWebhook] payment callback failed:', {
+              action: tvpAction,
+              orderId: orderRef,
+              error: result?.error || 'Unknown error',
+              attempted: result?.attempted,
+            });
+            await answerCallbackQuery(
+              tg.token,
+              callbackId,
+              tvpAction === 'approve'
+                ? `❌ Could not approve ${orderRef}: ${result?.error || 'order not found'}`
+                : `❌ Could not reject ${orderRef}: ${result?.error || 'order not found'}`,
+              true,
+            );
+          } else {
+            console.log('[TelegramWebhook] payment callback applied:', {
+              action: tvpAction,
+              orderId: orderRef,
+              orderNumber,
+              wallet: Boolean(result?.wallet),
+              suppressed: Boolean(result?.supabase && result.supabase.ok === false),
+            });
+            await answerCallbackQuery(
+              tg.token,
+              callbackId,
+              tvpAction === 'approve'
+                ? `✅ Payment approved — #${orderNumber} marked Paid.`
+                : `✅ Payment rejected — #${orderNumber} voided.`,
+              false,
+            );
+
+            // Stamp the original alert message so the chat history shows the
+            // decision and the buttons cannot be pressed again.
+            try {
+              const chatIdForEdit = fromChatId || tg.chatId;
+              const msgId = callback?.message?.message_id;
+              if (tg.token && chatIdForEdit && msgId) {
+                const stampLines = tvpAction === 'approve'
+                  ? [
+                      adminAlertHeader(await resolveAdminAlertLabel()),
+                      '✅ <b>Payment APPROVED</b>',
+                      '',
+                      `🧾 Order: <code>#${escapeHtmlForTelegram(orderNumber)}</code>`,
+                      `💳 Status: <b>Paid / Processing</b>`,
+                      `💰 Amount: <b>৳${Number(result?.order?.total_price ?? result?.order?.totalBDT ?? 0).toLocaleString('en-US')}</b>`,
+                      `🖐 By: ${escapeHtmlForTelegram(who)} (Telegram)`,
+                    ]
+                  : [
+                      adminAlertHeader(await resolveAdminAlertLabel()),
+                      '❌ <b>Payment REJECTED</b>',
+                      '',
+                      `🧾 Order: <code>#${escapeHtmlForTelegram(orderNumber)}</code>`,
+                      `💳 Status: <b>Voided / Cancelled</b>`,
+                      `🖐 By: ${escapeHtmlForTelegram(who)} (Telegram)`,
+                    ];
+                await editTelegramMessage(tg.token, chatIdForEdit, msgId, {
+                  text: stampLines.join('\n'),
+                  reply_markup: { inline_keyboard: [] },
+                }).catch((editErr: any) => {
+                  console.warn('[TelegramWebhook] edit payment alert message warning:', editErr?.message || editErr);
+                });
+              }
+            } catch (editErr: any) {
+              console.warn('[TelegramWebhook] payment alert edit threw (non-fatal):', editErr?.message || editErr);
+            }
+
+            void appendAuditLog({
+              adminUser: `Telegram: ${who}`,
+              action: tvpAction === 'approve'
+                ? `Approved payment for order ${orderNumber} via Telegram`
+                : `Rejected payment for order ${orderNumber} via Telegram`,
+              targetEntity: orderNumber,
+              severity: tvpAction === 'approve' ? 'Info' : 'Warning',
+            }).catch(() => undefined);
+          }
+
+          return res.status(200).json({
+            ok,
+            action: tvpAction === 'approve' ? 'approved' : 'rejected',
+            orderNumber,
+            orderId: orderRef,
+            result,
+          });
+        } catch (payCbErr: any) {
+          // A thrown exception must still answer the callback, or the button
+          // spins forever. Log the orderId so the failure is traceable.
+          console.error('[TelegramWebhook] payment callback threw:', {
+            action: tvpAction,
+            orderId: orderRef,
+            message: payCbErr?.message || String(payCbErr),
+          });
+          await answerCallbackQuery(
+            tg.token,
+            callbackId,
+            `❌ ${tvpAction === 'approve' ? 'Approval' : 'Rejection'} failed: ${payCbErr?.message || 'unexpected error'}`,
+            true,
+          );
+          return res.status(200).json({
+            ok: false,
+            action: tvpAction === 'approve' ? 'approved' : 'rejected',
+            orderId: orderRef,
+            error: payCbErr?.message || 'Payment verification failed.',
+          });
+        }
+      }
+
       const decision = /^(PAY|REJ|CONFIRM_PAY|CANCEL_PAY)[:\s]+(.+)$/i.exec(data);
       if (!decision) {
         await answerCallbackQuery(tg.token, callbackId, 'Unknown action.');
         return res.status(200).json({ ok: true, ignored: 'unknown callback' });
       }
       const requestNumber = decision[2].trim();
-      const who = String(
-        [callback?.from?.first_name, callback?.from?.last_name].filter(Boolean).join(' ') ||
-          callback?.from?.username || 'Telegram admin'
-      ).trim();
       const db = await getMongoDb(DB_NAME).catch(() => null);
       const requestDoc: any = db
         ? await db.collection(PAYOUT_REQUESTS_COLLECTION)
