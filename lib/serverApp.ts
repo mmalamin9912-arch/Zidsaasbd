@@ -16035,6 +16035,11 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
   storeConfigSourceCache.set(`${name}:${slug}`, 'cache');
 
   // 1. Durable copy on the store record.
+// A durable Mongo write is the source of truth. If it fails we surface a
+// clear error instead of echoing a fake 200 OK that makes the merchant think
+// their delivery zones were saved when nothing reached the database.
+  let mongoOk = false;
+  let mongoErr: any = null;
   try {
     await connectToMongoDB();
     if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
@@ -16061,6 +16066,21 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
       // No fallback number is ever invented here.
       if (name === 'shipping') {
         const shippingNext = next as Record<string, any>;
+        const subAreas = Array.isArray(shippingNext.subDhakaAreas)
+          ? shippingNext.subDhakaAreas
+          : [];
+        console.log(
+          '[ShippingConfig] persist start:',
+          { storeId: slug, baseCity: String(shippingNext.baseCity ?? '').trim() || '(none)',
+            insideDhakaFee: shippingNext.insideDhakaFee,
+            outsideDhakaFee: shippingNext.outsideDhakaFee,
+            subDhakaFee: shippingNext.subDhakaFee,
+            subAreasCount: subAreas.length,
+            subAreas,
+            freeShippingThreshold: shippingNext.freeShippingThreshold,
+            advanceDeliveryChargeAmount: shippingNext.advanceDeliveryChargeAmount,
+            hasNotes: Boolean(String(shippingNext.notes ?? '').trim()) },
+        );
         // An EXPLICIT, typed fallback for each column: a partial save (e.g.
         // "Save COD Rules", which does not send every fee) must never blank a
         // real value the merchant saved earlier. A fee the merchant DID clear
@@ -16149,9 +16169,32 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
           );
         }
       }
+      mongoOk = true;
+    } else {
+      mongoErr = new Error('MongoDB not connected');
     }
   } catch (err: any) {
-    console.warn(`[Server] ${key} mongo persist warning:`, err?.message || err);
+    mongoErr = err;
+  }
+  if (mongoErr) {
+    console.error(`[Server] ${key} mongo persist FAILED:`, mongoErr?.message || mongoErr, { storeId: slug });
+    throw mongoErr;
+  }
+  if (!mongoOk) {
+    const noConnErr = new Error('MongoDB write skipped — connection not ready');
+    console.error(`[Server] ${key} mongo persist FAILED:`, noConnErr.message, { storeId: slug });
+    throw noConnErr;
+  }
+  if (name === 'shipping') {
+    console.log(
+      '[ShippingConfig] persist ok:',
+      { storeId: slug, baseCity: String((next as any)?.baseCity ?? '').trim() || '(none)',
+        subAreasCount: Array.isArray((next as any)?.subDhakaAreas) ? (next as any).subDhakaAreas.length : 0 },
+    );
+    // Mark the cache source as 'database' so GET /api/store/shipping-config shows
+    // 'database' after a successful persist, proving the value came from MongoDB
+    // rather than the in-process cache echo of the just-written value.
+    storeConfigSourceCache.set(`${name}:${slug}`, 'database');
   }
 
   // 1b. Some configs are ALSO mirrored into the `store_settings` collection
