@@ -30822,6 +30822,11 @@ app.post('/api/admin/telegram-webhook', async (req, res) => {
         hadHeader: Boolean(providedSecret),
         hadQuery: Boolean(querySecret),
       });
+      // Always answer so a genuine Telegram button never hangs — even when the
+      // update is rejected for a bad/missing secret token. (The "secret not
+      // set" path above answers the same way; this keeps the two validation
+      // paths consistent per the "answer on every path" rule.)
+      await answer('⚠️ This webhook is not configured.', true);
       return res.status(200).json({ ok: false, error: 'Invalid secret token.' });
     }
 
