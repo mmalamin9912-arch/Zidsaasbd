@@ -1037,6 +1037,12 @@ export interface AdminPaymentGatewayConfig {
     provider?: 'steadfast' | 'pathao' | 'redx' | 'paperfly';
     /** Notification email for automated payment alerts. */
     notificationEmail?: string;
+    /**
+     * Optional human label shown in Admin Alert Telegram headers
+     * (`🛡️ Admin Alert · <label>`). Falls back to the `ADMIN_ALERT_LABEL` env
+     * var, then the literal `Admin`.
+     */
+    adminAlertLabel?: string;
     /** Telegram bot token (from @BotFather) for instant payment alerts. */
     telegramBotToken?: string;
     /** Telegram chat id (the Super Admin's personal chat / group id). */

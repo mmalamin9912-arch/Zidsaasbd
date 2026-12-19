@@ -308,6 +308,8 @@ import { PLACEHOLDER_IMAGE } from '../src/utils/imageFallback.js';
 // broadcast and automation-trigger email goes through `sendEmail` so delivery
 // attempts and failures produce one consistent, greppable log line.
 import { sendEmail, isEmailConfigured, buildBrandedEmailHtml, escapeHtml, paragraphsFromText, OFFICIAL_SUPPORT_EMAIL } from './emailService.js';
+// Automated "new order" email to the merchant (Gmail SMTP via sendEmail).
+import { sendMerchantOrderEmail } from './merchantOrderEmail.js';
 import {
   notifyMerchantCourierUpdate,
   normaliseWhatsAppNumber,
@@ -20057,6 +20059,9 @@ async function resolveCentralCourierConfig(): Promise<Record<string, any>> {
     provider: provider || 'steadfast',
     enabled: central.enabled !== false,
     notificationEmail: String(central.notificationEmail || '').trim(),
+    // Optional human label shown in Admin Alert Telegram headers (env wins over
+    // the saved value; `resolveAdminAlertLabel()` applies the full precedence).
+    adminAlertLabel: pick(central.adminAlertLabel, telegramEnv('ADMIN_ALERT_LABEL')),
     // Telegram payment alerts: dashboard fields first, then env fallbacks
     // (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID) for deployments that never
     // opened the settings page.
@@ -20128,6 +20133,59 @@ function telegramEnv(name: string): string {
     .trim()
     .replace(/^["'](.*)["']$/s, '$1')
     .trim();
+}
+
+/*
+ * ADMIN vs STORE ALERT LABELS.
+ *
+ * Every Telegram message in this file goes to the SAME admin chat, so an
+ * operator receiving a marketplace order, a store order, a payout request and
+ * a courier alert could not tell them apart at a glance. The helpers below
+ * put a distinct HEADER on each:
+ *
+ *   🛡️ Admin Alert (<label>)      → platform / Super-Admin level alerts
+ *   🏪 Store: <storeName> (<slug>) → a specific merchant's store order
+ *
+ * The admin label is configurable — `ADMIN_ALERT_LABEL` env var, else the
+ * `adminAlertLabel` value saved in the platform's central-courier settings,
+ * else the literal `Admin`.
+ */
+function adminAlertLabel(): string {
+  return telegramEnv('ADMIN_ALERT_LABEL') || 'Admin';
+}
+
+/**
+ * Resolve the configured admin label: env wins, then the saved platform
+ * config's `adminAlertLabel`, then `'Admin'`. Reads config lazily so the label
+ * reflects a dashboard change without a redeploy. Never throws.
+ */
+async function resolveAdminAlertLabel(): Promise<string> {
+  const fromEnv = telegramEnv('ADMIN_ALERT_LABEL');
+  if (fromEnv) return fromEnv;
+  try {
+    const cfg = await resolveCentralCourierConfig();
+    const fromConfig = String(cfg?.adminAlertLabel || '').trim();
+    if (fromConfig && !isMask(fromConfig)) return fromConfig;
+  } catch { /* fall through */ }
+  return 'Admin';
+}
+
+/** Single-line Telegram header identifying a platform/Super-Admin alert. */
+function adminAlertHeader(label?: string): string {
+  const clean = String(label || adminAlertLabel()).trim() || 'Admin';
+  return `🛡️ <b>Admin Alert</b> · <i>${escapeHtmlForTelegram(clean)}</i>`;
+}
+
+/** Single-line Telegram header identifying a specific merchant's store. */
+function storeAlertHeader(storeName?: unknown, storeSlug?: unknown): string {
+  const name = String(storeName || '').trim();
+  const slug = String(storeSlug || '').trim();
+  const display =
+    name ||
+    (slug ? `${slug}` : 'Store');
+  return slug && slug !== display
+    ? `🏪 <b>Store: ${escapeHtmlForTelegram(display)}</b> (<code>${escapeHtmlForTelegram(slug)}</code>)`
+    : `🏪 <b>Store: ${escapeHtmlForTelegram(display)}</b>`;
 }
 
 /** Reduce a pasted token to `123456:ABC…` (drops any URL wrapper or prefix). */
@@ -20385,6 +20443,8 @@ async function sendNewOrderTelegramAlert(args: {
   channel: string;
   source: string;
   receivedAt: string;
+  /** True when this order belongs to the platform (marketplace), not a merchant store. */
+  isMarketplaceOrder?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
   const botToken = normalizeTelegramToken(args.botToken);
   const chatId = normalizeTelegramChatId(args.chatId);
@@ -20399,21 +20459,65 @@ async function sendNewOrderTelegramAlert(args: {
 
   const esc = (v: unknown) =>
     String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const message = [
-    '🛒 <b>New order received</b>',
-    '',
-    `🧾 Order: <code>#${esc(args.orderNumber)}</code>`,
-    `🏪 Store: <b>${esc(args.storeName || args.storeSlug)}</b>`,
-    `👤 Customer: ${esc(args.customerName)}`,
-    `📞 Phone: <code>${esc(args.customerPhone)}</code>`,
-    ...(args.customerAddress ? [`📍 Address: ${esc(args.customerAddress)}`] : []),
-    `📦 Items: ${args.itemCount}`,
-    ...(args.itemsSummary ? [esc(args.itemsSummary)] : []),
-    `💳 Payment: <b>${esc(args.paymentMethod || '—')}</b>`,
-    `💰 Total: <b>৳${Number(args.totalBDT || 0).toLocaleString('en-US')}</b>`,
-    '',
-    `<i>${esc(args.channel)} · via ${esc(args.source)} · ${esc(args.receivedAt)}</i>`,
-  ].join('\n');
+
+  /*
+   * ADMIN vs STORE DISTINCTION.
+   *
+   * A marketplace order is the PLATFORM's (the Super Admin verifies payment and
+   * books the courier), so it leads with the Admin Alert header. A store order
+   * belongs to one merchant's storefront, so it leads with the Store header
+   * (and the resolved store name — never the bare `marketplace` slug).
+   */
+  const isAdminOrder = args.isMarketplaceOrder === true || /^marketplace$/i.test(String(args.channel || '').trim());
+  const resolvedStoreName = String(args.storeName || args.storeSlug || 'Store').trim();
+  const resolvedStoreSlug = String(args.storeSlug || '').trim();
+  const channelKey = String(args.channel || '').trim().toLowerCase();
+  /*
+   * `buildOrderRecord` stores `channel` as 'marketplace' OR 'STORE_LINK' — the
+   * latter means a merchant's own storefront. `paymentMethod` being 'COD' on a
+   * non-marketplace order is also a strong store signal. Only the platform
+   * order (marketplace=true, or channel=marketplace, or a wallet payment with
+   * a non-COD label) carries the Admin header.
+   */
+  const adminHeader = adminAlertHeader(await resolveAdminAlertLabel());
+  const storeHeader = storeAlertHeader(resolvedStoreName, resolvedStoreSlug);
+
+  let message: string;
+  if (isAdminOrder) {
+    message = [
+      adminHeader,
+      '🛒 <b>New marketplace order received</b>',
+      '',
+      `🧾 Order: <code>#${esc(args.orderNumber)}</code>`,
+      `🏪 Store: <b>${esc(resolvedStoreName)}</b>${resolvedStoreSlug ? ` (<code>${esc(resolvedStoreSlug)}</code>)` : ''}`,
+      `👤 Customer: ${esc(args.customerName)}`,
+      `📞 Phone: <code>${esc(args.customerPhone)}</code>`,
+      ...(args.customerAddress ? [`📍 Address: ${esc(args.customerAddress)}`] : []),
+      `📦 Items: ${args.itemCount}`,
+      ...(args.itemsSummary ? [esc(args.itemsSummary)] : []),
+      `💳 Payment: <b>${esc(args.paymentMethod || '—')}</b>`,
+      `💰 Total: <b>৳${Number(args.totalBDT || 0).toLocaleString('en-US')}</b>`,
+      '',
+      `<i>Admin channel · ${esc(args.channel || 'marketplace')} · via ${esc(args.source)} · ${esc(args.receivedAt)}</i>`,
+    ].join('\n');
+  } else {
+    message = [
+      '🛒 <b>New store order received</b>',
+      storeHeader,
+      '',
+      `🧾 Order: <code>#${esc(args.orderNumber)}</code>`,
+      `🏷️ Channel: <b>Store order</b>${channelKey ? ` (<i>${esc(channelKey)}</i>)` : ''}`,
+      `👤 Customer: ${esc(args.customerName)}`,
+      `📞 Phone: <code>${esc(args.customerPhone)}</code>`,
+      ...(args.customerAddress ? [`📍 Address: ${esc(args.customerAddress)}`] : []),
+      `📦 Items: ${args.itemCount}`,
+      ...(args.itemsSummary ? [esc(args.itemsSummary)] : []),
+      `💳 Payment: <b>${esc(args.paymentMethod || '—')}</b>`,
+      `💰 Total: <b>৳${Number(args.totalBDT || 0).toLocaleString('en-US')}</b>`,
+      '',
+      `<i>Store channel · via ${esc(args.source)} · ${esc(args.receivedAt)}</i>`,
+    ].join('\n');
+  }
 
   try {
     console.log('[Telegram][new-order] sending:', {
@@ -20493,6 +20597,7 @@ async function sendAdminPaymentAlertTelegram(args: {
   const escapeHtml = (v: unknown) =>
     String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const message = [
+    adminAlertHeader(await resolveAdminAlertLabel()),
     '🔔 <b>Payment verification needed</b>',
     '',
     `🧾 Order: <code>${escapeHtml(args.orderNumber)}</code>`,
@@ -20689,6 +20794,7 @@ async function sendAdminPayoutAlertTelegram(request: Record<string, any>): Promi
     const tg = await resolveTelegramAlertConfig();
     if (!tg.botToken || !tg.chatId) return null;
     const message = [
+      adminAlertHeader(await resolveAdminAlertLabel()),
       '💸 <b>New Payout Request</b>',
       '',
       ...payoutAlertLines(request).map((line) => {
@@ -21545,6 +21651,7 @@ async function notifyAdminCourierDispatch(args: {
     ].filter(Boolean);
 
     const message = [
+      adminAlertHeader(await resolveAdminAlertLabel()),
       '📦 <b>Send to Courier</b>',
       '',
       '<b>🏪 Store</b>',
@@ -25522,6 +25629,51 @@ async function persistVendorChildren(masterOrder: Record<string, any>, masterRec
       commissionBDT: commission.commission_bdt,
     }).catch((err: any) => console.warn('[Server] vendor payout warning:', err?.message || err));
 
+    /*
+     * AUTOMATED ORDER EMAIL TO THIS VENDOR (marketplace child order).
+     *
+     * A multi-vendor marketplace basket is split into one child row per seller
+     * — each child IS an order placed on that merchant's store. Email that
+     * merchant (deduplicated by the child order number, never throws). The
+     * master is the platform's own order and is NOT emailed to a seller.
+     */
+    try {
+      const childMerchantEmail = String(
+        vendorStoreDoc?.merchant_email ||
+          vendorStoreDoc?.merchantEmail ||
+          vendorStoreDoc?.notification_email ||
+          vendorStoreDoc?.owner_email ||
+          vendorStoreDoc?.email ||
+          ''
+      ).trim() || null;
+      await sendMerchantOrderEmail({
+        orderNumber: childNumber,
+        storeSlug: vendorSlug,
+        storeId: vendorStoreId,
+        storeCode: String(vendorStoreDoc?.store_code || ref.code || ''),
+        storeName: vendorName,
+        merchantEmail: childMerchantEmail,
+        customerName: String(masterRecord.customer_name || masterOrder.customerName || ''),
+        customerPhone: String(masterRecord.customer_phone || masterOrder.customerPhone || ''),
+        customerAddress: String(
+          masterRecord.customer_address || masterRecord.shipping_address || masterRecord.address ||
+            masterOrder.address || masterOrder.shipping_address || ''
+        ),
+        customerCity: String(masterRecord.customer_city || masterOrder.customerCity || ''),
+        customerNote: String(masterRecord.customer_note || masterOrder.customerNote || ''),
+        items: child.items,
+        paymentMethod: String(masterRecord.payment_method || masterOrder.paymentMethod || ''),
+        paymentStatus: String(masterRecord.payment_status || masterOrder.paymentStatus || ''),
+        totalBDT: Number(child.cod_amount ?? 0),
+        deliveryCharge: Number(child.delivery_charge ?? 0),
+        subtotalBDT: Number(child.subtotal_bdt ?? 0),
+        channel: 'marketplace',
+        orderSource: 'Marketplace',
+      });
+    } catch (childMailErr: any) {
+      console.warn('[MerchantOrderEmail] vendor child hook warning (ignored):', childMailErr?.message || childMailErr);
+    }
+
     return {
       id: childId,
       order_number: childNumber,
@@ -25632,6 +25784,20 @@ async function writeOrderToSupabase(order: Record<string, any>): Promise<{ ok: b
     const payload: Record<string, any> = {
       store_id: storeId,
       order_number: orderNumber,
+      /*
+       * NOTE — the merchant email dedup columns (`merchant_email_sent`,
+       * `merchant_email_sent_at`, `merchant_email_to`) are deliberately NOT
+       * sent here.
+       *
+       * This is an UPSERT (`resolution=merge-duplicates`): sending
+       * `merchant_email_sent: false` on every write would RESET a flag that a
+       * previous send had already flipped to `true`, so a later dashboard sync
+       * or retry would re-email the merchant. The migration sets the column
+       * default to `false` on INSERT, and `claimMerchantOrderEmail()` in
+       * lib/merchantOrderEmail.ts flips it false→true atomically once. Leaving
+       * the columns out of the upsert body means the existing value is never
+       * clobbered.
+       */
       customer_name: String(order.customer_name || order.customerName || 'Customer'),
       customer_phone: String(order.customer_phone || order.customerPhone || ''),
       district: String(order.district || order.customer_district || ''),
@@ -26403,6 +26569,188 @@ app.post('/api/orders', async (req, res) => {
           })
           .filter(Boolean)
           .join('\n');
+
+        /*
+         * RESOLVE THE MERCHANT STORE RECORD ONCE.
+         *
+         * The order payload often carries only the slug (or the store name is
+         * missing), and `buildOrderRecord` does NOT stamp a display name — so
+         * every Store-specific alert defaulted to the literal `marketplace`.
+         * The store document is the only authoritative source for both the
+         * human store name AND the merchant's registered email; loading it
+         * once here serves the Telegram label and the merchant email below.
+         */
+        const storeDocForAlerts: Record<string, any> | null = await (async () => {
+          try {
+            if (!db) return null;
+            const or: Record<string, any>[] = [];
+            if (slug) or.push({ store_slug: slug }, { storeSlug: slug });
+            if (identity.storeCode) or.push({ store_code: identity.storeCode.toUpperCase() });
+            if (identity.storeId) or.push({ id: identity.storeId }, { store_id: identity.storeId });
+            if (String(order.storeCode || order.store_code || '').trim()) {
+              or.push({ store_code: String(order.storeCode || order.store_code).trim().toUpperCase() });
+            }
+            if (or.length) {
+              const doc = await db.collection('stores').findOne({ $or: or }).catch(() => null);
+              if (doc) return doc as Record<string, any>;
+            }
+            // Fall back to the `merchants` collection (some old records live there).
+            if (or.length) {
+              const mdoc = await db.collection('merchants').findOne({ $or: or }).catch(() => null);
+              if (mdoc) return mdoc as Record<string, any>;
+            }
+          } catch (storeErr: any) {
+            console.warn('[OrderAlert] store lookup warning:', storeErr?.message || storeErr);
+          }
+          return null;
+        })();
+
+        /*
+         * The store's display name. NEVER fall back to the slug if the store
+         * document supplied a real name — that is exactly how a merchant store
+         * came to look like `marketplace` in alerts. Only when neither the
+         * document nor the payload carries a name does the slug serve.
+         */
+        const resolvedStoreName = String(
+          storeDocForAlerts?.store_name ||
+            storeDocForAlerts?.storeName ||
+            storeDocForAlerts?.name ||
+            order.storeName ||
+            order.store_name ||
+            order.vendor_name ||
+            masterRecord.store_name ||
+            masterRecord.storeName ||
+            (slug === 'marketplace' ? 'Marketplace' : slug || 'Store')
+        ).trim();
+        const resolvedStoreSlug = String(
+          storeDocForAlerts?.store_slug ||
+            storeDocForAlerts?.storeSlug ||
+            slug ||
+            masterRecord.store_slug ||
+            ''
+        ).trim();
+        const isMarketplaceOrder =
+          orderChannel === 'marketplace' ||
+          masterRecord.marketplace_order === true ||
+          masterRecord.order_source_channel === 'marketplace' ||
+          (!resolvedStoreSlug || resolvedStoreSlug === 'marketplace');
+
+        /*
+         * ── AUTOMATED ORDER EMAIL TO THE MERCHANT ─────────────────────────
+         *
+         * Sent for a merchant STORE order (`/e/:storeSlug` / store_link), not
+         * for a marketplace-wide master order (which is the platform's, and
+         * has already been fanned out into per-vendor child rows).
+         *
+         * `sendMerchantOrderEmail` resolves the merchant's registered email,
+         * deduplicates by order number, and NEVER throws — a transient Gmail
+         * SMTP outage is logged and swallowed, so order creation never fails.
+         */
+        if (!isMarketplaceOrder) {
+          try {
+            const emailResult = await sendMerchantOrderEmail({
+              orderNumber: String(masterRecord.order_number || masterRecord.id || ''),
+              storeSlug: resolvedStoreSlug || slug,
+              storeId: String(
+                storeDocForAlerts?.id ||
+                  storeDocForAlerts?.store_id ||
+                  identity.storeId ||
+                  merchantId ||
+                  ''
+              ),
+              storeCode: String(
+                storeDocForAlerts?.store_code ||
+                  identity.storeCode ||
+                  order.storeCode ||
+                  order.store_code ||
+                  ''
+              ),
+              storeName: resolvedStoreName,
+              merchantEmail: String(
+                storeDocForAlerts?.merchant_email ||
+                  storeDocForAlerts?.merchantEmail ||
+                  storeDocForAlerts?.notification_email ||
+                  storeDocForAlerts?.owner_email ||
+                  storeDocForAlerts?.email ||
+                  ''
+              ) || null,
+              customerName: String(masterRecord.customer_name || ''),
+              customerPhone: String(masterRecord.customer_phone || ''),
+              customerAddress: String(masterRecord.customer_address || masterRecord.shipping_address || masterRecord.address || ''),
+              customerCity: String(masterRecord.customer_city || ''),
+              customerNote: String(masterRecord.customer_note || masterRecord.customerNote || ''),
+              items,
+              paymentMethod: String(masterRecord.payment_method || ''),
+              paymentStatus: String(masterRecord.payment_status || masterRecord.paymentStatus || ''),
+              totalBDT: Number(masterRecord.total_price || 0),
+              deliveryCharge: Number(masterRecord.delivery_charge || 0),
+              subtotalBDT: Number(masterRecord.subtotal_bdt || 0),
+              channel: String(masterRecord.order_source_channel || orderChannel || 'store_link'),
+              orderSource: String(masterRecord.source || source || ''),
+              isManual,
+            });
+            console.log('[MerchantOrderEmail] order hook result:', {
+              order: masterRecord.order_number,
+              store: resolvedStoreName,
+              ok: emailResult.ok,
+              emailed: emailResult.emailed,
+              duplicate: emailResult.duplicate,
+              to: emailResult.to,
+              error: emailResult.error,
+            });
+          } catch (merchantMailErr: any) {
+            // Never fail the order — the row is already saved.
+            console.warn('[MerchantOrderEmail] hook threw (order already saved):', merchantMailErr?.message || merchantMailErr);
+          }
+        }
+
+        /*
+         * ── IN-APP BELL ALERT (store orders) ─────────────────────────────
+         *
+         * A merchant's own storefront order lights the 🔔 with a title that
+         * names the STORE (🏪 Store — <name>) so it is never confused with a
+         * platform/Admin notice. Targeted at this store's aliases so no other
+         * merchant sees it. Guarded: a notification failure must never fail
+         * the order.
+         */
+        if (!isMarketplaceOrder) {
+          try {
+            const aliases = await notificationAliasesFor(
+              String(identity.storeId || resolvedStoreSlug || slug || merchantId || '')
+            );
+            const orderLabel = String(masterRecord.order_number || masterRecord.id || '').replace(/^#/, '');
+            const notifResult = await createNotification({
+              targetAudience: 'specific',
+              merchantId: String(identity.storeId || merchantId || resolvedStoreSlug || slug || ''),
+              merchantAliases: aliases,
+              title: `🏪 Store Order #${orderLabel} — ${resolvedStoreName}`,
+              message:
+                `New order on ${resolvedStoreName}` +
+                `${resolvedStoreSlug ? ` (${resolvedStoreSlug})` : ''}: ` +
+                `${masterRecord.customer_name || 'A customer'} — ` +
+                `৳${Number(masterRecord.total_price || 0).toLocaleString('en-US')} ` +
+                `(${masterRecord.payment_method || 'COD'}).`,
+              type: 'success',
+              actionUrl: '/dashboard/mystore?orders=all',
+              meta: {
+                scope: 'store',
+                orderId: masterRecord.id,
+                orderNumber: orderLabel,
+                storeSlug: resolvedStoreSlug,
+                storeName: resolvedStoreName,
+                channel: 'store_link',
+              },
+            });
+            console.log('[OrderAlert] in-app store notification:', {
+              order: orderLabel,
+              store: resolvedStoreName,
+              ok: notifResult.ok,
+            });
+          } catch (notifErr: any) {
+            console.warn('[OrderAlert] in-app store notification warning (ignored):', notifErr?.message || notifErr);
+          }
+        }
+
         void (async () => {
           try {
             const tg = await resolveTelegramAlertConfig();
@@ -26414,12 +26762,13 @@ app.post('/api/orders', async (req, res) => {
               });
               return;
             }
+            const tgLabel = `${isMarketplaceOrder ? '🛡️ Admin' : '🏪 Store'} — ${resolvedStoreName} ${resolvedStoreSlug ? `(${resolvedStoreSlug})` : ''}`.trim();
             const result = await sendNewOrderTelegramAlert({
               botToken: tg.botToken,
               chatId: tg.chatId,
               orderNumber: String(masterRecord.order_number || masterRecord.id || ''),
-              storeName: String(masterRecord.store_name || order.storeName || order.store_name || slug),
-              storeSlug: String(slug || masterRecord.store_slug || ''),
+              storeName: resolvedStoreName,
+              storeSlug: resolvedStoreSlug,
               customerName: String(masterRecord.customer_name || ''),
               customerPhone: String(masterRecord.customer_phone || ''),
               customerAddress: String(
@@ -26432,9 +26781,11 @@ app.post('/api/orders', async (req, res) => {
               channel: String(masterRecord.channel || orderChannel || ''),
               source: String(masterRecord.source || source || ''),
               receivedAt: new Date().toLocaleString('en-GB', { timeZone: 'Asia/Dhaka' }),
+              isMarketplaceOrder,
             });
             console.log('[Telegram][new-order] result:', {
               order: masterRecord.order_number,
+              label: tgLabel,
               source: tg.source,
               ok: result.ok,
               error: result.error,
@@ -27062,6 +27413,7 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
           if (acctNumber) recipientLines.push(`🔢 Account: <code>${escapeHtmlForTelegram(acctNumber)}</code>`);
 
           const message = [
+            adminAlertHeader(await resolveAdminAlertLabel()),
             '💸 <b>Payout Request</b>',
             '',
             `🏪 Store: <b>${escapeHtmlForTelegram(reqDoc.vendor_name || reqDoc.store_name || 'Unknown Store')}</b>`,
