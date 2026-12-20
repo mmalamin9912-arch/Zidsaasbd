@@ -53,6 +53,12 @@ const supabaseOnboardingMirror: {
   reason?: string;
 } = { disabled: false };
 
+/** Cached state for "does the stores table have onboarding columns".
+ * Set once per warm function invocation; a 400/42703 response stores the result
+ * so subsequent dashboard loads skip the Supabase probe entirely.
+ */
+let onboardingColumnsCached: 'present' | 'missing' | 'unknown' = 'unknown';
+
 export function isSupabaseOnboardingMirrorEnabled(): boolean {
   return !supabaseOnboardingMirror.disabled;
 }
@@ -79,21 +85,29 @@ function disableSupabaseOnboardingMirror(reason: string | number): void {
 let onboardingColumnsChecked = false;
 
 async function storesHasOnboardingColumns(supabaseUrl: string, supabaseKey: string): Promise<boolean> {
+  // Return cached result if already determined for this warm instance
+  if (onboardingColumnsCached !== 'unknown') return isSupabaseOnboardingMirrorEnabled();
   if (onboardingColumnsChecked) return isSupabaseOnboardingMirrorEnabled();
-  onboardingColumnsChecked = true;
   try {
     const res = await fetch(`${supabaseUrl}/rest/v1/stores?select=onboarding,onboarding_progress&limit=1`, {
       headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}`, Accept: 'application/json', Prefer: 'count=none' },
       signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined,
     });
     if (!res.ok) {
+      // 400 or 42703 means the onboarding columns are missing — cache this
+      // permanently so subsequent loads skip the Supabase probe entirely.
+      if (res.status === 400 || res.status === 42703) {
+        onboardingColumnsCached = 'missing';
+      }
       disableSupabaseOnboardingMirror(res.status);
       return false;
     }
+    // 200 means the columns exist — cache that too
+    onboardingColumnsCached = 'present';
     return true;
   } catch {
     // Transient network failure: leave the mirror enabled for a later attempt.
-    onboardingColumnsChecked = false;
+    // Don't change the cached state; a later invocation may succeed.
     return true;
   }
 }
