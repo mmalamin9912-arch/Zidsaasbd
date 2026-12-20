@@ -115,6 +115,8 @@ type MongooseCache = {
   failureAt?: number | null;
   failureMessage?: string | null;
   failureCooldownMs?: number | null;
+  /** Timestamp of the last verified alive handshake/ping on the cached client. */
+  lastVerifiedAt?: number | null;
 };
 
 type SecondaryCache = {
@@ -390,31 +392,35 @@ export const mongooseConnectionPromise: Promise<typeof mongoose> | null = null;
  * HTTP 500 in serverless routes. Only the camelCase driver options below are
  * standard and supported by Mongoose 9 / MongoDB driver 6.
  */
-export const MONGO_SERVER_SELECTION_TIMEOUT_MS = 4000;
-export const MONGO_CONNECT_TIMEOUT_MS = 4000;
+export const MONGO_SERVER_SELECTION_TIMEOUT_MS = 5000;
+export const MONGO_CONNECT_TIMEOUT_MS = 5000;
 export const MONGO_SOCKET_TIMEOUT_MS = 10000;
-export const MONGO_WAIT_QUEUE_TIMEOUT_MS = 4000;
-export const MONGO_CONNECT_DEADLINE_MS = 5000;
-const MONGO_TRANSIENT_COOLDOWN_MS = 15 * 1000;
+export const MONGO_WAIT_QUEUE_TIMEOUT_MS = 5000;
+export const MONGO_MAX_IDLE_TIME_MS = 10000;
+export const MONGO_CONNECT_DEADLINE_MS = 6500;
+const MONGO_TRANSIENT_COOLDOWN_MS = 5 * 1000;
 const MONGO_AUTH_COOLDOWN_MS = 60 * 1000;
+const MONGO_IDLE_PING_THRESHOLD_MS = 30 * 1000;
 
 export function getConnectionOpts(dbName: string) {
+  const isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
   return {
     dbName,
     bufferCommands: false,
-    maxPoolSize: 10,
-    minPoolSize: 1,
+    // Keep serverless pool lean so concurrent lambdas do not exhaust Atlas M0
+    // connection limits or retain dead sockets across freeze/thaw cycles.
+    maxPoolSize: isServerless ? 5 : 10,
+    minPoolSize: 0,
+    maxIdleTimeMS: MONGO_MAX_IDLE_TIME_MS,
     connectTimeoutMS: MONGO_CONNECT_TIMEOUT_MS,
     // Bounded socket timeout: a stalled socket must never hold a serverless
     // request open until Vercel's 30s function ceiling kills it.
     socketTimeoutMS: MONGO_SOCKET_TIMEOUT_MS,
     serverSelectionTimeoutMS: MONGO_SERVER_SELECTION_TIMEOUT_MS,
-    // Serverless: the runtime freezes the process between invocations, so an
-    // idle pooled socket is not kept alive by a heartbeat. Enable the driver's
-    // heartbeat so a frozen/thawed pool notices dead sockets and reconnects
-    // instead of answering every query with "Client must be connected".
     heartbeatFrequencyMS: 10000,
     waitQueueTimeoutMS: MONGO_WAIT_QUEUE_TIMEOUT_MS,
+    retryWrites: true,
+    retryReads: true,
   };
 }
 
@@ -426,7 +432,7 @@ export function isMongoTopologyClosedError(err: unknown): boolean {
     name === 'MongoTopologyClosedError' ||
     name === 'MongoNotConnectedError' ||
     name === 'MongoNetworkTimeoutError' ||
-    /topology is closed|client must be connected|connection.*closed|pool.*destroyed|pool cleared|openUri\(\)|different connection strings|server selection timed out|ECONNRESET|ETIMEDOUT/i.test(msg)
+    /topology is (closed|not alive)|topology closed|client must be connected|connection.*closed|pool.*destroyed|pool cleared|openUri\(\)|different connection strings|server selection timed out|ECONNRESET|ETIMEDOUT/i.test(msg)
   );
 }
 
@@ -437,14 +443,28 @@ export function isConnectionTopologyAlive(conn: any): boolean {
   try {
     const client = typeof conn.getClient === 'function' ? conn.getClient() : conn.client;
     if (!client) return false;
+    // In MongoDB driver v7, client.close() clears `client.topology = undefined`.
     const topo = client.topology;
-    if (topo) {
-      if (typeof topo.isDestroyed === 'function' && topo.isDestroyed()) return false;
-      const state = topo.s?.state;
-      if (state === 'closed' || state === 'closing') return false;
-      if (typeof topo.isConnected === 'function' && !topo.isConnected()) return false;
-    }
+    if (!topo) return false;
+    if (typeof topo.isDestroyed === 'function' && topo.isDestroyed()) return false;
+    const state = topo.s?.state;
+    if (state !== undefined && state !== 'connected') return false;
+    if (typeof topo.isConnected === 'function' && !topo.isConnected()) return false;
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Lightweight ping to catch silently dropped sockets after serverless freeze/thaw. */
+async function pingConnectionAlive(conn: any, timeoutMs: number = 1500): Promise<boolean> {
+  if (!isConnectionTopologyAlive(conn)) return false;
+  try {
+    const client = typeof conn.getClient === 'function' ? conn.getClient() : conn.client;
+    const adminDb = client?.db?.('admin') ?? conn.db?.admin?.();
+    if (!adminDb || typeof adminDb.command !== 'function') return false;
+    await raceWithDeadline(adminDb.command({ ping: 1 }), timeoutMs, 'MongoDB ping timeout');
+    return isConnectionTopologyAlive(conn);
   } catch {
     return false;
   }
@@ -554,32 +574,42 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   attachClientSync();
   setupConnectionListeners(mongoose);
 
-  // Fast path: already connected with a live topology.
-  if (isConnectionTopologyAlive(mongoose.connection)) {
-    cached.conn = mongoose;
-    if (!cached.uri) cached.uri = canonicalUri;
-    cached.failureAt = null;
-    cached.failureMessage = null;
-    markReady(true);
-    return cached.conn;
-  }
-
-  // If Mongoose reports readyState=1 but the driver topology is actually closed/dead,
-  // reset cleanly before attempting a fresh connection.
-  const currentState = Number(mongoose.connection.readyState ?? 0);
-  if (currentState === 1 || currentState === 3) {
-    console.warn(`[MongoDB] Stale/closed topology detected (readyState=${currentState}); resetting cached connection.`);
+  const resetStaleDefault = async (reason: string) => {
+    console.warn(`[MongoDB] ${reason}; closing and resetting cached connection.`);
     cached.conn = null;
     cached.promise = null;
     cached.uri = null;
+    cached.lastVerifiedAt = null;
     markReady(false);
     (global as any).__mongooseLiveClient = null;
     clearTenantDbCache();
     await mongoose.disconnect().catch(() => undefined);
+  };
+
+  // Fast path: verify topology liveness before reusing any cached connection.
+  // If idle past MONGO_IDLE_PING_THRESHOLD_MS (common after Vercel freeze/thaw),
+  // confirm with a short ping so silently dropped sockets trigger a clean reconnect.
+  if (isConnectionTopologyAlive(mongoose.connection)) {
+    const idleLong = !cached.lastVerifiedAt || (Date.now() - cached.lastVerifiedAt > MONGO_IDLE_PING_THRESHOLD_MS);
+    if (!idleLong || (await pingConnectionAlive(mongoose.connection, 1500))) {
+      cached.conn = mongoose;
+      if (!cached.uri) cached.uri = canonicalUri;
+      cached.lastVerifiedAt = Date.now();
+      cached.failureAt = null;
+      cached.failureMessage = null;
+      markReady(true);
+      return cached.conn;
+    }
+    await resetStaleDefault('Cached connection failed idle ping');
+  } else {
+    const currentState = Number(mongoose.connection.readyState ?? 0);
+    if (currentState !== 0 && currentState !== 2) {
+      await resetStaleDefault(`Stale/closed topology detected (readyState=${currentState})`);
+    }
   }
 
   // Short rapid-fail cooldown so an unreachable cluster fails in <1ms instead of
-  // stacking multiple 4-5s timeouts inside one request or burst.
+  // stacking multiple timeouts inside one request or burst.
   if (cached.failureAt) {
     const cooldown = cached.failureCooldownMs ?? MONGO_TRANSIENT_COOLDOWN_MS;
     const elapsed = Date.now() - cached.failureAt;
@@ -593,7 +623,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     cached.failureCooldownMs = null;
   }
 
-  // Another call in this process is already connecting the default mongoose connection.
+  // Reuse the single in-flight connection promise across concurrent callers.
   // NEVER call mongoose.connect() again on top of readyState === 2 (prevents openUri() conflicts).
   if (cached.promise) {
     try {
@@ -602,19 +632,18 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
         MONGO_CONNECT_DEADLINE_MS,
         `[MongoDB] Connection timed out after ${MONGO_CONNECT_DEADLINE_MS}ms`,
       );
-      if (!isConnectionTopologyAlive(mongoose.connection)) {
-        resetConnection();
-        throw new Error('[MongoDB] Topology closed immediately after connecting.');
+      if (isConnectionTopologyAlive(mongoose.connection)) {
+        return cached.conn;
       }
-      return cached.conn;
+      await resetStaleDefault('In-flight connection resolved with closed topology');
+      // Fall through to reconnect ONCE cleanly.
     } catch (err: any) {
       const message = String(err?.message || err);
-      cached.promise = null;
-      cached.conn = null;
-      cached.uri = null;
-      markReady(false);
-      clearTenantDbCache();
-      throw new Error(`[MongoDB] Unable to establish connection: ${message}`);
+      await resetStaleDefault(`In-flight connection failed (${message})`);
+      if (!isMongoTopologyClosedError(err)) {
+        throw new Error(`[MongoDB] Unable to establish connection: ${message}`);
+      }
+      // On stale/closed topology, fall through to reconnect ONCE cleanly.
     }
   }
 
@@ -628,52 +657,73 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
       if (isConnectionTopologyAlive(mongoose.connection)) {
         cached.conn = mongoose;
         cached.uri = canonicalUri;
+        cached.lastVerifiedAt = Date.now();
         markReady(true);
         return cached.conn;
       }
-      throw new Error('[MongoDB] Connection handshake completed with closed topology.');
+      await resetStaleDefault('Connection handshake completed with closed topology');
     } catch (err: any) {
-      cached.promise = null;
-      cached.conn = null;
-      cached.uri = null;
-      cached.failureAt = Date.now();
-      cached.failureMessage = String(err?.message || err);
-      cached.failureCooldownMs = MONGO_TRANSIENT_COOLDOWN_MS;
-      markReady(false);
-      clearTenantDbCache();
-      await mongoose.disconnect().catch(() => undefined);
-      throw new Error(`[MongoDB] Unable to establish connection: ${err?.message || err}`);
+      await resetStaleDefault(`Connection handshake failed (${err?.message || err})`);
     }
   }
 
-  // Open the SINGLE canonical URI on the default mongoose connection.
+  // Open the SINGLE canonical URI on the default mongoose connection, with ONE
+  // clean reset-and-reconnect attempt if the topology drops/closes mid-handshake.
   const opts = getConnectionOpts(dbName);
   const label = canonicalUri === readMongoUri('primary') ? 'primary' : 'secondary';
-  const promise = raceWithDeadline(
-    (async () => {
-      const resolvedUri = await resolveMongoUriForDriver(canonicalUri);
-      console.log(`[MongoDB] Opening canonical connection pool via ${label} URI (dbName=${dbName}, host=${redactUri(resolvedUri)})`);
-      const connection = await mongoose.connect(resolvedUri, opts);
-      if (!isConnectionTopologyAlive(connection.connection)) {
-        throw new Error('[MongoDB] Connected but topology is not alive.');
+  const openOnce = async (): Promise<typeof mongoose> => {
+    const resolvedUri = await resolveMongoUriForDriver(canonicalUri);
+    console.log(`[MongoDB] Opening canonical connection pool via ${label} URI (dbName=${dbName}, host=${redactUri(resolvedUri)})`);
+    const connection = await raceWithDeadline(
+      mongoose.connect(resolvedUri, opts),
+      MONGO_CONNECT_DEADLINE_MS,
+      `[MongoDB] Canonical ${label} connection timed out after ${MONGO_CONNECT_DEADLINE_MS}ms`,
+    );
+    // Double-check driver topology liveness right after connect resolves.
+    if (!isConnectionTopologyAlive(connection.connection)) {
+      throw new Error('[MongoDB] Connected but topology is not alive.');
+    }
+    return connection;
+  };
+
+  const promise = (async () => {
+    let lastErr: any;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const connection = await openOnce();
+        cached.conn = connection;
+        cached.uri = canonicalUri;
+        cached.lastVerifiedAt = Date.now();
+        cached.failureAt = null;
+        cached.failureMessage = null;
+        cached.failureCooldownMs = null;
+        markReady(true);
+        console.log(`[MongoDB] Connected successfully via canonical ${label} URI`);
+        return connection;
+      } catch (err: any) {
+        lastErr = err;
+        const msg = String(err?.message || err);
+        const isAuth = /bad auth|authentication failed|auth failed|invalid credentials/i.test(msg);
+        if (isAuth) break;
+        // Cleanly close & reset before the single retry on stale/closed topology.
+        if (attempt === 0 && isMongoTopologyClosedError(err)) {
+          console.warn(`[MongoDB] ${msg} — closing stale handle and retrying once.`);
+          await mongoose.disconnect().catch(() => undefined);
+          (global as any).__mongooseLiveClient = null;
+          clearTenantDbCache();
+          continue;
+        }
+        break;
       }
-      cached.conn = connection;
-      cached.uri = canonicalUri;
-      cached.failureAt = null;
-      cached.failureMessage = null;
-      cached.failureCooldownMs = null;
-      markReady(true);
-      console.log(`[MongoDB] Connected successfully via canonical ${label} URI`);
-      return connection;
-    })(),
-    MONGO_CONNECT_DEADLINE_MS,
-    `[MongoDB] Canonical ${label} connection timed out after ${MONGO_CONNECT_DEADLINE_MS}ms`,
-  ).catch(async (err: any) => {
+    }
+    throw lastErr || new Error('[MongoDB] Connection failed.');
+  })().catch(async (err: any) => {
     const message = String(err?.message || err);
     const isAuth = /bad auth|authentication failed|auth failed|invalid credentials/i.test(message);
     cached.promise = null;
     cached.conn = null;
     cached.uri = null;
+    cached.lastVerifiedAt = null;
     cached.failureAt = Date.now();
     cached.failureMessage = isAuth
       ? `Authentication failed for the ${label} URI. Check the username and password.`
@@ -684,7 +734,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     clearTenantDbCache();
     // Cleanly tear down a half-open / conflicted default connection so the next
     // attempt starts from readyState=0 instead of hitting openUri() again.
-    if (Number(mongoose.connection.readyState ?? 0) !== 1) {
+    if (Number(mongoose.connection.readyState ?? 0) !== 1 || !isConnectionTopologyAlive(mongoose.connection)) {
       await mongoose.disconnect().catch(() => undefined);
     }
     console.error('[MongoDB] Connection failed:', message);
@@ -1028,10 +1078,15 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
   const conn = mongooseInstance.connection;
 
   const resetOnDrop = (reason: string) => {
+    // Ignore stale disconnect events fired while a fresh connect attempt is
+    // actively running — clearing cached.promise mid-handshake caused duplicate
+    // connect() calls and "topology is not alive" races.
+    if (cached.promise && !cached.conn) return;
     console.warn(`[MongoDB] ${reason}; resetting cached connection promise.`);
     cached.conn = null;
     cached.promise = null;
     cached.uri = null;
+    cached.lastVerifiedAt = null;
     markReady(false);
     (global as any).__mongooseLiveClient = null;
     clearTenantDbCache();
@@ -1058,6 +1113,7 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
 
   conn.on('reconnected', () => {
     cached.conn = mongooseInstance;
+    cached.lastVerifiedAt = Date.now();
     cached.failureAt = null;
     cached.failureMessage = null;
     markReady(true);
@@ -1141,6 +1197,7 @@ export function resetConnection(): void {
   cached.promise = null;
   cached.conn = null;
   cached.uri = null;
+  cached.lastVerifiedAt = null;
   cached.ready = Promise.resolve(false);
   cached.failureAt = null;
   cached.failureMessage = null;

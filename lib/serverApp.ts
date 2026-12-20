@@ -1450,7 +1450,7 @@ const STORE_RESOLVE_BUDGET_MS = 900;
  * this the route proceeds with whatever handles it has (or degrades fast)
  * instead of blocking.
  */
-const MONGO_POOL_BUDGET_MS = 4500;
+const MONGO_POOL_BUDGET_MS = 7500;
 
 /**
  * Ceiling for a MongoDB query issued by a read route. A slow cursor must never
@@ -8381,15 +8381,28 @@ app.get('/api/storefront/:slug?', async (req, res) => {
     ).trim();
 
     // Ensure DB connection readiness once before any storefront lookups.
-    await withDeadline(
-      connectToMongoDB().catch((dbErr: any) => {
+    let dbFailureReason: string | undefined;
+    if (isMongoConfigured()) {
+      try {
+        await withDeadline(connectToMongoDB(), MONGO_POOL_BUDGET_MS, undefined);
+      } catch (dbErr: any) {
         resetConnectionOnError(dbErr);
-        console.error('[Server] GET /api/storefront/:slug MongoDB unavailable, falling back to file store:', dbErr?.message || dbErr);
-      }),
-      MONGO_POOL_BUDGET_MS,
-      undefined,
-    );
+        dbFailureReason = dbErr?.message || String(dbErr);
+        console.error('[Server] GET /api/storefront/:slug MongoDB unavailable:', dbFailureReason);
+      }
+    } else {
+      dbFailureReason = 'MongoDB is not configured.';
+    }
     const mongoReady = isMongoReady();
+    if (!mongoReady) {
+      return res.status(503).json({
+        ok: false,
+        code: 'DB_UNAVAILABLE',
+        error: 'Database unavailable. Please retry in a moment.',
+        detail: dbFailureReason || 'MongoDB topology is not alive.',
+        store_slug: rawRef.toLowerCase() || 'bd',
+      });
+    }
 
     // Resolve the reference (slug / UUID / store_code / custom domain) to the
     // canonical slug + identity. Bounded so a degraded mirror never stalls the route.
@@ -9631,15 +9644,32 @@ app.post('/api/stores/update', async (req, res) => {
       );
     }
 
-    // 1. Direct MongoDB update (check DB readiness first; fail fast on closed topology)
+    // 1. Direct MongoDB update (verify topology liveness first; return explicit 503 on DB failure)
     let mongoUpdated = false;
     let mongoUnavailableReason: string | undefined;
+    if (!isMongoConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        code: 'DB_UNAVAILABLE',
+        error: 'Database is not configured.',
+        store_slug: storeSlug,
+      });
+    }
     try {
       await withDeadline(connectToMongoDB(), MONGO_POOL_BUDGET_MS, undefined);
     } catch (dbErr: any) {
       resetConnectionOnError(dbErr);
       mongoUnavailableReason = dbErr?.message || String(dbErr);
       console.warn('[Server] POST /api/stores/update MongoDB connect warning:', mongoUnavailableReason);
+    }
+    if (!isMongoReady() || !mongoose.connection.db) {
+      return res.status(503).json({
+        ok: false,
+        code: 'DB_UNAVAILABLE',
+        error: 'Database unavailable. Store changes were not saved.',
+        detail: mongoUnavailableReason || 'MongoDB topology is not alive.',
+        store_slug: storeSlug,
+      });
     }
     if (isMongoReady() && mongoose.connection.db) {
       try {
@@ -9795,9 +9825,16 @@ app.post('/api/stores/update', async (req, res) => {
           }
         }
       } catch (mongoErr: any) {
-        resetConnectionOnError(mongoErr);
+        const isTopologyErr = resetConnectionOnError(mongoErr);
         mongoUnavailableReason = mongoErr?.message || String(mongoErr);
         console.warn('[Server] POST /api/stores/update MongoDB warning:', mongoUnavailableReason);
+        return res.status(503).json({
+          ok: false,
+          code: isTopologyErr ? 'DB_UNAVAILABLE' : 'DB_WRITE_FAILED',
+          error: 'Database write failed. Store changes were not saved.',
+          detail: mongoUnavailableReason,
+          store_slug: storeSlug,
+        });
       }
     } else if (!mongoUnavailableReason) {
       mongoUnavailableReason = 'MongoDB connection not ready';
