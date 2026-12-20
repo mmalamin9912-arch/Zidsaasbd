@@ -109,6 +109,26 @@ function readCustomerSession(token: unknown): { phone: string } | null {
   }
 }
 import mongoose from 'mongoose';
+import {
+  DB_NAME,
+  readMongoUri,
+  getCanonicalMongoUri,
+  listMongoUriCandidates,
+  resolveMongoRole,
+  getMongoUri,
+  isMongoConfigured,
+  isMongoReady,
+  isConnectionTopologyAlive,
+  isMongoTopologyClosedError,
+  resetConnection,
+  resetConnectionOnError,
+  connectToDatabase,
+  connectToSecondaryDatabase,
+  connectToPrimaryDatabase,
+  awaitMongoReady,
+  getMongoDb,
+  MONGO_CONNECT_DEADLINE_MS,
+} from './db.js';
 import jwt from 'jsonwebtoken';
 // Platform-wide aggregation for the Super Admin Portal. Lives in lib/ and is
 // bundled by Vercel alongside this file (same pattern as lib/faqGenerator).
@@ -534,707 +554,36 @@ async function resolveMerchantEmail(ref: string): Promise<string | null> {
 }
 
 
-// ── MongoDB connection helpers (inlined from lib/db.ts) ───────────────────────
-// Serverless functions are frozen/thawed and modules can be re-evaluated between
-// invocations, so the connection promise AND the resolved handle are cached on
-// the Node `global` object. A warm function then reuses one pool across all
-// invocations and concurrent requests share a single in-flight handshake.
+// ── MongoDB connection helpers (delegated to lib/db.ts) ──────────────────────
+// SINGLE source of truth: api/index.ts, lib/hybridDb.ts, lib/notificationStore.ts,
+// lib/categoryTaxonomy.ts, and lib/serverApp.ts all share the SAME global
+// mongoose cache and canonical URI in lib/db.ts. This prevents duplicate pools
+// and Mongoose openUri() conflicts across warm serverless invocations.
 
-export const DB_NAME = 'zidbdsaas';
 export const SECONDARY_DB_ROLE = 'secondary' as const;
-
-export function readMongoUri(role: 'primary' | 'secondary' = 'primary'): string {
-  /*
-   * STRIP SURROUNDING QUOTES.
-   *
-   * Dashboard environment editors (Render, Vercel, Heroku) and `.env` files
-   * very often store the value as `"mongodb+srv://…"`. Node passes the QUOTES
-   * through, so the URI the driver received was
-   *
-   *     "mongodb+srv://user:pass@cluster/db"      ← literal quote characters
-   *
-   * and every authentication attempt failed with `bad auth`. The app then marked
-   * the primary unusable and fell back to MONGODB_URI_2 — a DIFFERENT cluster
-   * whose `zidbdsaas` database is empty. That is exactly why the dashboard
-   * showed no products and no orders while the data sat on the primary.
-   *
-   * Quotes, backticks, backslashes and whitespace around the value are removed.
-   */
-  const clean = (value: string | undefined): string =>
-    String(value ?? '')
-      .trim()
-      .replace(/^["'`\\]+|["'`\\]+$/g, '')
-      .trim();
-
-  if (role === 'secondary') return clean(process.env.MONGODB_URI_2);
-  return clean(
-    process.env.MONGODB_URI ||
-    process.env.MONGODB_URL ||
-    process.env.DATABASE_URL,
-  );
-}
-
-/**
- * Every configured URI, in the order they are tried.
- *
- * MONGODB_URI (and its legacy aliases) first, then MONGODB_URI_2. Without this,
- * MONGODB_URI_2 was only reachable by explicitly asking for the secondary role,
- * so a deployment whose primary variable was missing or pointed at a dead
- * cluster reported "not configured" while a working string sat in URI_2.
- * KEEP IN SYNC with lib/db.ts.
- */
-export function listMongoUriCandidates(): string[] {
-  const candidates = [readMongoUri('primary'), readMongoUri('secondary')].filter(Boolean);
-  return Array.from(new Set(candidates));
-}
-
-/** The role actually in effect when no explicit secondary is requested. */
-export function resolveMongoRole(): 'primary' | 'secondary' {
-  return readMongoUri('primary') ? 'primary' : 'secondary';
-}
-
-/** Credentials stripped, so a failure log can never leak the URI. */
-function redactMongoUri(uri: string): string {
-  return uri.replace(/\/\/[^@/]*@/, '//***:***@');
-}
-
-const MONGODB_URI = readMongoUri();
-
-type MongooseCache = {
-  conn?: any;
-  promise?: Promise<any> | null;
-  /** Master promise that never rejects: resolves true once the pool is ready. */
-  ready?: Promise<boolean> | null;
-  /** Set once the listener that adopts a replaced client has been attached. */
-  clientSyncAttached?: boolean;
-  /** Rapid-fail timestamp (kept on the shared cache across module reloads). */
-  failureAt?: number | null;
-  failureMessage?: string | null;
+export {
+  DB_NAME,
+  readMongoUri,
+  getCanonicalMongoUri,
+  listMongoUriCandidates,
+  resolveMongoRole,
+  getMongoUri,
+  isMongoConfigured,
+  isMongoReady,
+  isConnectionTopologyAlive,
+  isMongoTopologyClosedError,
+  resetConnection,
+  resetConnectionOnError,
+  connectToDatabase,
+  connectToSecondaryDatabase,
+  getMongoDb,
 };
 
-type SecondaryCache = {
-  conn?: any;
-  promise?: Promise<any> | null;
-};
+export const connectToPrimaryDirectDatabase = connectToPrimaryDatabase;
+export const awaitSharedMongoReady = awaitMongoReady;
 
-declare global {
-  // eslint-disable-next-line no-var
-  var __zidMongooseCache: MongooseCache | undefined;
-  var __zidMongooseSecondaryCache: SecondaryCache | undefined;
-  var __zidMongooseLiveClient: any;
-}
-
-// Distinct global names from lib/db.ts: both modules share one mongoose default
-// connection, and TypeScript merges `declare global` blocks, so reusing
-// `__mongooseCache` / `MongooseCache` here would collide across the two files.
-const cached: MongooseCache =
-  global.__zidMongooseCache ?? (global.__zidMongooseCache = { conn: null, promise: null, ready: null });
-if (cached.ready === undefined) cached.ready = null;
-if (cached.failureAt === undefined) cached.failureAt = null;
-const secondaryCached: SecondaryCache =
-  global.__zidMongooseSecondaryCache ?? (global.__zidMongooseSecondaryCache = { conn: null, promise: null });
-
-export function getMongoUri(role: 'primary' | 'secondary' = 'primary'): string {
-  return readMongoUri(role);
-}
-
-export function isMongoConfigured(): boolean {
-  return listMongoUriCandidates().length > 0;
-}
-
-/*
- * ── SRV LOOKUP RESILIENCE (KEEP IN SYNC with lib/db.ts) ──────────────────────
- *
- * A `mongodb+srv://` URI needs an SRV DNS query through Node's (c-ares)
- * resolver. On many Windows / ISP networks that query is REFUSED
- * (`querySrv ECONNREFUSED`) even though the cluster is reachable and the OS
- * resolver can look the records up — `nslookup` works while Node fails.
- *
- * When that happened, EVERY Mongo write failed quietly (writeStoreConfig only
- * logs a warning), so a delivery-zone save looked successful but was never
- * stored anywhere. Recovery: expand the SRV record into a plain seed-list URI
- * (DNS-over-HTTPS first, then the OS resolver via nslookup) and connect with
- * that. A network whose DNS already works keeps the original URI untouched.
- */
-const resolvedMongoUriCache = new Map<string, string>();
-
-function srvHostOf(uri: string): string {
-  const match = /^mongodb\+srv:\/\/[^@]*@([^/?]+)/i.exec(uri);
-  return match ? match[1] : '';
-}
-
-/** SRV records → `host:port` seeds, via DoH then the OS resolver. Never throws. */
-async function lookupMongoSrvSeeds(host: string): Promise<string[]> {
-  // 1) The OS resolver, via `nslookup`. Node's c-ares SRV query is what gets
-  //    refused on these networks, while the OS resolver answers instantly — so
-  //    this is tried FIRST, which also keeps a save fast.
-  const viaOs = await lookupMongoSrvSeedsViaNslookup(host);
-  if (viaOs.length) return viaOs;
-
-  // 2) DNS-over-HTTPS, for hosts without `nslookup` (containers, some Linux).
-  for (const endpoint of ['https://dns.google/resolve', 'https://cloudflare-dns.com/dns-query']) {
-    try {
-      const res = await fetch(`${endpoint}?name=${encodeURIComponent(`_mongodb._tcp.${host}`)}&type=SRV`, {
-        headers: { accept: 'application/dns-json' },
-        signal: AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
-      });
-      if (!res.ok) continue;
-      const data: any = await res.json();
-      /*
-       * MATCH THE SRV DOMAIN, NOT THE CLUSTER LABEL.
-       *
-       * Atlas answers `_mongodb._tcp.cluster0.abcde.mongodb.net` with SHARD
-       * targets such as `ac-xxxx-shard-00-00.abcde.mongodb.net`. Those do NOT
-       * contain the string `cluster0.abcde.mongodb.net`, so the old
-       * `h.host.includes(host)` filter discarded EVERY record and returned an
-       * empty seed list. The caller then built `mongodb://user:pass@/zidbdsaas`
-       * — a URI with NO HOST — which the driver rejects as `bad auth`. That is
-       * why the primary looked permanently unusable and every dashboard read
-       * fell back to the empty second cluster.
-       *
-       * The parent domain (`abcde.mongodb.net`) is the correct suffix test.
-       */
-      const srvDomain = host.split('.').slice(1).join('.').toLowerCase();
-      const seeds = (Array.isArray(data?.Answer) ? data.Answer : [])
-        .filter((a: any) => (!a.type || a.type === 33) && typeof a.data === 'string')
-        .map((a: any) => {
-          const [priority, , port, target] = String(a.data).trim().split(/\s+/);
-          /*
-           * ALWAYS STRIP THE TRAILING DOT.
-           *
-           * An SRV answer is a fully-qualified name: `ac-xxxx-shard-00-00.zone
-           * .mongodb.net.` — WITH a trailing dot. Joining it to a port produced
-           * `….mongodb.net.:27017` … and when the dot was simply kept the seed
-           * became `….mongodb.net.27017`, an INVALID host that the driver could
-           * not authenticate against (`bad auth`). The port must be appended to
-           * a dot-free host, and the filter below must see the dot-free name too.
-           */
-          const cleanHost = String(target || '').replace(/\.+$/, '');
-          return { host: cleanHost, port: port || '27017', priority: Number(priority) || 0 };
-        })
-        .filter((h: any) => {
-          const target = String(h.host).toLowerCase();
-          if (!target) return false;
-          return srvDomain ? target.endsWith(srvDomain) : target.includes(host.toLowerCase());
-        })
-        .sort((a: any, b: any) => a.priority - b.priority)
-        .map((h: any) => `${h.host}:${h.port}`);
-      if (seeds.length) return seeds;
-    } catch { /* next resolver */ }
-  }
-  return [];
-}
-
-/** SRV records through the OS resolver (`nslookup -type=SRV`). Never throws. */
-async function lookupMongoSrvSeedsViaNslookup(host: string): Promise<string[]> {
-  try {
-    const { spawnSync } = await import('node:child_process');
-    // `spawnSync` (unlike `execFile`) captures the child's whole stdout on
-    // Windows; `execFile` truncated it to the first stderr warning.
-    const result = spawnSync(
-      process.platform === 'win32' ? 'nslookup.exe' : 'nslookup',
-      ['-type=SRV', `_mongodb._tcp.${host}`],
-      { timeout: 5000, windowsHide: true, encoding: 'utf8' },
-    );
-    const output = String(result.stdout || '');
-    if (!output) return [];
-    const seeds: string[] = [];
-    const nameRe = /svr hostname\s*=\s*([^\s,]+)/gi;
-    let match: RegExpExecArray | null;
-    while ((match = nameRe.exec(output)) !== null) {
-      const clean = match[1].replace(/\.$/, '');
-      const before = output.slice(Math.max(0, match.index - 220), match.index);
-      // A NON-global regex: a global one would carry `lastIndex` from this inner
-      // scan into the outer loop and skip every second record.
-      const portMatch = /port\s*=\s*(\d+)/i.exec(before);
-      const port = portMatch ? portMatch[1] : '27017';
-      // Keep every SRV target that looks like a hostname. Atlas returns its
-      // SHARD hosts (`ac-xxxx-shard-00-00.<zone>.mongodb.net`) — not the
-      // cluster label from the URI — so the check is deliberately generic:
-      // a dotted host is a host, a cluster label is not.
-      if (clean && /[a-z0-9-]+\.[a-z0-9.-]+$/i.test(clean)) seeds.push(`${clean}:${port}`);
-    }
-    return seeds;
-  } catch {
-    return [];
-  }
-}
-
-/**
- * The URI to hand to the driver, with `mongodb+srv` expanded when Node's own
- * SRV lookup is refused. NEVER throws and NEVER adds noticeable latency:
- *
- *   • the host resolver works (the common case) → the URI is returned as-is;
- *   • it fails → the expanded seed list is remembered; an unreachable public
- *     DNS endpoint can therefore add at most one short delay, once.
- */
-async function resolveMongoUriForDriver(uri: string): Promise<string> {
-  if (!/^mongodb\+srv:\/\//i.test(uri)) return uri;
-  const cachedUri = resolvedMongoUriCache.get(uri);
-  if (cachedUri) return cachedUri;
-
-  const host = srvHostOf(uri);
-  if (!host) return uri;
-
-  try {
-    const dns = await import('node:dns/promises');
-    const records = await dns.resolveSrv(`_mongodb._tcp.${host}`);
-    if (records?.length) {
-      resolvedMongoUriCache.set(uri, uri);
-      return uri;
-    }
-  } catch { /* fall through to the seed list */ }
-
-  const seeds = await lookupMongoSrvSeeds(host);
-  if (!seeds.length) {
-    // Nothing could expand it — remember that, so each retry does not pay for
-    // the lookups again. The driver re-resolves the `+srv` URI itself.
-    resolvedMongoUriCache.set(uri, uri);
-    return uri;
-  }
-
-  /*
-   * A SEED LIST OF ZERO MUST NEVER REACH THIS LINE.
-   *
-   * `replace('@…', '@')` on an empty list produced `mongodb://user:pass@/db` —
-   * a URI with NO HOST — which the driver rejects as `bad auth`. That silent
-   * corruption is what made the primary look unobtainable and sent every read
-   * to the empty second cluster. Guarded explicitly.
-   */
-  const usableSeeds = seeds.filter((s) => /:\d+$/.test(String(s)));
-  if (!usableSeeds.length) {
-    resolvedMongoUriCache.set(uri, uri);
-    return uri;
-  }
-
-  const replaced = uri.replace(/^mongodb\+srv:\/\//i, 'mongodb://').replace(`@${host}`, `@${usableSeeds.join(',')}`);
-  /*
-   * NEVER INVENT `authSource`.
-   *
-   * `mongodb+srv://` defaults `authSource` to the URI's database (or `admin`
-   * when none is given) and Atlas users usually live in `admin` — but some
-   * clusters authenticate against the DATABASE ITSELF. Forcing
-   * `authSource=admin` here broke exactly those clusters: every expanded
-   * connection answered `Authentication failed`, the app marked the primary
-   * "rejected" and skipped it for two minutes, and every dashboard read fell
-   * back to the OTHER cluster — which holds no merchant data. That is the
-   * "data exists but the dashboard is empty" symptom.
-   *
-   * The expanded URI therefore carries only the TLS flag; authentication is left
-   * to the driver's own defaults, identical to the original `+srv` URI.
-   */
-  const withTls = /[?&](ssl|tls)=/i.test(replaced)
-    ? replaced
-    : `${replaced}${replaced.includes('?') ? '&' : '?'}ssl=true`;
-  console.log(
-    `[MongoDB] SRV lookup for ${host} was refused by Node's resolver; using an expanded seed list (${seeds.length} hosts).`,
-  );
-  resolvedMongoUriCache.set(uri, withTls);
-  return withTls;
-}
-
-/**
- * URIs whose CREDENTIALS were rejected. `bad auth` is not a dead cluster — it
- * points at a configuration mistake (an expired Atlas user, a rotated
- * password). Retrying it on every request used to add a ~20 second timeout to
- * each store read, which the dashboard's hydration call could not survive — a
- * saved Delivery Zone then rendered blank even though the database held it.
- * A rejected pair is therefore skipped for a few minutes before being retried.
- */
-const rejectedMongoUris = new Map<string, number>();
-const MONGO_AUTH_RETRY_MS = 5 * 60 * 1000;
-
-/** When the shared pool last failed, and why — see the rapid-fail window. */
-let cachedFailureAt: number | null = cached.failureAt ?? null;
-let cachedFailureMessage: string | null = cached.failureMessage ?? null;
-
-function mongoUriIsRejected(uri: string): boolean {
-  const at = rejectedMongoUris.get(uri);
-  if (!at) return false;
-  if (Date.now() - at > MONGO_AUTH_RETRY_MS) {
-    rejectedMongoUris.delete(uri);
-    return false;
-  }
-  return true;
-}
-
-/**
- * Establish (or reuse) a single shared mongoose connection. Throws a descriptive
- * Error if the connection cannot be established so callers can surface real
- * details instead of an opaque 500.
- */
-export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeof mongoose> {
-  // ORDERED FAILOVER: MONGODB_URI, then MONGODB_URI_2. A missing, malformed or
-  // unreachable primary now moves on to the secondary instead of failing every
-  // data route. KEEP IN SYNC with lib/db.ts.
-  const candidates = listMongoUriCandidates();
-  if (candidates.length === 0) {
-    throw new Error(
-      '[MongoDB] Neither MONGODB_URI nor MONGODB_URI_2 is set. Add one in your environment variables.'
-    );
-  }
-
-  if (cached.conn && mongoose.connection.readyState === 1) {
-    return cached.conn;
-  }
-
-  // Another module (e.g. the Vercel entry point) already opened the global
-  // mongoose connection. Adopt it instead of opening a second redundant pool.
-  if (mongoose.connection.readyState === 1 && !cached.conn) {
-    cached.conn = mongoose;
-    attachLiveClientSync();
-    markSharedReady(true);
-    return cached.conn;
-  }
-
-  /*
-   * RAPID-FAIL WINDOW.
-   *
-   * A pool that just failed (rejected credentials, DNS refusal, a cluster that
-   * does not answer) is remembered for 2 minutes and NOT retried on every
-   * method call. Without this, a single store read could spend ~20 seconds
-   * retrying two dead Atlas URIs — long enough for the dashboard's hydration
-   * request to be abandoned, which is exactly how a SAVED Delivery Zone ended
-   * up rendering as blank fields.
-   */
-  if (cachedFailureAt && Date.now() - cachedFailureAt < 120000) {
-    throw new Error(`[MongoDB] Unavailable (last failure ${Math.round((Date.now() - cachedFailureAt) / 1000)}s ago): ${cachedFailureMessage || 'connection failed'}`);
-  }
-
-  if (mongoose.connection.readyState === 0 || mongoose.connection.readyState === 2) {
-    cached.promise = null;
-    cached.conn = null;
-    markSharedReady(false);
-  }
-
-  if (!cached.promise) {
-    const opts = {
-      dbName,
-      bufferCommands: false,
-      maxPoolSize: 10,
-      minPoolSize: 2,
-      serverSelectionTimeoutMS: 5000,
-      socketTimeoutMS: 15000,
-      connectTimeoutMS: 5000,
-      heartbeatFrequencyMS: 10000,
-      waitQueueTimeoutMS: 8000,
-    };
-
-    const promise = connectMongoWithFailover(candidates, opts, dbName)
-      .then((m) => {
-        cached.conn = m;
-        cachedFailureAt = null;
-        cachedFailureMessage = null;
-        attachLiveClientSync();
-        markSharedReady(true);
-        return m;
-      })
-      .catch((err) => {
-        // Reset so the next request can retry instead of reusing a dead promise.
-        cached.promise = null;
-        cached.conn = null;
-        cachedFailureAt = Date.now();
-        cachedFailureMessage = String(err?.message || err);
-        markSharedReady(false);
-        console.error('[MongoDB] Connection failed:', err?.message || err);
-        throw err;
-      });
-    cached.promise = promise;
-    promise.catch(() => undefined);
-  }
-
-  try {
-    cached.conn = await cached.promise;
-    return cached.conn;
-  } catch (err: any) {
-    cached.promise = null;
-    cached.conn = null;
-    markSharedReady(false);
-    throw new Error(`[MongoDB] Unable to establish connection: ${err?.message || err}`);
-  }
-}
-
-/** Settle the shared-pool readiness promise (true = open, false = failed). */
-function markSharedReady(ok: boolean): void {
-  cached.ready = Promise.resolve(ok);
-}
-
-/**
- * Keep a global reference to the MongoClient that owns the shared pool so any
- * cached `Db` handle can be rebuilt from the LIVE client after a reconnect.
- */
-function attachLiveClientSync(): void {
-  if (cached.clientSyncAttached) return;
-  cached.clientSyncAttached = true;
-  try {
-    const conn: any = mongoose.connection;
-    const sync = () => {
-      try {
-        const client = typeof conn.getClient === 'function' ? conn.getClient() : null;
-        if (client) (global as any).__zidMongooseLiveClient = client;
-      } catch { /* ignore */ }
-    };
-    sync();
-    conn?.on?.('connected', sync);
-  } catch { /* ignore */ }
-}
-
-/** The MongoClient currently backing the shared pool, or null. */
-function getSharedLiveClient(): any {
-  try {
-    const conn: any = mongoose.connection;
-    const client = typeof conn.getClient === 'function' ? conn.getClient() : null;
-    if (client) {
-      (global as any).__zidMongooseLiveClient = client;
-      return client;
-    }
-  } catch { /* ignore */ }
-  // Fall back to the client recorded when the pool connected. On a freshly
-  // (re)loaded module the `connected` listener may not have fired yet, so the
-  // connection can expose no client while the recorded one is still live.
-  return (global as any).__zidMongooseLiveClient || null;
-}
-
-/**
- * A native `Db` handle built from the LIVE shared client, so it can never be a
- * stale view left behind by a replaced pool ("Client must be connected").
- */
-function getSharedLiveDb(dbName: string = DB_NAME): any {
-  try {
-    const client = getSharedLiveClient();
-    if (client && typeof client.db === 'function') return client.db(dbName);
-  } catch { /* ignore */ }
-  return null;
-}
-
-/**
- * Await a mongoose connection's readiness (connecting → connected) before
- * querying. A pool still in `connecting` state is awaited (bounded) instead of
- * being queried immediately, which the driver rejects with
- * "Client must be connected before running operations".
- */
-async function awaitSharedConnectionReady(connection: any): Promise<boolean> {
-  if (!connection) return false;
-  try {
-    const state = (): number => Number(connection.readyState);
-    if (state() === 1) return true;
-    if (state() === 2) {
-      await Promise.race([
-        connection.asPromise ? connection.asPromise() : new Promise(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 5000)),
-      ]);
-    }
-    return state() === 1;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Run `fn` only once the shared pool has been awaited ready, so a native `Db`
- * query is never issued on a connecting/reconnecting client (which the driver
- * rejects with "Client must be connected before running operations").
- */
-export async function awaitSharedMongoReady<T>(fn: () => Promise<T> | T): Promise<T> {
-  try {
-    const pending = cached.ready ?? (cached.promise ? cached.promise.then(() => true, () => false) : null);
-    if (pending) await pending;
-  } catch { /* readiness is best-effort here */ }
-  return fn();
-}
-
-/**
- * Try each candidate URI in order; return the first connection that opens.
- *
- * The default mongoose connection is left in a failed state after a rejection,
- * so it is torn down between attempts — otherwise the SECOND URI fails on a
- * poisoned handle and the whole fallback is pointless.
- * KEEP IN SYNC with lib/db.ts (connectWithFailover).
- */
-async function connectMongoWithFailover(
-  candidates: string[],
-  opts: Record<string, any>,
-  dbName: string
-): Promise<typeof mongoose> {
-  const failures: string[] = [];
-
-  for (let i = 0; i < candidates.length; i += 1) {
-    const uri = await resolveMongoUriForDriver(candidates[i]);
-    const label = i === 0 ? 'primary' : 'secondary';
-    // A URI whose credentials were just rejected is SKIPPED: retrying it only
-    // stalls the request (see `rejectedMongoUris`).
-    if (mongoUriIsRejected(uri)) {
-      failures.push(`${label}: skipped (credentials rejected recently)`);
-      continue;
-    }
-    console.log(
-      `[MongoDB] Opening new connection pool via ${label} URI (dbName=${dbName}, host=${redactMongoUri(uri)})`
-    );
-
-    try {
-      /*
-       * ONLY TEAR DOWN A GENUINELY CLOSED HANDLE.
-       *
-       * Disconnecting while readyState is 2 (connecting) or 3 (reconnecting)
-       * destroyed the shared pool the mongoose models are bound to and forced
-       * a brand-new pool to be opened on every attempt. KEEP IN SYNC with
-       * lib/db.ts (connectWithFailover).
-       */
-      if (mongoose.connection.readyState === 0) {
-        await mongoose.disconnect().catch(() => undefined);
-      }
-      const connection = await mongoose.connect(uri, opts);
-      attachLiveClientSync();
-      console.log(`[MongoDB] Connected successfully via ${label} URI`);
-      return connection;
-    } catch (err: any) {
-      const message = String(err?.message || err);
-      failures.push(`${label}: ${message}`);
-      console.error(`[MongoDB] ${label} URI failed:`, message);
-
-      // Rejected credentials are an operator error, not a dead cluster: trying
-      // the other URI would hide a mistyped password behind an unrelated one.
-      if (/bad auth|authentication failed|auth failed|invalid credentials/i.test(message)) {
-        rejectedMongoUris.set(uri, Date.now());
-        throw new Error(`[MongoDB] Authentication failed for the ${label} URI. Check the username and password.`);
-      }
-      // A handshake failure on an already-connected pool is not fatal: keep using it.
-      const state = mongoose.connection.readyState as number;
-      if (state === 1 || state === 3) {
-        console.warn(`[MongoDB] ${label} URI handshake failed but the shared connection is still usable (readyState=${state}) — reusing it.`);
-        attachLiveClientSync();
-        return mongoose;
-      }
-      // Fall through to the next candidate.
-    }
-  }
-
-  throw new Error(`[MongoDB] All configured URIs failed — ${failures.join(' | ')}`);
-}
-
-export async function connectToSecondaryDatabase(dbName: string = DB_NAME): Promise<mongoose.Connection> {
-  // SECONDARY is a preference: with only MONGODB_URI set, the primary is a valid
-  // catalogue source, so it is used instead of throwing.
-  const uri = await resolveMongoUriForDriver(readMongoUri(SECONDARY_DB_ROLE) || readMongoUri('primary'));
-  if (!uri || !uri.trim()) throw new Error('[MongoDB] Neither MONGODB_URI_2 nor MONGODB_URI is set for the secondary database.');
-  if (secondaryCached.conn?.readyState === 1) return secondaryCached.conn;
-  if (!secondaryCached.promise) {
-    secondaryCached.promise = mongoose
-      .createConnection(uri, {
-        dbName,
-        bufferCommands: false,
-        maxPoolSize: 10,
-        minPoolSize: 2,
-        serverSelectionTimeoutMS: 5000,
-        socketTimeoutMS: 45000,
-        connectTimeoutMS: 5000,
-      })
-      .asPromise()
-      .then((connection) => {
-        secondaryCached.conn = connection;
-        return connection;
-      })
-      .catch((err) => {
-        secondaryCached.promise = null;
-        secondaryCached.conn = null;
-        throw new Error(`[MongoDB] Secondary connection failed: ${err?.message || err}`);
-      });
-  }
-  return secondaryCached.promise;
-}
-
-/**
- * A DEDICATED pool for MONGODB_URI, independent of the shared failover pool.
- *
- * `connectToDatabase()` picks whichever URI answers, so a transient primary
- * failure can leave the process pinned to MONGODB_URI_2 — a DIFFERENT cluster
- * whose `zidbdsaas` database is empty. Every tenant read was then answered by
- * that empty cluster ("No products found"), even after the primary recovered.
- * Opening the primary URI directly guarantees the data-bearing cluster is always
- * a candidate.
- */
-export async function connectToPrimaryDirectDatabase(dbName: string = DB_NAME): Promise<mongoose.Connection> {
-  const uri = await resolveMongoUriForDriver(readMongoUri('primary'));
-  if (!uri || !uri.trim()) throw new Error('[MongoDB] MONGODB_URI is not set for the primary database.');
-  const globalAny = global as any;
-  const cache: SecondaryCache = globalAny.__mongoosePrimaryDirectCache ?? (globalAny.__mongoosePrimaryDirectCache = { conn: null, promise: null });
-  if (cache.conn?.readyState === 1) return cache.conn;
-  if (!cache.promise) {
-    console.log(`[Server] Opening dedicated primary connection pool (dbName=${dbName})`);
-    cache.promise = mongoose
-      .createConnection(uri, {
-        dbName,
-        bufferCommands: false,
-        maxPoolSize: 10,
-        minPoolSize: 2,
-        serverSelectionTimeoutMS: 5000,
-        socketTimeoutMS: 45000,
-        connectTimeoutMS: 5000,
-      })
-      .asPromise()
-      .then((connection) => {
-        cache.conn = connection;
-        return connection;
-      })
-      .catch((err) => {
-        cache.promise = null;
-        cache.conn = null;
-        throw new Error(`[MongoDB] Dedicated primary connection failed: ${err?.message || err}`);
-      });
-  }
-  return cache.promise;
-}
-
-/**
- * Resolve the native MongoDB `Db` handle for a specific database. Reuses the
- * shared (global-cached) mongoose connection pool.
- */
-export async function getMongoDb(dbName: string = DB_NAME, role: 'primary' | 'secondary' = 'primary') {
-  // Any configured URI counts — a MONGODB_URI_2-only deployment must not
-  // silently resolve `null` here.
-  if (listMongoUriCandidates().length === 0) return null;
-  if (role === SECONDARY_DB_ROLE) {
-    const connection = await connectToSecondaryDatabase(dbName);
-    return connection.db ?? null;
-  }
-  try {
-    await connectToDatabase(dbName);
-  } catch {
-    return null;
-  }
-  if (mongoose.connection.readyState !== 1) return null;
-  /*
-   * Prefer the handle from the LIVE client: a native `Db` cached from an
-   * earlier pool throws "Client must be connected before running operations"
-   * once the pool behind it is replaced (serverless freeze/thaw, reconnect).
-   */
-  try {
-    const liveClient = getSharedLiveClient();
-    if (liveClient) return liveClient.db(dbName);
-  } catch { /* ignore */ }
-  try {
-    if (typeof (mongoose.connection as any).getClient === 'function') {
-      const client = (mongoose.connection as any).getClient();
-      if (client) return client.db(dbName);
-    }
-  } catch {}
-  /*
-   * NEVER RETURN A HANDLE FOR THE WRONG DATABASE.
-   *
-   * `mongoose.connection.db` is whatever database the FIRST connection in
-   * this process opened. When only MONGODB_URI_2 is configured the connection
-   * is opened against that cluster and the fallback handed out `admin` for a
-   * request that asked for `zidbdsaas` — the route then found zero stores /
-   * products / orders and the dashboard rendered empty although the data
-   * existed. The requested name is now enforced.
-   */
-  try {
-    if ((mongoose.connection as any).name === dbName && mongoose.connection.db) {
-      return mongoose.connection.db;
-    }
-  } catch { /* ignore */ }
-  return null;
-}
+// Legacy module-load snapshot kept only for non-critical guards; prefer isMongoConfigured().
+const MONGODB_URI = getCanonicalMongoUri();
 
 // ── Express app ───────────────────────────────
 
@@ -1973,24 +1322,19 @@ const exportHistoryCache = new Map<string, any>();
  * invocations.
  */
 async function connectToMongoDB() {
-  const uri = readMongoUri() || readMongoUri(SECONDARY_DB_ROLE);
-  if (!uri) return;
-  if ((mongoose.connection.readyState as number) === 1) return;
-  // ONE attempt. `connectToDatabase` already fail-overs between both URIs and
-  // remembers a recent failure (see its rapid-fail window), so retrying here
-  // only doubled the latency of every dead-database read.
+  if (!isMongoConfigured()) return;
+  if (isMongoReady()) return;
   try {
     await connectToDatabase(ORDERS_DB_NAME);
-    if ((mongoose.connection.readyState as number) === 1) return;
-    // A connection that is still connecting must be awaited, not queried.
+    if (isMongoReady()) return;
     if ((mongoose.connection.readyState as number) === 2) {
       await Promise.race([
         mongoose.connection.asPromise(),
-        new Promise((resolve) => setTimeout(resolve, 5000)),
+        new Promise((resolve) => setTimeout(resolve, MONGO_CONNECT_DEADLINE_MS)),
       ]).catch(() => undefined);
-      if ((mongoose.connection.readyState as number) === 1) return;
     }
   } catch (err: any) {
+    resetConnectionOnError(err);
     console.error('[Server] connectToMongoDB failed:', err?.message || err);
     throw err;
   }
@@ -2106,13 +1450,13 @@ const STORE_RESOLVE_BUDGET_MS = 900;
  * this the route proceeds with whatever handles it has (or degrades fast)
  * instead of blocking.
  */
-const MONGO_POOL_BUDGET_MS = 6000;
+const MONGO_POOL_BUDGET_MS = 4500;
 
 /**
  * Ceiling for a MongoDB query issued by a read route. A slow cursor must never
  * hold the response open until the platform kills it.
  */
-const MONGO_QUERY_BUDGET_MS = 6000;
+const MONGO_QUERY_BUDGET_MS = 4500;
 
 /**
  * Race a promise against a hard deadline; resolves with `fallback` on timeout
@@ -4183,9 +3527,15 @@ app.get('/api/notifications', async (req, res) => {
       (req.query.slug as string) || ''
     ).trim();
 
-    const aliases = await notificationAliasesFor(storeRef);
-    const planId = await resolveStorePlanId(storeRef);
-    const result = await readNotificationsForMerchant(aliases, { planId });
+    const [aliases, planId] = await Promise.all([
+      withDeadline(notificationAliasesFor(storeRef), 2000, storeRef ? [storeRef.split(':')[0].trim().toLowerCase()] : []),
+      withDeadline(resolveStorePlanId(storeRef), 2000, 'free_trial'),
+    ]);
+    const result = await withDeadline(
+      readNotificationsForMerchant(aliases, { planId }),
+      4500,
+      { ok: false, data: [], sources: [], error: 'Notifications timed out.' } as any,
+    );
 
     const notifications = result.data || [];
     return res.status(200).json({
@@ -6044,18 +5394,22 @@ app.all('/api/categories', async (req, res) => {
      * UUID, domain or EMAIL back to the store's real slug + id, and every
      * spelling is queried below.
      */
-    const refs = storeSlug ? await resolveStoreRefs(storeSlug) : { slug: '' };
+    const refs = storeSlug
+      ? await withDeadline(resolveStoreRefs(storeSlug), 2500, { slug: storeSlug })
+      : { slug: '' };
     const canonicalSlug = refs.slug || storeSlug;
 
     const categories = Array.isArray(req.body?.categories) ? req.body.categories : (req.body ? [req.body] : []);
 
-    await connectToMongoDB().catch((dbErr: any) => {
-      // A transient connection failure must NOT abort the read: the in-memory /
-      // file mirror below is still a valid answer, and a thrown error here made
-      // the Categories tab empty even though the rows were stored.
-      console.warn('[Server] /api/categories MongoDB connection warning:', dbErr?.message || dbErr);
-    });
-    const db = mongoose.connection.readyState === 1 ? mongoose.connection.db : null;
+    await withDeadline(
+      connectToMongoDB().catch((dbErr: any) => {
+        resetConnectionOnError(dbErr);
+        console.warn('[Server] /api/categories MongoDB connection warning:', dbErr?.message || dbErr);
+      }),
+      MONGO_POOL_BUDGET_MS,
+      undefined,
+    );
+    const db = isMongoReady() ? mongoose.connection.db : null;
 
     if (req.method === 'POST' || req.method === 'PUT') {
       if (storeSlug) {
@@ -6092,6 +5446,7 @@ app.all('/api/categories', async (req, res) => {
             );
           }
         } catch (mongoCatErr) {
+          resetConnectionOnError(mongoCatErr);
           console.warn('[Server] /api/categories MongoDB upsert warning:', mongoCatErr);
         }
       }
@@ -6124,6 +5479,7 @@ app.all('/api/categories', async (req, res) => {
                 'Prefer': 'resolution=merge-duplicates',
               },
               body: JSON.stringify(records),
+              signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined,
             }).catch((err) => {
               console.warn('[Server] /api/categories Supabase fetch error (non-blocking):', err);
               return null;
@@ -6159,6 +5515,7 @@ app.all('/api/categories', async (req, res) => {
               { $set: { parent_id: null, parentId: null } }
             );
           } catch (mongoDelErr) {
+            resetConnectionOnError(mongoDelErr);
             console.warn('[Server] /api/categories MongoDB delete warning:', mongoDelErr);
           }
         }
@@ -6178,6 +5535,7 @@ app.all('/api/categories', async (req, res) => {
                   'Prefer': 'return=minimal',
                 },
                 body: JSON.stringify({ parent_id: null }),
+                signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined,
               }).catch(() => {});
 
               await fetch(`${supabaseUrl}/rest/v1/categories?id=eq.${encodeURIComponent(idStr)}`, {
@@ -6187,6 +5545,7 @@ app.all('/api/categories', async (req, res) => {
                   'Authorization': `Bearer ${supabaseKey}`,
                   'Prefer': 'return=minimal',
                 },
+                signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined,
               }).catch(() => {});
             }
           } catch (e) {
@@ -6229,7 +5588,11 @@ app.all('/api/categories', async (req, res) => {
             );
           }
           const query: any = or.length ? { $or: or } : {};
-          const mongoCats = await db.collection('categories').find(query).toArray();
+          const mongoCats = await withDeadline(
+            db.collection('categories').find(query).toArray(),
+            MONGO_QUERY_BUDGET_MS,
+            [] as any[],
+          );
           if (Array.isArray(mongoCats) && mongoCats.length > 0) {
             cats = mongoCats.map((c: any) => ({
               ...c,
@@ -6239,6 +5602,7 @@ app.all('/api/categories', async (req, res) => {
             if (canonicalSlug) categoryStore.set(canonicalSlug, cats);
           }
         } catch (mongoGetErr) {
+          resetConnectionOnError(mongoGetErr);
           console.warn('[Server] /api/categories MongoDB query warning:', mongoGetErr);
         }
       }
@@ -7030,7 +6394,23 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
   const globalAny = global as any;
   const cache: Map<string, Promise<any[]>> = globalAny.__tenantDbCache ?? (globalAny.__tenantDbCache = new Map());
   const existing = cache.get(dbName);
-  if (existing) return existing;
+  if (existing) {
+    const resolved = await existing.catch(() => [] as any[]);
+    const alive = resolved.filter((db: any) => {
+      const c = db?.client;
+      const topo = c?.topology;
+      if (!c) return false;
+      if (topo) {
+        if (typeof topo.isDestroyed === 'function' && topo.isDestroyed()) return false;
+        const st = topo.s?.state;
+        if (st === 'closed' || st === 'closing') return false;
+        if (typeof topo.isConnected === 'function' && !topo.isConnected()) return false;
+      }
+      return true;
+    });
+    if (alive.length > 0) return alive;
+    cache.delete(dbName);
+  }
 
   const built = (async () => {
     const dbs: any[] = [];
@@ -7070,34 +6450,25 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
      * a slow/hostile network, it could stall the whole request. The primary is
      * checked first and the secondary is used purely as a fallback.
      */
+    const primaryUri = readMongoUri('primary');
+    const canonicalUri = getCanonicalMongoUri();
+    const poolTasks: Promise<any>[] = [
+      (async () => {
+        await connectToDatabase(dbName);
+        return isConnectionTopologyAlive(mongoose.connection) ? mongoose.connection : null;
+      })(),
+    ];
+    const poolLabels: string[] = ['primary'];
+    if (primaryUri && primaryUri !== canonicalUri) {
+      poolTasks.push(connectToPrimaryDirectDatabase(dbName));
+      poolLabels.push('primary-direct');
+    }
     const primaryResults = await withDeadline(
-      Promise.allSettled([
-        (async () => {
-          await connectToDatabase(dbName);
-          return mongoose.connection.readyState === 1 ? mongoose.connection : null;
-        })(),
-        connectToPrimaryDirectDatabase(dbName),
-      ]),
+      Promise.allSettled(poolTasks),
       MONGO_POOL_BUDGET_MS,
-      [
-        { status: 'rejected', reason: new Error('pool open budget exceeded') },
-        { status: 'rejected', reason: new Error('pool open budget exceeded') },
-      ] as any,
+      poolTasks.map(() => ({ status: 'rejected', reason: new Error('pool open budget exceeded') })) as any,
     );
 
-    /*
-     * A `Db` HANDLE FROM EACH POOL'S OWN CLIENT — never `connection.db`.
-     *
-     * `mongoose.Connection.db` is a view of the SHARED pool. Once that pool is
-     * replaced (a reconnect after a failed attempt, a hot reload, a serverless
-     * invocation boundary) the old view keeps answering `Client must be
-     * connected before running operations` for every query — which is exactly how
-     * `/api/orders` ended up returning `[]` while the data was present, and why
-     * the route then waited on its fallback.
-     *
-     * `connection.getClient()` is the MongoClient that OWNS that connection, so
-     * `client.db(name)` is always the live handle for that pool.
-     */
     const resolveDbHandle = (label: string, connection: any): any => {
       if (!connection) return null;
       try {
@@ -7108,7 +6479,9 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
       return null;
     };
 
-    for (const [result, label] of [[primaryResults[0], 'primary'], [primaryResults[1], 'primary-direct']] as const) {
+    for (let idx = 0; idx < primaryResults.length; idx += 1) {
+      const result = primaryResults[idx];
+      const label = poolLabels[idx] || 'primary';
       if (result.status === 'fulfilled') push(result.value ? resolveDbHandle(label, result.value) : null, label);
       else console.warn(`[Server] tenant db (${label}) warning:`, (result.reason as any)?.message || result.reason);
     }
@@ -7153,11 +6526,15 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
       }
     }
 
+    // Do NOT block on secondary cluster retries when primary is unreachable/closed.
+    // Only consider secondary if it differs from canonical URI and we are not in a
+    // fast-fail outage window.
     if (dbs.length === 0) {
-      if (readMongoUri(SECONDARY_DB_ROLE) && readMongoUri(SECONDARY_DB_ROLE) !== readMongoUri('primary')) {
+      const secondaryUri = readMongoUri(SECONDARY_DB_ROLE);
+      if (secondaryUri && secondaryUri !== canonicalUri && !primaryUri) {
         try {
-          const secondary = await connectToSecondaryDatabase(dbName);
-          push(resolveDbHandle('secondary', secondary), 'secondary');
+          const secondary = await withDeadline(connectToSecondaryDatabase(dbName), 3000, null as any);
+          if (secondary) push(resolveDbHandle('secondary', secondary), 'secondary');
         } catch (err: any) {
           console.warn('[Server] tenant db (secondary) warning:', err?.message || err);
         }
@@ -7238,6 +6615,15 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
   });
 
   cache.set(dbName, built);
+  // Never cache an empty handle list forever — evict it so the next request
+  // after recovery can re-acquire live handles.
+  built.then((handles) => {
+    if (!Array.isArray(handles) || handles.length === 0) {
+      if (cache.get(dbName) === built) cache.delete(dbName);
+    }
+  }).catch(() => {
+    if (cache.get(dbName) === built) cache.delete(dbName);
+  });
   return built;
 }
 
@@ -8690,8 +8076,10 @@ app.delete('/api/products/:id', async (req, res) => {
 
   // MongoDB deletion
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       await mongoose.connection.db.collection('products').deleteOne({
         $or: [{ id: prodId }, { _id: (() => { try { return new mongoose.Types.ObjectId(prodId); } catch { return null; } })() }]
       });
@@ -8738,8 +8126,10 @@ app.delete('/api/products', async (req, res) => {
 
   // MongoDB deletion
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       await mongoose.connection.db.collection('products').deleteOne({
         $or: [{ id: prodId }, { _id: (() => { try { return new mongoose.Types.ObjectId(prodId); } catch { return null; } })() }]
       });
@@ -8949,8 +8339,10 @@ app.delete('/api/option-templates/:id', async (req, res) => {
   await writeStorePayload(payload);
 
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       try {
         await mongoose.connection.db.collection('option_templates').deleteOne({ id: templateId });
       } catch (mongoErr) { console.warn('[Server] DELETE /api/option-templates MongoDB warning:', mongoErr); }
@@ -8988,26 +8380,31 @@ app.get('/api/storefront/:slug?', async (req, res) => {
       'bd'
     ).trim();
 
+    // Ensure DB connection readiness once before any storefront lookups.
+    await withDeadline(
+      connectToMongoDB().catch((dbErr: any) => {
+        resetConnectionOnError(dbErr);
+        console.error('[Server] GET /api/storefront/:slug MongoDB unavailable, falling back to file store:', dbErr?.message || dbErr);
+      }),
+      MONGO_POOL_BUDGET_MS,
+      undefined,
+    );
+    const mongoReady = isMongoReady();
+
     // Resolve the reference (slug / UUID / store_code / custom domain) to the
-    // canonical slug + identity. MongoDB-first, Supabase fallback is wrapped so
-    // a secondary-query failure can never break the storefront.
-    const refs = await resolveStoreRefs(rawRef);
+    // canonical slug + identity. Bounded so a degraded mirror never stalls the route.
+    const rawLower = rawRef.toLowerCase();
+    const refs = await withDeadline(
+      resolveStoreRefs(rawRef),
+      2500,
+      { slug: rawLower && !rawLower.includes('@') && !rawLower.includes('.') ? rawLower : 'bd' },
+    );
     const slug = refs.slug || 'bd';
 
     const payload = await readStorePayload();
 
     // ── Products: MongoDB `products` is the AUTHORITATIVE source ─────────
-    // Queried FIRST (and strictly by the resolved store_slug, plus the store's
-    // id/code and the raw reference) so a stale local file mirror can never
-    // mask real, published products — which is what produced the spurious
-    // "No products added yet" empty state on the storefront.
     let storeProducts: any[] = [];
-    try {
-      await connectToMongoDB();
-    } catch (dbErr: any) {
-      console.error('[Server] GET /api/storefront/:slug MongoDB unavailable, falling back to file store:', dbErr?.message || dbErr);
-    }
-    const rawLower = rawRef.toLowerCase();
     const storefrontSlugs = Array.from(new Set([slug, ...(refs.slugs || []), ...(!rawLower.includes('@') && !rawLower.includes('.') ? [rawLower] : [])].filter(Boolean)));
     const storefrontCodes = Array.from(new Set([...(refs.storeCode ? [refs.storeCode] : []), ...(refs.storeCodes || []), ...(STORE_CODE_RE.test(rawRef) ? [rawRef] : [])].filter(Boolean)));
     const storefrontIds = Array.from(new Set([...(refs.storeId ? [refs.storeId] : []), ...(refs.storeIds || []), ...(refs.ownerIds || []), ...(isUuidLike(rawRef) || /^[0-9a-fA-F]{24}$/.test(rawRef) ? [rawRef] : [])].filter(Boolean)));
@@ -9021,21 +8418,25 @@ app.get('/api/storefront/:slug?', async (req, res) => {
       domains: storefrontDomains,
     });
     const storefrontDbs: any[] = [];
-    try {
-      for (const tenantDb of await getAllTenantDbs()) {
-        if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
-        if (tenantDb && !storefrontDbs.includes(tenantDb)) storefrontDbs.push(tenantDb);
-      }
-    } catch { /* ignore */ }
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db && !storefrontDbs.includes(mongoose.connection.db)) {
-      storefrontDbs.push(mongoose.connection.db);
+    if (mongoReady) {
+      if (mongoose.connection.db) storefrontDbs.push(mongoose.connection.db);
+      try {
+        for (const tenantDb of await withDeadline(getAllTenantDbs(), 2000, [] as any[])) {
+          if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
+          if (tenantDb && !storefrontDbs.includes(tenantDb)) storefrontDbs.push(tenantDb);
+        }
+      } catch { /* ignore */ }
     }
     if (storefrontDbs.length > 0 && mongoOr.length > 0) {
       const seenSfIds = new Set<string>();
       const collected: any[] = [];
       for (const db of storefrontDbs) {
         try {
-          const mongoProds = await (db.collection('products') as any).find({ $or: mongoOr }).toArray();
+          const mongoProds = await withDeadline(
+            (db.collection('products') as any).find({ $or: mongoOr }).toArray(),
+            MONGO_QUERY_BUDGET_MS,
+            [] as any[],
+          );
           for (const row of Array.isArray(mongoProds) ? mongoProds : []) {
             const key = String(row?.id ?? row?._id ?? '');
             if (key && seenSfIds.has(key)) continue;
@@ -9043,6 +8444,7 @@ app.get('/api/storefront/:slug?', async (req, res) => {
             collected.push(normalizeMongoProduct(row));
           }
         } catch (mongoErr) {
+          resetConnectionOnError(mongoErr);
           console.warn('[Server] GET /api/storefront/:slug MongoDB query warning:', mongoErr);
         }
       }
@@ -9104,7 +8506,7 @@ app.get('/api/storefront/:slug?', async (req, res) => {
     let merchantRecord: any = canonicalizeThemeConfig(payload.merchant || null);
     if (!merchantRecord || String(merchantRecord.storeSlug || merchantRecord.store_slug || '').toLowerCase() !== slug) {
       try {
-        merchantRecord = (await resolveStoreRecordFlexible(slug)) || merchantRecord;
+        merchantRecord = (await withDeadline(resolveStoreRecordFlexible(slug), 3000, null)) || merchantRecord;
       } catch (resolveErr: any) {
         console.warn('[Server] GET /api/storefront/:slug store resolve warning:', resolveErr?.message || resolveErr);
       }
@@ -9117,22 +8519,14 @@ app.get('/api/storefront/:slug?', async (req, res) => {
       || payload.codConfig
       || null;
 
-    // Delivery-fee rules, read independently of `codConfig` so a store that
-    // configured shipping but never enabled COD still prices its checkout.
-    // `codConfig` remains for backwards compatibility; the checkout prefers
-    // whichever of the two actually carries a value.
-    const shippingConfig = await readStoreConfig('shipping', slug).catch((shippingErr: any) => {
+    // Pass the already-resolved merchantRecord so shipping/growth/modules never
+    // trigger redundant resolveStoreRecordFlexible() / secondary mirror retries.
+    const shippingConfig = await readStoreConfig('shipping', slug, merchantRecord).catch((shippingErr: any) => {
       console.warn('[Server] storefront shippingConfig warning:', shippingErr?.message || shippingErr);
       return null;
     });
 
-    // ── Growth Engine tracking pixels ──
-    // The Growth page is the primary place a merchant configures Meta/TikTok/GA4,
-    // so its IDs are folded into the `integrationsConfig` the storefront already
-    // hands `useStorefrontTracking`. An ID saved in Settings still wins; the
-    // Growth value only fills a gap. Secrets are not read here — the storefront
-    // only ever needs the public identifiers.
-    const growthConfig = await readStoreConfig('growth', slug).catch((growthErr: any) => {
+    const growthConfig = await readStoreConfig('growth', slug, merchantRecord).catch((growthErr: any) => {
       console.warn('[Server] storefront growthConfig warning:', growthErr?.message || growthErr);
       return null;
     });
@@ -9198,7 +8592,7 @@ app.get('/api/storefront/:slug?', async (req, res) => {
     // missing module degrades to an empty list instead of breaking the page.
     const readModuleSafe = async (name: StoreModuleName) => {
       try {
-        return await readStoreModule(name, slug);
+        return await readStoreModule(name, slug, merchantRecord);
       } catch (moduleErr: any) {
         console.warn(`[Server] storefront ${name} module warning:`, moduleErr?.message || moduleErr);
         return null;
@@ -9215,15 +8609,14 @@ app.get('/api/storefront/:slug?', async (req, res) => {
     ]);
 
     // ── Merchant payment accounts (bKash / Nagad / Rocket + bank accounts) ──
-    // Resolved through readPaymentAccounts (Mongo authoritative, Supabase +
-    // local payload mirrors; camelCase AND snake_case keys accepted) so the
-    // public checkout — served to a device with NO localStorage — always sees
-    // the merchant's ACTIVE methods, exactly as saved in Merchant Payment
-    // Accounts Setup.
-    const paymentAccounts = await readPaymentAccounts(slug, merchantRecord).catch((paErr: any) => {
-      console.warn('[Server] storefront paymentAccounts warning:', paErr?.message || paErr);
-      return null;
-    });
+    const paymentAccounts = await withDeadline(
+      readPaymentAccounts(slug, merchantRecord).catch((paErr: any) => {
+        console.warn('[Server] storefront paymentAccounts warning:', paErr?.message || paErr);
+        return null;
+      }),
+      2500,
+      null,
+    );
 
     const storefront = {
       merchant: storefrontMerchant,
@@ -10238,9 +9631,17 @@ app.post('/api/stores/update', async (req, res) => {
       );
     }
 
-    // 1. Direct MongoDB update
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    // 1. Direct MongoDB update (check DB readiness first; fail fast on closed topology)
+    let mongoUpdated = false;
+    let mongoUnavailableReason: string | undefined;
+    try {
+      await withDeadline(connectToMongoDB(), MONGO_POOL_BUDGET_MS, undefined);
+    } catch (dbErr: any) {
+      resetConnectionOnError(dbErr);
+      mongoUnavailableReason = dbErr?.message || String(dbErr);
+      console.warn('[Server] POST /api/stores/update MongoDB connect warning:', mongoUnavailableReason);
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       try {
         const filterOr: any[] = [];
         // Exact full-string equality for email (never a regex/wildcard), so an
@@ -10348,6 +9749,7 @@ app.post('/api/stores/update', async (req, res) => {
                 { _id: existing._id },
                 { $set: setDoc },
               );
+              mongoUpdated = true;
             } else if (targetSlug) {
               // No row matched the caller's identity. Refuse to insert a
               // duplicate slug: re-point the update at the row that owns it,
@@ -10375,6 +9777,7 @@ app.post('/api/stores/update', async (req, res) => {
                   { _id: slugOwner._id },
                   { $set: ownerSetDoc },
                 );
+                mongoUpdated = true;
               } else {
                 const insertDoc: Record<string, any> = {
                   ...sanitizeMongoPatch(cleanMerchant),
@@ -10386,13 +9789,18 @@ app.post('/api/stores/update', async (req, res) => {
                 };
                 delete insertDoc._id;
                 await mongoose.connection.db.collection('stores').insertOne(insertDoc);
+                mongoUpdated = true;
               }
             }
           }
         }
-      } catch (mongoErr) {
-        console.warn('[Server] POST /api/stores/update MongoDB warning:', mongoErr);
+      } catch (mongoErr: any) {
+        resetConnectionOnError(mongoErr);
+        mongoUnavailableReason = mongoErr?.message || String(mongoErr);
+        console.warn('[Server] POST /api/stores/update MongoDB warning:', mongoUnavailableReason);
       }
+    } else if (!mongoUnavailableReason) {
+      mongoUnavailableReason = 'MongoDB connection not ready';
     }
 
    // 2. Mirror the patch to Supabase (redundancy). The `stores` table only has
@@ -10576,22 +9984,21 @@ app.post('/api/stores/update', async (req, res) => {
                method: 'PATCH',
                headers: { Prefer: 'return=representation' },
                body: sbUpdateBody,
+               timeoutMs: 3000,
+               maxRetries: 2,
              })
            : null;
 
-         /*
-          * A PATCH THAT MATCHED NOTHING IS NOT A SAVE.
-          *
-          * PostgREST answers `204 No Content` when an update matched zero rows,
-          * and `postgrestWrite` reports any 2xx as `ok:true`. Without this check
-          * the code believed the store row existed and skipped the INSERT, so a
-          * merchant whose `stores` row had not been mirrored yet never got one —
-          * a silent no-op that looked like success in the log.
-          */
+         // Only fall back to INSERT when PATCH actually reported no matching row
+         // (204 / 404 / 405). Never block on secondary mirror retries after a
+         // timeout, network failure (status === 0), auth refusal, or 5xx error.
          const patchMatchedNothing = Boolean(sbResult && sbResult.ok && sbResult.status === 204);
-         if (!sbResult || !sbResult.ok || patchMatchedNothing) {
-           // A 405/404 means "no such filter column"; 204 means the filter
-           // matched no row. Either way the row must be created.
+         const shouldInsertFallback =
+           !sbResult ||
+           patchMatchedNothing ||
+           sbResult.status === 404 ||
+           sbResult.status === 405;
+         if (shouldInsertFallback) {
            const insertBody: Record<string, any> = { ...cleanSbPayload };
            delete insertBody.updated_at;
            delete insertBody.owner_name;
@@ -10603,10 +10010,12 @@ app.post('/api/stores/update', async (req, res) => {
              method: 'POST',
              headers: { Prefer: 'return=representation' },
              body: insertBody,
+             timeoutMs: 3000,
+             maxRetries: 2,
            });
          }
 
-         if (!sbResult.ok) {
+         if (sbResult && !sbResult.ok) {
            // Read the body: a bare status code hid the real cause (an unknown
            // column, a size rejection, or a bigint cast) behind "warning: 400".
            console.warn(
@@ -10659,15 +10068,17 @@ app.post('/api/stores/update', async (req, res) => {
       'payment_config', 'paymentConfig', 'mobileBanking', 'bankAccounts',
     ];
     let onboardingStatus: Record<string, any> | undefined;
-    if (storeSlug && ONBOARDING_RELEVANT_KEYS.some((key) => cleanMerchant[key] !== undefined)) {
+    if (storeSlug && mongoUpdated && ONBOARDING_RELEVANT_KEYS.some((key) => cleanMerchant[key] !== undefined)) {
       try {
-        const status = await checkOnboardingStatus(storeSlug, { persist: true });
-        onboardingStatus = {
-          progress: status.progress,
-          completedCount: status.completedCount,
-          totalCount: status.totalCount,
-          steps: status.steps,
-        };
+        const status = await withDeadline(checkOnboardingStatus(storeSlug, { persist: true }), 2000, undefined);
+        if (status) {
+          onboardingStatus = {
+            progress: status.progress,
+            completedCount: status.completedCount,
+            totalCount: status.totalCount,
+            steps: status.steps,
+          };
+        }
       } catch (onbErr: any) {
         console.warn('[Server] /api/stores/update onboarding stamp warning:', onbErr?.message || onbErr);
       }
@@ -10676,6 +10087,8 @@ app.post('/api/stores/update', async (req, res) => {
     return res.status(200).json({
       ok: true,
       store_slug: storeSlug || payload.merchant?.storeSlug || '',
+      mongo_updated: mongoUpdated,
+      ...(mongoUnavailableReason ? { db_warning: mongoUnavailableReason } : {}),
       ...(onboardingStatus ? { onboarding: onboardingStatus } : {}),
       // The Supabase mirror's real outcome, so a failed mirror is visible in the
       // Render log and the merchant's network tab instead of a silent warning.
@@ -11088,8 +10501,10 @@ async function writeLocaleConfig(storeRef: string, patch: any) {
 
   // 1. Durable copy on the store record.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -12844,8 +12259,10 @@ async function writeMerchantSecurity(storeRef: string, patch: Record<string, any
 
   // 1. Durable copy on the store record so the value survives a cold start.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -13403,8 +12820,10 @@ async function writeCheckoutConfig(storeRef: string, patch: any) {
 
   // 1. Durable copy on the store record.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -13623,8 +13042,10 @@ async function readStoredPaymentAccounts(
 
   // 1. MongoDB (`stores`, then `merchants`) — where the dashboard save lands.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -13754,8 +13175,10 @@ async function writePaymentAccounts(storeRef: string, patch: any) {
 
   // 1. Durable copy on the store record (MongoDB authoritative).
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -14092,8 +13515,10 @@ async function writeCommunicationConfig(storeRef: string, patch: any) {
 
   // 1. Durable copy on the store record.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -15065,8 +14490,10 @@ async function writeDomainConfig(storeRef: string, patch: any) {
 
   // 1. Durable copy on the store record.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -15356,8 +14783,10 @@ async function writePolicies(storeRef: string, patch: any) {
 
   // 1. Durable copy on the store record.
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -16277,7 +15706,11 @@ function configKeys(name: StoreConfigName): string[] {
   return [entry.key, ...(entry.legacyKeys || [])];
 }
 
-async function readStoreConfig(name: StoreConfigName, storeRef: string) {
+async function readStoreConfig(
+  name: StoreConfigName,
+  storeRef: string,
+  recordHint?: Record<string, any> | null,
+) {
   const { cache, normalize } = storeConfigs[name];
   const keys = configKeys(name);
   const slug = cleanStoreRef(storeRef);
@@ -16289,8 +15722,12 @@ async function readStoreConfig(name: StoreConfigName, storeRef: string) {
   // database cannot, so the cache stays in play for those reads only.
   let databaseReachable = false;
   try {
-    const record = slug ? await resolveStoreRecordFlexible(slug) : null;
-    databaseReachable = Boolean(record) || mongoose.connection.readyState === 1;
+    const record = recordHint !== undefined
+      ? recordHint
+      : slug
+        ? await withDeadline(resolveStoreRecordFlexible(slug), 3000, null)
+        : null;
+    databaseReachable = Boolean(record) || isMongoReady();
     // Prefer the canonical key; fall back to a legacy one when it is absent.
     for (const k of keys) {
       const value = (record as any)?.[k];
@@ -16381,8 +15818,10 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
   let mongoOk = false;
   let mongoErr: any = null;
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -16514,6 +15953,7 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
       mongoErr = new Error('MongoDB not connected');
     }
   } catch (err: any) {
+    resetConnectionOnError(err);
     mongoErr = err;
   }
   if (mongoErr) {
@@ -16543,24 +15983,22 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
   //     read the connection state without having to know the store document's
   //     schema. Only configs declaring `settingsKey` are mirrored.
   const settingsKey = (storeConfigs[name] as { settingsKey?: string }).settingsKey;
-  if (settingsKey) {
+  if (settingsKey && isMongoReady() && mongoose.connection.db) {
     try {
-      await connectToMongoDB();
-      if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
-        await (mongoose.connection.db.collection('store_settings') as any).updateOne(
-          { store_slug: slug, key: settingsKey },
-          {
-            $set: {
-              store_slug: slug,
-              key: settingsKey,
-              value: next,
-              updated_at: new Date().toISOString(),
-            },
+      await (mongoose.connection.db.collection('store_settings') as any).updateOne(
+        { store_slug: slug, key: settingsKey },
+        {
+          $set: {
+            store_slug: slug,
+            key: settingsKey,
+            value: next,
+            updated_at: new Date().toISOString(),
           },
-          { upsert: true },
-        );
-      }
+        },
+        { upsert: true },
+      );
     } catch (settingsErr: any) {
+      resetConnectionOnError(settingsErr);
       console.warn(`[Server] store_settings.${settingsKey} mirror warning:`, settingsErr?.message || settingsErr);
     }
   }
@@ -16611,6 +16049,8 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
           `/rest/v1/stores?store_slug=eq.${encodeURIComponent(slug)}`,
           {
             method: 'PATCH',
+            timeoutMs: 3000,
+            maxRetries: 2,
             body: {
               // Master COD switch — read back by the storefront to HIDE the COD
               // option entirely when the merchant turns it off.
@@ -16646,9 +16086,13 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
         const updatedNothing = sbResult.ok && sbResult.status === 204
           && !sbResult.droppedColumns.length;
 
-        if (!sbResult.ok || updatedNothing) {
+        // Only retry INSERT when PATCH actually reported 204 (no row matched) or 404/405.
+        // Never block on secondary mirror retries after a timeout/network/auth/5xx failure.
+        if (updatedNothing || sbResult.status === 404 || sbResult.status === 405) {
           const upsert = await postgrestWrite(supabaseUrl, supabaseKey, '/rest/v1/stores', {
             method: 'POST',
+            timeoutMs: 3000,
+            maxRetries: 2,
             headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
             body: {
               store_slug: slug,
@@ -17167,14 +16611,22 @@ function extractModulePayload(name: StoreModuleName, body: any) {
   return rest;
 }
 
-async function readStoreModule(name: StoreModuleName, storeRef: string) {
+async function readStoreModule(
+  name: StoreModuleName,
+  storeRef: string,
+  recordHint?: Record<string, any> | null,
+) {
   const { key, normalize } = STORE_MODULES[name];
   const slug = cleanStoreRef(storeRef);
   const cached = storeModuleCache.get(`${name}:${slug}`) || {};
 
   let stored: any = undefined;
   try {
-    const record: any = slug ? await resolveStoreRecordFlexible(slug) : null;
+    const record: any = recordHint !== undefined
+      ? recordHint
+      : slug
+        ? await withDeadline(resolveStoreRecordFlexible(slug), 3000, null)
+        : null;
     stored = record?.[key];
     // Legacy: menus used to live at theme_config.menuItems.
     if (stored === undefined && name === 'navigation') {
@@ -17199,8 +16651,10 @@ async function writeStoreModule(name: StoreModuleName, storeRef: string, patch: 
 
   // 1. Durable copy on the store record (MongoDB is the source of truth).
   try {
-    await connectToMongoDB();
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (isMongoReady() && mongoose.connection.db) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -32281,14 +31735,15 @@ app.post('/api/reviews', async (req, res) => {
 app.get('/api/returns', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
-    if (!MONGODB_URI) return res.status(200).json([]);
+    if (!isMongoConfigured()) return res.status(200).json([]);
     try {
       await connectToMongoDB();
     } catch (dbErr: any) {
+      resetConnectionOnError(dbErr);
       console.warn('[Server] GET /api/returns DB connection error:', dbErr?.message || dbErr);
       return res.status(200).json([]);
     }
-    if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) return res.status(200).json([]);
+    if (!isMongoReady() || !mongoose.connection.db) return res.status(200).json([]);
 
     const query = req.query as Record<string, any>;
     const storeRef = storeRefFromQuery(query);
@@ -32312,10 +31767,15 @@ app.get('/api/returns', async (req, res) => {
     }
 
     const filter = and.length === 0 ? {} : and.length === 1 ? and[0] : { $and: and };
-    const rows = await (mongoose.connection.db.collection(RETURN_REQUESTS_COLLECTION) as any)
-      .find(filter).sort({ created_at: -1 }).limit(500).toArray();
+    const rows = await withDeadline(
+      (mongoose.connection.db.collection(RETURN_REQUESTS_COLLECTION) as any)
+        .find(filter).sort({ created_at: -1 }).limit(500).toArray(),
+      MONGO_QUERY_BUDGET_MS,
+      [] as any[],
+    );
     return res.status(200).json(Array.isArray(rows) ? rows : []);
   } catch (err: any) {
+    resetConnectionOnError(err);
     console.error('[Server] GET /api/returns error:', err);
     return res.status(200).json([]);
   }
@@ -32336,16 +31796,17 @@ app.post('/api/returns', async (req, res) => {
     if (!reason) {
       return res.status(200).json({ ok: false, error: 'A return reason is required.' });
     }
-    if (!MONGODB_URI) {
+    if (!isMongoConfigured()) {
       return res.status(200).json({ ok: true, success: true, saved: false, message: 'Return accepted (database unavailable).' });
     }
     try {
       await connectToMongoDB();
     } catch (dbErr: any) {
+      resetConnectionOnError(dbErr);
       console.warn('[Server] POST /api/returns DB connection error:', dbErr?.message || dbErr);
       return res.status(200).json({ ok: true, success: true, saved: false, message: 'Return accepted (database unavailable).' });
     }
-    if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+    if (!isMongoReady() || !mongoose.connection.db) {
       return res.status(200).json({ ok: true, success: true, saved: false });
     }
 
@@ -32492,14 +31953,15 @@ app.patch('/api/returns/:id', async (req, res) => {
     if (!RETURN_STATUSES.includes(status)) {
       return res.status(200).json({ ok: false, error: 'A valid return status is required.' });
     }
-    if (!MONGODB_URI) return res.status(200).json({ ok: false, error: 'Database unavailable.' });
+    if (!isMongoConfigured()) return res.status(200).json({ ok: false, error: 'Database unavailable.' });
     try {
       await connectToMongoDB();
     } catch (dbErr: any) {
+      resetConnectionOnError(dbErr);
       return res.status(200).json({ ok: false, error: 'Database unavailable.' });
     }
     const db = await getMongoDb(ORDERS_DB_NAME);
-    if (!db || mongoose.connection.readyState !== 1) {
+    if (!db || !isMongoReady()) {
       return res.status(200).json({ ok: false, error: 'Database unavailable.' });
     }
 

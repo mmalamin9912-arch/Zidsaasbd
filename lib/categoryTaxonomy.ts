@@ -53,7 +53,7 @@
  */
 
 import mongoose from 'mongoose';
-import { getMongoDb, DB_NAME } from './db.js';
+import { getMongoDb, DB_NAME, resetConnectionOnError } from './db.js';
 import { toJsonPlain } from './hybridDb.js';
 
 export const TAXONOMY_COLLECTION = 'category_taxonomy';
@@ -109,6 +109,7 @@ async function safeDb() {
   try {
     return await getMongoDb(DB_NAME);
   } catch (err: any) {
+    resetConnectionOnError(err);
     console.warn('[CategoryTaxonomy] database unavailable:', err?.message || err);
     return null;
   }
@@ -190,7 +191,10 @@ export async function listTaxonomyNodes(): Promise<{ ok: boolean; nodes: Taxonom
   const db = await safeDb();
   if (!db) return { ok: false, nodes: [], error: 'The database is unavailable.' };
   try {
-    const rows = await db.collection(TAXONOMY_COLLECTION).find({}).limit(5000).toArray();
+    const rows = await Promise.race([
+      db.collection(TAXONOMY_COLLECTION).find({}).limit(5000).toArray(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Taxonomy query timed out')), 4000)),
+    ]);
     const seen = new Set<string>();
     const nodes: TaxonomyNode[] = [];
     rows.forEach((row: any, i: number) => {
@@ -221,6 +225,7 @@ export async function listTaxonomyNodes(): Promise<{ ok: boolean; nodes: Taxonom
         .map((entry) => entry.node),
     };
   } catch (err: any) {
+    resetConnectionOnError(err);
     return { ok: false, nodes: [], error: err?.message || 'The taxonomy could not be read.' };
   }
 }

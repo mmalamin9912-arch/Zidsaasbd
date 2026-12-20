@@ -206,7 +206,7 @@ export async function querySupabaseTable<T = Record<string, any>>(
         Accept: 'application/json',
       },
       // Never let a hanging Supabase request stall the whole route.
-      signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
+      signal: AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
     });
 
     if (!res.ok) {

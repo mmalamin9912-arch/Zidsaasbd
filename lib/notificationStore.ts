@@ -195,7 +195,7 @@ async function writeSupabaseRow(record: Record<string, any>): Promise<{ ok: bool
         Prefer: 'resolution=merge-duplicates,return=minimal',
       },
       body: JSON.stringify(record),
-      signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
+      signal: AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
     });
     if (res.ok) return { ok: true };
     return { ok: false, error: `Supabase ${COLLECTION} responded ${res.status}` };
@@ -638,7 +638,7 @@ export async function markNotificationRead(
           Prefer: 'return=minimal',
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
+        signal: AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
       });
       if (res.ok) sources.push('supabase');
     }
