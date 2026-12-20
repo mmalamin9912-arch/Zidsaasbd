@@ -6788,6 +6788,13 @@ async function resolveStoreRefs(ref: string): Promise<ResolvedStoreRefs> {
   const clean = String(ref || '').split(':')[0].trim().toLowerCase();
   if (!clean) return { slug: 'bd' };
 
+  // Check cache first - entries self-expire so stale data doesn't persist forever
+  const cacheKey = `ref_${clean}`;
+  const cached = storeRefCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 30000) { // 30s cache TTL
+    return cached.value;
+  }
+
   let slug = clean;
   let storeId: string | undefined;
   let storeCode: string | undefined;
