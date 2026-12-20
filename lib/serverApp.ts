@@ -2242,6 +2242,11 @@ async function writeStorePayload(payload: any) {
   // Always keep the in-memory copy (cheap, per-process).
   memoryStorePayload = payload;
 
+  // Vercel serverless: /var/task is read-only. Return early immediately so we
+  // never attempt the disk write (which would fail with EROFS) and never log
+  // the EROFS warning on serverless.
+  if (process.env.VERCEL === '1' || process.env.VERCEL_ENV) return;
+
   // SKIP the disk write on serverless / read-only filesystems — this is the
   // single biggest source of "EROFS: read-only file system, open '/var/task/
   // local-store.json'" warnings, and the data already lives in MongoDB/Supabase.

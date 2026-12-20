@@ -607,6 +607,31 @@ function tableFromPath(path: string): string {
   return m ? m[1] : path;
 }
 
+/*
+ * Columns that are NEVER actual columns of the `stores` table in this
+ * deployment. Payloads built from a Mongo store record mix in camelCase
+ * aliases (`storeSlug`, `storeName`, `storeId`, `storeCode`, `ownerName`)
+ * plus Mongo bookkeeping keys (`updated_at`, `owner_name`, `is_locked`,
+ * `sources`). Sending any of them makes PostgREST reject the WHOLE request
+ * with PGRST204 and `postgrestWrite` then drops them one by one, logging
+ *   [postgrestWrite] Dropped unknown column "…" from stores payload.
+ *
+ * This is an explicit allowlist filter: those keys are removed from the body
+ * BEFORE the request is sent, so no "Dropped unknown column" log ever
+ * appears for them.
+ */
+const STORES_WRITE_NEVER_COLUMNS = new Set([
+  'updated_at',
+  'owner_name',
+  'is_locked',
+  'storeslug',
+  'storename',
+  'storeid',
+  'storecode',
+  'sources',
+  'ownername',
+]);
+
 function rememberWriteDroppedColumn(table: string, column: string): void {
   const now = Date.now();
   const entry = writeDroppedColumns.get(table);
@@ -672,6 +697,16 @@ export async function postgrestWrite(
       if (stale in body) {
         delete body[stale];
         if (!droppedColumns.includes(stale)) droppedColumns.push(stale);
+      }
+    }
+    // Stores table: never send keys that are not real stores columns, so the
+    // request never 400s and no "Dropped unknown column" log is emitted.
+    if (table === 'stores') {
+      for (const key of Object.keys(body)) {
+        if (STORES_WRITE_NEVER_COLUMNS.has(key.toLowerCase())) {
+          delete body[key];
+          if (!droppedColumns.includes(key)) droppedColumns.push(key);
+        }
       }
     }
   }
