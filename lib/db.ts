@@ -1,4 +1,4 @@
-import mongoose from 'mongoose';
+import mongoose, { type Connection } from 'mongoose';
 import { resolveSrv } from 'node:dns/promises';
 
 /**
@@ -86,11 +86,21 @@ export function resolveMongoRole(): MongoConnectionRole {
 type MongooseCache = {
   conn: typeof mongoose | null;
   promise: Promise<typeof mongoose> | null;
+  /**
+   * Master promise that NEVER rejects: resolves true once the shared pool has
+   * been awaited ready, false when it could not be opened. `raceReady()` races
+   * a query against it so a query can never be issued on a pool that is still
+   * connecting / reconnecting (which the driver rejects with
+   * "Client must be connected before running operations").
+   */
+  ready?: Promise<boolean> | null;
+  /** Set once the listener that adopts a replaced client has been attached. */
+  clientSyncAttached?: boolean;
 };
 
 type SecondaryCache = {
-  conn: mongoose.Connection | null;
-  promise: Promise<mongoose.Connection> | null;
+  conn?: Connection | null;
+  promise?: Promise<Connection> | null;
 };
 
 /**
@@ -103,13 +113,18 @@ declare global {
   var __mongooseCache: MongooseCache | undefined;
   var __mongooseSecondaryCache: SecondaryCache | undefined;
   var __mongoosePrimaryDirectCache: SecondaryCache | undefined;
+  var __mongooseLiveClient: any;
+  var __mongoosePrimaryLiveClient: any;
+  var __mongooseSecondaryLiveClient: any;
 }
 
 const cached: MongooseCache =
   global.__mongooseCache ?? (global.__mongooseCache = {
     conn: null,
     promise: null,
+    ready: null,
   });
+if (!cached.ready) cached.ready = null;
 
 const secondaryCached: SecondaryCache =
   global.__mongooseSecondaryCache ?? (global.__mongooseSecondaryCache = {
@@ -351,8 +366,16 @@ export function getConnectionOpts(dbName: string) {
     maxPoolSize: 10,
     minPoolSize: 2,
     connectTimeoutMS: 5000,
-    socketTimeoutMS: 45000,
+    // Bounded socket timeout: a stalled socket must never hold a serverless
+    // request open until Vercel's 30s function ceiling kills it.
+    socketTimeoutMS: 15000,
     serverSelectionTimeoutMS: 5000,
+    // Serverless: the runtime freezes the process between invocations, so an
+    // idle pooled socket is not kept alive by a heartbeat. Enable the driver's
+    // heartbeat so a frozen/thawed pool notices dead sockets and reconnects
+    // instead of answering every query with "Client must be connected".
+    heartbeatFrequencyMS: 10000,
+    waitQueueTimeoutMS: 8000,
   };
 }
 
@@ -421,6 +444,8 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     );
   }
 
+  attachClientSync();
+
   if (cached.conn && mongoose.connection.readyState === 1) {
     return cached.conn;
   }
@@ -429,6 +454,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   // mongoose connection. Adopt it instead of opening a second redundant pool.
   if (mongoose.connection.readyState === 1 && !cached.conn) {
     cached.conn = mongoose;
+    markReady(true);
     return cached.conn;
   }
 
@@ -436,23 +462,30 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   if (mongoose.connection.readyState === 0 || mongoose.connection.readyState === 3) {
     cached.promise = null;
     cached.conn = null;
+    markReady(false);
   }
 
   if (!cached.promise) {
     const opts = getConnectionOpts(dbName);
 
-    cached.promise = connectWithFailover(candidates, opts, dbName)
+    const promise = connectWithFailover(candidates, opts, dbName)
       .then((m) => {
         cached.conn = m;
+        markReady(true);
         return m;
       })
       .catch((err) => {
         // Reset so the next request can retry instead of reusing a dead promise.
         cached.promise = null;
         cached.conn = null;
+        markReady(false);
         console.error('[MongoDB] Connection failed:', err?.message || err);
         throw err;
       });
+    cached.promise = promise;
+    // Swallow the rejection on the master promise so Node never reports an
+    // unhandled rejection for a connection failure a caller has not awaited.
+    promise.catch(() => undefined);
   }
 
   try {
@@ -461,8 +494,87 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   } catch (err: any) {
     cached.promise = null;
     cached.conn = null;
+    markReady(false);
     throw new Error(`[MongoDB] Unable to establish connection: ${err?.message || err}`);
   }
+}
+
+/** Settle the master readiness promise (true = pool open, false = failed). */
+function markReady(ok: boolean): void {
+  cached.ready = Promise.resolve(ok);
+}
+
+/**
+ * Run `fn` only once the shared pool has been awaited ready.
+ *
+ * This is what guarantees a native `Db` query is never issued on a pool that
+ * is still connecting or reconnecting in a just-thawed serverless container —
+ * the driver would reject that with "Client must be connected before running
+ * operations". The readiness promise never rejects; on failure the wrapped
+ * query still runs (letting the driver report its own real error) rather than
+ * leaking a connection error.
+ */
+export async function awaitMongoReady<T>(fn: () => Promise<T> | T): Promise<T> {
+  try {
+    const pending = cached.ready ?? (cached.promise ? cached.promise.then(() => true, () => false) : null);
+    if (pending) await pending;
+  } catch { /* readiness is best-effort here */ }
+  return fn();
+}
+
+/**
+ * Keep every cached native `Db` handle aligned with the CURRENT live client.
+ *
+ * On a serverless container the official driver pattern is to record the
+ * `MongoClient` that actually opened (`connected`) and build handles from it.
+ * A `Db` captured earlier belongs to a PREVIOUS client, so once the pool is
+ * replaced (reconnect after a freeze) it throws "Client must be connected".
+ * Listening for `connected` here lets `getLiveClient()` always return the
+ * client that is connected NOW.
+ */
+function attachClientSync(): void {
+  if (cached.clientSyncAttached) return;
+  cached.clientSyncAttached = true;
+  try {
+    const conn: any = mongoose.connection;
+    const sync = () => {
+      try {
+        const client = typeof conn.getClient === 'function' ? conn.getClient() : null;
+        if (client) (global as any).__mongooseLiveClient = client;
+      } catch { /* ignore */ }
+    };
+    sync();
+    conn?.on?.('connected', sync);
+    // Later imports of this module see the same attached flag via `cached`.
+    cached.clientSyncAttached = true;
+  } catch { /* ignore */ }
+}
+
+/** The MongoClient currently backing the shared pool, or null. */
+export function getLiveMongoClient(): any {
+  try {
+    const conn: any = mongoose.connection;
+    const client = typeof conn.getClient === 'function' ? conn.getClient() : null;
+    if (client) {
+      (global as any).__mongooseLiveClient = client;
+      return client;
+    }
+  } catch { /* ignore */ }
+  // Fall back to the client recorded when the pool connected: on a freshly
+  // evaluated module the `connected` listener may not have fired yet.
+  return (global as any).__mongooseLiveClient || null;
+}
+
+/**
+ * A native `Db` handle for `dbName` built from the CURRENT live client, so it
+ * can never be a stale view left behind by a replaced pool.
+ */
+export function getLiveMongoDb(dbName: string = DB_NAME): any {
+  try {
+    const client = getLiveMongoClient();
+    if (client && typeof client.db === 'function') return client.db(dbName);
+  } catch { /* ignore */ }
+  return null;
 }
 
 /**
@@ -600,6 +712,28 @@ export async function connectToSecondaryDatabase(dbName: string = DB_NAME): Prom
 }
 
 /**
+ * Await a named pool's readiness (connecting → connected) before querying.
+ * A connection still in `connecting` state is awaited instead of being queried
+ * immediately (which throws "Client must be connected before running operations").
+ */
+export async function awaitConnectionReady(connection: mongoose.Connection | null): Promise<boolean> {
+  if (!connection) return false;
+  try {
+    const state = (): number => Number((connection as any).readyState);
+    if (state() === 1) return true;
+    if (state() === 2) {
+      await Promise.race([
+        connection.asPromise ? connection.asPromise() : new Promise(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]);
+    }
+    return state() === 1;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A DEDICATED pool for the PRIMARY URI, independent of the shared connection.
  *
  * The shared `mongoose.connect()` pool is chosen by failover: when the primary
@@ -653,7 +787,22 @@ async function connectNamedPool(
   if (!uri || /^\s*$/.test(uri)) {
     throw new Error(`[MongoDB] No URI configured for the ${label} database.`);
   }
-  if (cache.conn?.readyState === 1) return cache.conn;
+  // Adopt a connection that is merely mid-handshake instead of opening a
+  // second pool in parallel (the duplicate-pool failure mode).
+  // (Numeric readyState is read through a local alias so TypeScript does not
+  // narrow it to the initial value across the awaited readiness check.)
+  const readyStateOf = (conn: any): number => Number(conn?.readyState ?? 0);
+  if (cache.conn && readyStateOf(cache.conn) !== 0) {
+    if (readyStateOf(cache.conn) === 1) return cache.conn;
+    // Connecting / disconnecting: wait for the in-flight handshake (bounded)
+    // instead of handing back a connection whose client is not connected yet.
+    const settled = await awaitConnectionReady(cache.conn);
+    if (settled && readyStateOf(cache.conn) === 1) return cache.conn;
+  }
+  if (cache.conn && readyStateOf(cache.conn) === 0) {
+    cache.conn = null;
+    cache.promise = null;
+  }
   if (!cache.promise) {
     /*
      * ALWAYS TARGET AN EXPLICIT DATABASE.
@@ -671,6 +820,15 @@ async function connectNamedPool(
       .asPromise()
       .then((connection) => {
         cache.conn = connection;
+        // Keep the cached native handle in step with the connection that owns
+        // it; a handle from a replaced pool throws "Client must be connected".
+        try {
+          const client = typeof (connection as any).getClient === 'function' ? (connection as any).getClient() : null;
+          if (client) {
+            if (label === 'primary-direct') (global as any).__mongoosePrimaryLiveClient = client;
+            else if (label === 'secondary') (global as any).__mongooseSecondaryLiveClient = client;
+          }
+        } catch { /* ignore */ }
         console.log(`[MongoDB] ${label} connection established`);
         return connection;
       })
@@ -738,6 +896,10 @@ export async function getMongoDb(
   try {
     await connectToDatabase(dbName);
     if ((mongoose.connection.readyState as number) === 1) {
+      // Prefer a handle built from the LIVE client so it can never be a stale
+      // view whose pool was replaced ("Client must be connected").
+      const live = getLiveMongoDb(dbName);
+      if (live) return live;
       const db = mongoose.connection.db || (mongoose.connection as any).getClient?.()?.db?.(dbName);
       if (db) return db;
     }
@@ -759,7 +921,7 @@ export async function getMongoDb(
       return connection.db ?? (connection.getClient ? connection.getClient().db(dbName) : null);
     } catch {}
   }
-  return mongoose.connection.db ?? null;
+  return getLiveMongoDb(dbName) ?? mongoose.connection.db ?? null;
 }
 
 export async function getSecondaryMongoDb(dbName: string = DB_NAME) {

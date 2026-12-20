@@ -276,6 +276,7 @@ import {
   saveUtilityStrip,
   getFeaturedConfig,
   saveFeaturedConfig,
+  DEFAULT_FEATURED,
   resolveFeaturedProducts,
   resolveDealProducts,
   searchAdminProducts,
@@ -600,25 +601,38 @@ function redactMongoUri(uri: string): string {
 const MONGODB_URI = readMongoUri();
 
 type MongooseCache = {
-  conn: typeof mongoose | null;
-  promise: Promise<typeof mongoose> | null;
+  conn?: any;
+  promise?: Promise<any> | null;
+  /** Master promise that never rejects: resolves true once the pool is ready. */
+  ready?: Promise<boolean> | null;
+  /** Set once the listener that adopts a replaced client has been attached. */
+  clientSyncAttached?: boolean;
+  /** Rapid-fail timestamp (kept on the shared cache across module reloads). */
+  failureAt?: number | null;
+  failureMessage?: string | null;
 };
 
 type SecondaryCache = {
-  conn: mongoose.Connection | null;
-  promise: Promise<mongoose.Connection> | null;
+  conn?: any;
+  promise?: Promise<any> | null;
 };
 
 declare global {
   // eslint-disable-next-line no-var
-  var __mongooseCache: MongooseCache | undefined;
-  var __mongooseSecondaryCache: SecondaryCache | undefined;
+  var __zidMongooseCache: MongooseCache | undefined;
+  var __zidMongooseSecondaryCache: SecondaryCache | undefined;
+  var __zidMongooseLiveClient: any;
 }
 
+// Distinct global names from lib/db.ts: both modules share one mongoose default
+// connection, and TypeScript merges `declare global` blocks, so reusing
+// `__mongooseCache` / `MongooseCache` here would collide across the two files.
 const cached: MongooseCache =
-  global.__mongooseCache ?? (global.__mongooseCache = { conn: null, promise: null });
+  global.__zidMongooseCache ?? (global.__zidMongooseCache = { conn: null, promise: null, ready: null });
+if (cached.ready === undefined) cached.ready = null;
+if (cached.failureAt === undefined) cached.failureAt = null;
 const secondaryCached: SecondaryCache =
-  global.__mongooseSecondaryCache ?? (global.__mongooseSecondaryCache = { conn: null, promise: null });
+  global.__zidMongooseSecondaryCache ?? (global.__zidMongooseSecondaryCache = { conn: null, promise: null });
 
 export function getMongoUri(role: 'primary' | 'secondary' = 'primary'): string {
   return readMongoUri(role);
@@ -831,8 +845,8 @@ const rejectedMongoUris = new Map<string, number>();
 const MONGO_AUTH_RETRY_MS = 5 * 60 * 1000;
 
 /** When the shared pool last failed, and why — see the rapid-fail window. */
-let cachedFailureAt: number | null = null;
-let cachedFailureMessage: string | null = null;
+let cachedFailureAt: number | null = cached.failureAt ?? null;
+let cachedFailureMessage: string | null = cached.failureMessage ?? null;
 
 function mongoUriIsRejected(uri: string): boolean {
   const at = rejectedMongoUris.get(uri);
@@ -864,6 +878,15 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     return cached.conn;
   }
 
+  // Another module (e.g. the Vercel entry point) already opened the global
+  // mongoose connection. Adopt it instead of opening a second redundant pool.
+  if (mongoose.connection.readyState === 1 && !cached.conn) {
+    cached.conn = mongoose;
+    attachLiveClientSync();
+    markSharedReady(true);
+    return cached.conn;
+  }
+
   /*
    * RAPID-FAIL WINDOW.
    *
@@ -878,9 +901,10 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     throw new Error(`[MongoDB] Unavailable (last failure ${Math.round((Date.now() - cachedFailureAt) / 1000)}s ago): ${cachedFailureMessage || 'connection failed'}`);
   }
 
-  if (mongoose.connection.readyState === 0 || mongoose.connection.readyState === 3) {
+  if (mongoose.connection.readyState === 0 || mongoose.connection.readyState === 2) {
     cached.promise = null;
     cached.conn = null;
+    markSharedReady(false);
   }
 
   if (!cached.promise) {
@@ -888,14 +912,21 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
       dbName,
       bufferCommands: false,
       maxPoolSize: 10,
-      serverSelectionTimeoutMS: 8000,
-      socketTimeoutMS: 45000,
-      connectTimeoutMS: 10000,
+      minPoolSize: 2,
+      serverSelectionTimeoutMS: 5000,
+      socketTimeoutMS: 15000,
+      connectTimeoutMS: 5000,
+      heartbeatFrequencyMS: 10000,
+      waitQueueTimeoutMS: 8000,
     };
 
-    cached.promise = connectMongoWithFailover(candidates, opts, dbName)
+    const promise = connectMongoWithFailover(candidates, opts, dbName)
       .then((m) => {
         cached.conn = m;
+        cachedFailureAt = null;
+        cachedFailureMessage = null;
+        attachLiveClientSync();
+        markSharedReady(true);
         return m;
       })
       .catch((err) => {
@@ -904,9 +935,12 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
         cached.conn = null;
         cachedFailureAt = Date.now();
         cachedFailureMessage = String(err?.message || err);
+        markSharedReady(false);
         console.error('[MongoDB] Connection failed:', err?.message || err);
         throw err;
       });
+    cached.promise = promise;
+    promise.catch(() => undefined);
   }
 
   try {
@@ -915,8 +949,98 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   } catch (err: any) {
     cached.promise = null;
     cached.conn = null;
+    markSharedReady(false);
     throw new Error(`[MongoDB] Unable to establish connection: ${err?.message || err}`);
   }
+}
+
+/** Settle the shared-pool readiness promise (true = open, false = failed). */
+function markSharedReady(ok: boolean): void {
+  cached.ready = Promise.resolve(ok);
+}
+
+/**
+ * Keep a global reference to the MongoClient that owns the shared pool so any
+ * cached `Db` handle can be rebuilt from the LIVE client after a reconnect.
+ */
+function attachLiveClientSync(): void {
+  if (cached.clientSyncAttached) return;
+  cached.clientSyncAttached = true;
+  try {
+    const conn: any = mongoose.connection;
+    const sync = () => {
+      try {
+        const client = typeof conn.getClient === 'function' ? conn.getClient() : null;
+        if (client) (global as any).__zidMongooseLiveClient = client;
+      } catch { /* ignore */ }
+    };
+    sync();
+    conn?.on?.('connected', sync);
+  } catch { /* ignore */ }
+}
+
+/** The MongoClient currently backing the shared pool, or null. */
+function getSharedLiveClient(): any {
+  try {
+    const conn: any = mongoose.connection;
+    const client = typeof conn.getClient === 'function' ? conn.getClient() : null;
+    if (client) {
+      (global as any).__zidMongooseLiveClient = client;
+      return client;
+    }
+  } catch { /* ignore */ }
+  // Fall back to the client recorded when the pool connected. On a freshly
+  // (re)loaded module the `connected` listener may not have fired yet, so the
+  // connection can expose no client while the recorded one is still live.
+  return (global as any).__zidMongooseLiveClient || null;
+}
+
+/**
+ * A native `Db` handle built from the LIVE shared client, so it can never be a
+ * stale view left behind by a replaced pool ("Client must be connected").
+ */
+function getSharedLiveDb(dbName: string = DB_NAME): any {
+  try {
+    const client = getSharedLiveClient();
+    if (client && typeof client.db === 'function') return client.db(dbName);
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * Await a mongoose connection's readiness (connecting → connected) before
+ * querying. A pool still in `connecting` state is awaited (bounded) instead of
+ * being queried immediately, which the driver rejects with
+ * "Client must be connected before running operations".
+ */
+async function awaitSharedConnectionReady(connection: any): Promise<boolean> {
+  if (!connection) return false;
+  try {
+    const state = (): number => Number(connection.readyState);
+    if (state() === 1) return true;
+    if (state() === 2) {
+      await Promise.race([
+        connection.asPromise ? connection.asPromise() : new Promise(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]);
+    }
+    return state() === 1;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run `fn` only once the shared pool has been awaited ready, so a native `Db`
+ * query is never issued on a connecting/reconnecting client (which the driver
+ * rejects with "Client must be connected before running operations").
+ */
+export async function awaitSharedMongoReady<T>(fn: () => Promise<T> | T): Promise<T> {
+  try {
+    const pending = cached.ready ?? (cached.promise ? cached.promise.then(() => true, () => false) : null);
+    if (pending) await pending;
+  } catch { /* readiness is best-effort here */ }
+  return fn();
 }
 
 /**
@@ -948,10 +1072,19 @@ async function connectMongoWithFailover(
     );
 
     try {
-      if (mongoose.connection.readyState !== 0) {
+      /*
+       * ONLY TEAR DOWN A GENUINELY CLOSED HANDLE.
+       *
+       * Disconnecting while readyState is 2 (connecting) or 3 (reconnecting)
+       * destroyed the shared pool the mongoose models are bound to and forced
+       * a brand-new pool to be opened on every attempt. KEEP IN SYNC with
+       * lib/db.ts (connectWithFailover).
+       */
+      if (mongoose.connection.readyState === 0) {
         await mongoose.disconnect().catch(() => undefined);
       }
       const connection = await mongoose.connect(uri, opts);
+      attachLiveClientSync();
       console.log(`[MongoDB] Connected successfully via ${label} URI`);
       return connection;
     } catch (err: any) {
@@ -964,6 +1097,13 @@ async function connectMongoWithFailover(
       if (/bad auth|authentication failed|auth failed|invalid credentials/i.test(message)) {
         rejectedMongoUris.set(uri, Date.now());
         throw new Error(`[MongoDB] Authentication failed for the ${label} URI. Check the username and password.`);
+      }
+      // A handshake failure on an already-connected pool is not fatal: keep using it.
+      const state = mongoose.connection.readyState as number;
+      if (state === 1 || state === 3) {
+        console.warn(`[MongoDB] ${label} URI handshake failed but the shared connection is still usable (readyState=${state}) — reusing it.`);
+        attachLiveClientSync();
+        return mongoose;
       }
       // Fall through to the next candidate.
     }
@@ -1062,29 +1202,37 @@ export async function getMongoDb(dbName: string = DB_NAME, role: 'primary' | 'se
   } catch {
     return null;
   }
-  if (mongoose.connection.readyState === 1) {
-    try {
-      if (typeof (mongoose.connection as any).getClient === 'function') {
-        const client = (mongoose.connection as any).getClient();
-        if (client) return client.db(dbName);
-      }
-    } catch {}
-    /*
-     * NEVER RETURN A HANDLE FOR THE WRONG DATABASE.
-     *
-     * `mongoose.connection.db` is whatever database the FIRST connection in
-     * this process opened. When only MONGODB_URI_2 is configured the connection
-     * is opened against that cluster and the fallback handed out `admin` for a
-     * request that asked for `zidbdsaas` — the route then found zero stores /
-     * products / orders and the dashboard rendered empty although the data
-     * existed. The requested name is now enforced.
-     */
-    try {
-      if ((mongoose.connection as any).name === dbName && mongoose.connection.db) {
-        return mongoose.connection.db;
-      }
-    } catch { /* ignore */ }
-  }
+  if (mongoose.connection.readyState !== 1) return null;
+  /*
+   * Prefer the handle from the LIVE client: a native `Db` cached from an
+   * earlier pool throws "Client must be connected before running operations"
+   * once the pool behind it is replaced (serverless freeze/thaw, reconnect).
+   */
+  try {
+    const liveClient = getSharedLiveClient();
+    if (liveClient) return liveClient.db(dbName);
+  } catch { /* ignore */ }
+  try {
+    if (typeof (mongoose.connection as any).getClient === 'function') {
+      const client = (mongoose.connection as any).getClient();
+      if (client) return client.db(dbName);
+    }
+  } catch {}
+  /*
+   * NEVER RETURN A HANDLE FOR THE WRONG DATABASE.
+   *
+   * `mongoose.connection.db` is whatever database the FIRST connection in
+   * this process opened. When only MONGODB_URI_2 is configured the connection
+   * is opened against that cluster and the fallback handed out `admin` for a
+   * request that asked for `zidbdsaas` — the route then found zero stores /
+   * products / orders and the dashboard rendered empty although the data
+   * existed. The requested name is now enforced.
+   */
+  try {
+    if ((mongoose.connection as any).name === dbName && mongoose.connection.db) {
+      return mongoose.connection.db;
+    }
+  } catch { /* ignore */ }
   return null;
 }
 
@@ -1834,6 +1982,14 @@ async function connectToMongoDB() {
   try {
     await connectToDatabase(ORDERS_DB_NAME);
     if ((mongoose.connection.readyState as number) === 1) return;
+    // A connection that is still connecting must be awaited, not queried.
+    if ((mongoose.connection.readyState as number) === 2) {
+      await Promise.race([
+        mongoose.connection.asPromise(),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ]).catch(() => undefined);
+      if ((mongoose.connection.readyState as number) === 1) return;
+    }
   } catch (err: any) {
     console.error('[Server] connectToMongoDB failed:', err?.message || err);
     throw err;
@@ -1942,6 +2098,72 @@ const SUPABASE_TIMEOUT_MS = 2000;
 const STORE_RESOLVE_BUDGET_MS = 900;
 
 /**
+ * Ceiling for opening the MongoDB tenant pools inside a data route.
+ *
+ * A cold invite can spend two `serverSelectionTimeoutMS` windows (one per URI
+ * candidate) before the pools resolve. Running that inside the route's own
+ * budget keeps the response well under Vercel's 30s function timeout: past
+ * this the route proceeds with whatever handles it has (or degrades fast)
+ * instead of blocking.
+ */
+const MONGO_POOL_BUDGET_MS = 6000;
+
+/**
+ * Ceiling for a MongoDB query issued by a read route. A slow cursor must never
+ * hold the response open until the platform kills it.
+ */
+const MONGO_QUERY_BUDGET_MS = 6000;
+
+/**
+ * Race a promise against a hard deadline; resolves with `fallback` on timeout
+ * (never rejects). The losing promise is left to settle harmlessly.
+ */
+function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallback);
+    }, Math.max(1, ms));
+    if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
+/** Pull `sort` + `limit` down to the driver so a collection never loads whole. */
+async function readMongoProductsLimited(
+  db: any,
+  filter: Record<string, any>,
+  limit: number,
+  sort?: Record<string, 1 | -1>,
+): Promise<any[]> {
+  if (!db) return [];
+  let cursor: any = db.collection('products').find(filter);
+  if (sort) cursor = cursor.sort(sort);
+  cursor = cursor.limit(Math.max(1, limit));
+  const rows = await withDeadline<{ rows: any[] }>(
+    Promise.resolve(cursor.toArray()).then((r) => ({ rows: Array.isArray(r) ? r : [] })),
+    MONGO_QUERY_BUDGET_MS,
+    { rows: [] },
+  );
+  return rows.rows;
+}
+
+/**
  * Ceiling for the courier-ledger ENRICHMENT on `/api/orders`.
  *
  * The ledger only adds courier status / tracking / label fields to orders that
@@ -1969,8 +2191,35 @@ async function supabaseFetch(url: string, key: string, extraHeaders: Record<stri
   }
 }
 
+/*
+ * READ-ONLY FILESYSTEM GUARD.
+ *
+ * Vercel's serverless runtime mounts the bundle at /var/task read-only (only
+ * /tmp is writable) and sets VERCEL=1. Every `fs.writeFile(STORE_FILE, …)`
+ * therefore failed with EROFS and — because it ran on EVERY /api/stores/update
+ * and every failed local read — emitted a steady stream of "writeStorePayload
+ * warning" noise that looked like a persistence bug. The JSON file is only a
+ * developer convenience mirror; MongoDB / Supabase hold the real data. When the
+ * filesystem is read-only the local mirror is skipped entirely.
+ */
+function isReadOnlyFs(): boolean {
+  if (Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME)) return true;
+  if (String(process.env.LOCAL_STORE_FS ?? '').toLowerCase() === 'off') return true;
+  if (String(process.env.LOCAL_STORE_DISABLE ?? '') === '1') return true;
+  return false;
+}
+
+// In-memory mirror so single-process (server) deployments keep the local payload
+// working when the on-disk file cannot be written.
+let memoryStorePayload: any = null;
+
 async function readStorePayload() {
   try {
+    if (isReadOnlyFs()) {
+      // On serverless / read-only FS the file is never written nor needed: the
+      // in-memory copy (if any) or the empty default payload is the answer.
+      return memoryStorePayload ?? defaultStorePayload;
+    }
     const raw = await fs.readFile(STORE_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
     return {
@@ -1978,20 +2227,34 @@ async function readStorePayload() {
       ...parsed,
     };
   } catch (error) {
-    try {
-      await fs.writeFile(STORE_FILE, JSON.stringify(defaultStorePayload, null, 2));
-    } catch { /* read-only FS on serverless — fall back to defaults */ }
-    return defaultStorePayload;
+    // Never try to CREATE the file on a read-only filesystem (Vercel /var/task):
+    // the write is guaranteed to fail with EROFS and only produces noise.
+    if (!isReadOnlyFs()) {
+      try {
+        await fs.writeFile(STORE_FILE, JSON.stringify(defaultStorePayload, null, 2));
+      } catch { /* read-only FS — fall back to defaults */ }
+    }
+    return memoryStorePayload ?? defaultStorePayload;
   }
 }
 
 async function writeStorePayload(payload: any) {
+  // Always keep the in-memory copy (cheap, per-process).
+  memoryStorePayload = payload;
+
+  // SKIP the disk write on serverless / read-only filesystems — this is the
+  // single biggest source of "EROFS: read-only file system, open '/var/task/
+  // local-store.json'" warnings, and the data already lives in MongoDB/Supabase.
+  if (isReadOnlyFs()) return;
+
   try {
     await fs.writeFile(STORE_FILE, JSON.stringify(payload, null, 2));
   } catch (err: any) {
-    // The serverless filesystem is read-only (only /tmp is writable). Persisting
-    // the payload file is a best-effort local convenience — a failure must NOT
-    // break the request, since data also lands in MongoDB / Supabase.
+    // Best-effort local convenience — a failure must NOT break the request.
+    const code = String(err?.code || '');
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM' || code === 'ENOENT') {
+      return; // read-only / missing path → the in-memory copy above is enough
+    }
     console.warn('[Server] writeStorePayload warning:', err?.message || err);
   }
 }
@@ -3161,13 +3424,17 @@ app.post('/api/admin/theme/publish', async (req, res) => {
         };
         if (storeSlug) sbPayload.store_slug = storeSlug;
         if (email) sbPayload.email = email;
-        // postgrestWrite: unknown columns (theme_updated_at on older schemas)
-        // are dropped and retried, and a unique/email collision falls back to
-        // a PATCH on the store's natural key instead of answering 400/409.
+        // Drop columns the live `stores` table does not have (updated_at,
+        // owner_name, is_locked, …) BEFORE writing so the mirror lands on the
+        // first attempt instead of 400ing the whole theme snapshot.
+        const themePayload = await stripUnknownStoreColumns(supabaseUrl, supabaseKey, sbPayload);
+        // postgrestWrite: unknown columns are dropped and retried, and a
+        // unique/email collision falls back to a PATCH on the store's natural
+        // key instead of answering 400/409.
         const sbResult = await postgrestWrite(supabaseUrl, supabaseKey, '/rest/v1/stores', {
           method: 'POST',
           headers: { Prefer: 'resolution=merge-duplicates' },
-          body: sbPayload,
+          body: themePayload,
           conflictPatchPath: storeSlug
             ? `/rest/v1/stores?store_slug=eq.${encodeURIComponent(storeSlug)}`
             : email
@@ -6791,13 +7058,20 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
      * a slow/hostile network, it could stall the whole request. The primary is
      * checked first and the secondary is used purely as a fallback.
      */
-    const primaryResults = await Promise.allSettled([
-      (async () => {
-        await connectToDatabase(dbName);
-        return mongoose.connection.readyState === 1 ? mongoose.connection : null;
-      })(),
-      connectToPrimaryDirectDatabase(dbName),
-    ]);
+    const primaryResults = await withDeadline(
+      Promise.allSettled([
+        (async () => {
+          await connectToDatabase(dbName);
+          return mongoose.connection.readyState === 1 ? mongoose.connection : null;
+        })(),
+        connectToPrimaryDirectDatabase(dbName),
+      ]),
+      MONGO_POOL_BUDGET_MS,
+      [
+        { status: 'rejected', reason: new Error('pool open budget exceeded') },
+        { status: 'rejected', reason: new Error('pool open budget exceeded') },
+      ] as any,
+    );
 
     /*
      * A `Db` HANDLE FROM EACH POOL'S OWN CLIENT — never `connection.db`.
@@ -6837,14 +7111,31 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
      * A handle is only usable at `readyState === 1`, so anything else is dropped
      * here and the route reconnects on demand.
      */
-    for (let i = dbs.length - 1; i >= 0; i -= 1) {
-      const db = dbs[i]?.db;
-      let ok = false;
+    const isClientConnected = async (db: any): Promise<boolean> => {
+      const c = db?.client;
+      if (!c) return false;
+      if (typeof c.topology?.isConnected === 'function') {
+        try { return Boolean(c.topology.isConnected()); } catch { return false; }
+      }
+      /*
+       * The connection can report readyState=1 while its client is still opening
+       * the first socket (lazy pool), in which case every query answers "Client
+       * must be connected before running operations". One cheap command proves
+       * the SAME handle can actually run a query right now.
+       */
       try {
-        const state = db?.client?.topology?.isConnected?.() ?? db?.client?.readyState;
-        ok = db?.client?.topology?.isConnected ? Boolean(state) : typeof db?.collection === 'function';
-      } catch { ok = false; }
-      if (!ok) {
+        await Promise.race([
+          db.command({ ping: 1 }),
+          new Promise((_r, reject) => setTimeout(() => reject(new Error('ping timeout')), 1500)),
+        ]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const connectivity = await Promise.all(dbs.map((entry) => isClientConnected(entry?.db)));
+    for (let i = dbs.length - 1; i >= 0; i -= 1) {
+      if (!connectivity[i]) {
         console.warn(`[Server] tenant db (${dbs[i]?.label}) is not connected yet — skipped.`);
         dbs.splice(i, 1);
       }
@@ -7426,8 +7717,9 @@ app.get('/api/products', async (req, res) => {
         const mongoUri = readMongoUri();
         let productDb: any = null;
         if (mongoUri || readMongoUri(SECONDARY_DB_ROLE)) {
-          productDb = await getMongoDb(DB_NAME, SECONDARY_DB_ROLE).catch(() => null);
-          if (!productDb) productDb = await getMongoDb(DB_NAME, 'primary').catch(() => null);
+          // Bounded: the secondary pool may not exist / be slow on a cold start.
+          productDb = await withDeadline(getMongoDb(DB_NAME, SECONDARY_DB_ROLE).catch(() => null), 3000, null);
+          if (!productDb) productDb = await withDeadline(getMongoDb(DB_NAME, 'primary').catch(() => null), 3000, null);
         }
         if (productDb) {
           const idQuery: any = {
@@ -7442,10 +7734,15 @@ app.get('/api/products', async (req, res) => {
               try { idQuery.$or.push({ _id: new mongoose.Types.ObjectId(idVal) }); } catch {}
             }
           }
-          const mongoProds = await (productDb.collection('products') as any)
-            .find(idQuery)
-            .toArray()
-            .catch(() => []);
+          const mongoProds = await withDeadline<{ rows: any[] }>(
+            Promise.resolve((productDb.collection('products') as any)
+              .find(idQuery)
+              .limit(Math.min(idList.length * 2, 200))
+              .toArray())
+              .then((r: any) => ({ rows: Array.isArray(r) ? r : [] })),
+            MONGO_QUERY_BUDGET_MS,
+            { rows: [] },
+          ).then((r) => r.rows);
           if (Array.isArray(mongoProds) && mongoProds.length > 0) {
             return res.status(200).json(mongoProds.map(normalizeMongoProduct));
           }
@@ -7569,19 +7866,20 @@ app.get('/api/products', async (req, res) => {
       if (!db) return false;
       try { await db.command({ ping: 1 }); return true; } catch { return false; }
     };
+    let pooled: any[] = [];
     if (mongoUri || readMongoUri(SECONDARY_DB_ROLE)) {
       try {
-        let pooled = await getAllTenantDbs();
+        pooled = await withDeadline(getAllTenantDbs(), MONGO_POOL_BUDGET_MS, [] as any[]);
         for (const candidate of pooled) {
           if ((candidate as any)?.__isEmpty === true) continue;
           if (await usable(candidate)) { productDb = candidate; break; }
         }
-        if (!productDb) {
+        if (!productDb && pooled.length > 0) {
           try {
             const cache: Map<string, Promise<any[]>> = (global as any).__tenantDbCache;
             cache?.delete?.(DB_NAME);
           } catch { /* ignore */ }
-          pooled = await getAllTenantDbs();
+          pooled = await withDeadline(getAllTenantDbs(), Math.min(3000, MONGO_POOL_BUDGET_MS), [] as any[]);
           for (const candidate of pooled) {
             if ((candidate as any)?.__isEmpty === true) continue;
             if (await usable(candidate)) { productDb = candidate; break; }
@@ -7593,7 +7891,7 @@ app.get('/api/products', async (req, res) => {
       }
       if (!productDb) {
         try {
-          const connection: any = await connectToPrimaryDirectDatabase(DB_NAME);
+          const connection: any = await withDeadline(connectToPrimaryDirectDatabase(DB_NAME), 3000, null);
           const client = typeof connection?.getClient === 'function' ? connection.getClient() : null;
           const live = client ? client.db(connection.name || DB_NAME) : null;
           if (await usable(live)) productDb = live;
@@ -7613,15 +7911,18 @@ app.get('/api/products', async (req, res) => {
       ...suppliedEmails,
     ].map((v) => String(v || '').trim()).filter(Boolean)));
 
-    const resolveBudgetMs = Math.max(STORE_RESOLVE_BUDGET_MS, 2500);
-    const resolvedList = await Promise.race([
+    // Bounded store-identity resolution: a slow/absent cluster must never block
+    // the products response — the raw query params already contain the slug.
+    const resolveBudgetMs = Math.min(Math.max(STORE_RESOLVE_BUDGET_MS, 1200), 2000);
+    const resolvedList = await withDeadline(
       Promise.all(
         refCandidates.map((candidate) =>
           resolveStoreRefsWithCache(candidate).catch(() => null),
         ),
       ),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), resolveBudgetMs)),
-    ]);
+      resolveBudgetMs,
+      null as any,
+    );
     if (Array.isArray(resolvedList)) {
       for (const r of resolvedList) {
         if (!r) continue;
@@ -7676,19 +7977,20 @@ app.get('/api/products', async (req, res) => {
 
     if (productDb && mongoOr.length > 0) {
       const catalogDbs: any[] = [];
-      try {
-        for (const tenantDb of await getAllTenantDbs()) {
-          if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
-          if (tenantDb && !catalogDbs.includes(tenantDb)) catalogDbs.push(tenantDb);
-        }
-      } catch { /* fall back to the single pool resolved above */ }
-      const liveCatalogDbs: any[] = [];
-      for (const candidate of catalogDbs) {
-        if (await usable(candidate)) liveCatalogDbs.push(candidate);
+      // REUSE the pooled handles already opened above — never re-await
+      // `getAllTenantDbs()` here (it was a second blocking cold-start wait).
+      for (const tenantDb of pooled) {
+        if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
+        if (tenantDb && !catalogDbs.includes(tenantDb)) catalogDbs.push(tenantDb);
       }
-      catalogDbs.length = 0;
-      catalogDbs.push(...liveCatalogDbs);
       if (catalogDbs.length === 0 || !catalogDbs.includes(productDb)) catalogDbs.push(productDb);
+
+      // Bound the number of products returned per store request so a huge
+      // catalogue cannot make the response serialisation blow past 30s.
+      const limitRaw = Number(req.query.limit);
+      const productLimit = Number.isFinite(limitRaw) && limitRaw > 0
+        ? Math.min(Math.floor(limitRaw), 500)
+        : 500;
 
       try {
         const mongoProds: any[] = [];
@@ -7697,7 +7999,14 @@ app.get('/api/products', async (req, res) => {
         for (const catalogDb of catalogDbs) {
           let rows: any[] = [];
           try {
-            rows = await (catalogDb.collection('products') as any).find({ $or: mongoOr }).toArray();
+            let cursor: any = (catalogDb.collection('products') as any).find({ $or: mongoOr });
+            if (seenProductIds.size > 0) cursor = cursor.skip(seenProductIds.size);
+            cursor = cursor.limit(productLimit);
+            rows = await withDeadline<{ rows: any[] }>(
+              Promise.resolve(cursor.toArray()).then((r) => ({ rows: Array.isArray(r) ? r : [] })),
+              MONGO_QUERY_BUDGET_MS,
+              { rows: [] },
+            ).then((r) => r.rows);
             anyClusterSucceeded = true;
           } catch (dbReadErr: any) {
             console.warn('[Server] GET /api/products cluster read warning:', dbReadErr?.message || dbReadErr);
@@ -7708,7 +8017,9 @@ app.get('/api/products', async (req, res) => {
             if (key && seenProductIds.has(key)) continue;
             if (key) seenProductIds.add(key);
             mongoProds.push(row);
+            if (mongoProds.length >= productLimit) break;
           }
+          if (mongoProds.length >= productLimit) break;
         }
         if (!anyClusterSucceeded) mongoFailed = true;
         if (mongoProds.length > 0) {
@@ -7724,11 +8035,14 @@ app.get('/api/products', async (req, res) => {
     // rows, read the primary catalog before falling back to Supabase/file mirror.
     if (prods.length === 0 && productDb && productDb !== mongoose.connection.db && mongoOr.length > 0) {
       try {
-        const primaryDb = await getMongoDb(DB_NAME, 'primary');
+        const primaryDb = await withDeadline(getMongoDb(DB_NAME, 'primary'), 3000, null);
         if (primaryDb) {
-          const mongoProds = await (primaryDb.collection('products') as any)
-            .find({ $or: mongoOr })
-            .toArray();
+          const mongoProds = await withDeadline<{ rows: any[] }>(
+            Promise.resolve((primaryDb.collection('products') as any).find({ $or: mongoOr }).limit(500).toArray())
+              .then((r: any) => ({ rows: Array.isArray(r) ? r : [] })),
+            MONGO_QUERY_BUDGET_MS,
+            { rows: [] },
+          ).then((r) => r.rows);
           if (Array.isArray(mongoProds) && mongoProds.length > 0) {
             prods = mongoProds.map(normalizeMongoProduct);
           }
@@ -7743,12 +8057,16 @@ app.get('/api/products', async (req, res) => {
     let supabaseFailed = false;
     const includeSupabase = String(req.query.include_supabase ?? '') === '1';
     if (prods.length === 0 || includeSupabase) {
-      const sbResult = await querySupabaseProductsForStore({
-        slugs: resolvedRefs.size > 0 ? resolvedRefs : [storeSlug],
-        codes: resolvedStoreCodes,
-        ids: resolvedStoreIds,
-        emails: resolvedEmails,
-      });
+      const sbResult = await withDeadline(
+        querySupabaseProductsForStore({
+          slugs: resolvedRefs.size > 0 ? resolvedRefs : [storeSlug],
+          codes: resolvedStoreCodes,
+          ids: resolvedStoreIds,
+          emails: resolvedEmails,
+        }),
+        3500,
+        { rows: [], failed: false },
+      );
       supabaseFailed = sbResult.failed;
       if (sbResult.rows.length > 0) {
         const seenIds = new Set(prods.map((p) => String(p?.id ?? p?._id ?? '')).filter(Boolean));
@@ -10181,16 +10499,24 @@ app.post('/api/stores/update', async (req, res) => {
        const cleanSbPayload = sbSanitized.value as Record<string, any>;
 
        if (Object.keys(cleanSbPayload).length > 0) {
-         // Stamp the SAME updated_at the Mongo update carries so both mirrors
-         // agree; postgrestWrite guarantees valid JSON + a castable ISO value
-         // and drops/retries any field the deployed table does not have
-         // (e.g. `password` on schemas without that column) instead of
-         // rejecting the entire profile save with a 400. On a unique-identity
-         // collision it PATCHes the existing row instead of failing.
-         if (cleanSbPayload.updated_at === undefined) {
-           cleanSbPayload.updated_at = new Date().toISOString();
+         /*
+          * STRIP UNKNOWN COLUMNS BEFORE WRITING.
+          *
+          * `updated_at`, `owner_name`, `is_locked` (and anything else the live
+          * `stores` table lacks) are dropped HERE instead of sending them and
+          * waiting for a PGRST204/42703 400 to bounce the whole request.
+          */
+         const filteredSbPayload = await stripUnknownStoreColumns(supabaseUrl, supabaseKey, cleanSbPayload);
+         for (const key of Object.keys(cleanSbPayload)) {
+           delete cleanSbPayload[key];
          }
+         Object.assign(cleanSbPayload, filteredSbPayload);
+       }
 
+       if (Object.keys(cleanSbPayload).length > 0) {
+         const sbUpdateBody: Record<string, any> = { ...cleanSbPayload };
+         delete sbUpdateBody.updated_at;
+         delete sbUpdateBody.id;
          /*
           * `id` MUST NOT BE SENT ON AN UPDATE (22P02 fix).
           *
@@ -10206,7 +10532,6 @@ app.post('/api/stores/update', async (req, res) => {
           * PATCH-or-INSERT helper below, which omits the bigint id and lets
           * Postgres assign it.
           */
-         delete cleanSbPayload.id;
 
          /*
           * A `bigint`/`integer` id is only assignable when it is numeric. If
@@ -10238,7 +10563,7 @@ app.post('/api/stores/update', async (req, res) => {
            ? await postgrestWrite(supabaseUrl, supabaseKey, updateBy, {
                method: 'PATCH',
                headers: { Prefer: 'return=representation' },
-               body: { ...cleanSbPayload, updated_at: new Date().toISOString() },
+               body: sbUpdateBody,
              })
            : null;
 
@@ -10256,6 +10581,9 @@ app.post('/api/stores/update', async (req, res) => {
            // A 405/404 means "no such filter column"; 204 means the filter
            // matched no row. Either way the row must be created.
            const insertBody: Record<string, any> = { ...cleanSbPayload };
+           delete insertBody.updated_at;
+           delete insertBody.owner_name;
+           delete insertBody.is_locked;
            delete insertBody.id;
            if (storeSlug && insertBody.store_slug === undefined) insertBody.store_slug = storeSlug;
            if (email && insertBody.email === undefined) insertBody.email = email;
@@ -27084,32 +27412,39 @@ app.get('/api/marketplace/products', async (req, res) => {
     };
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
-    const result = await searchMarketplaceProducts({
-      q: str(req.query.q ?? req.query.search ?? req.query.query),
-      category: str(req.query.category ?? req.query.category_id),
-      subCategory: str(req.query.sub_category ?? req.query.subCategory ?? req.query.sub_category_id),
-      excludeIds: typeof req.query.exclude_ids === 'string'
-        ? req.query.exclude_ids.split(',').map((v) => v.trim()).filter(Boolean)
-        : undefined,
-      minPrice: num(req.query.min_price ?? req.query.minPrice),
-      maxPrice: num(req.query.max_price ?? req.query.maxPrice),
-      vendor: str(req.query.vendor ?? req.query.vendor_id ?? req.query.store_slug),
-      vendorName: str(req.query.vendor_name ?? req.query.vendorName),
-      excludeVendor: str(req.query.exclude_vendor ?? req.query.excludeVendor),
-      sort: (str(req.query.sort) as any) || 'newest',
-      page: num(req.query.page),
-      limit: num(req.query.limit),
-      // Offline safety net: when MongoDB is unreachable the marketplace serves
-      // the same on-disk catalogue the storefronts use, instead of going blank.
-      loadLocal: async () => {
-        const payload = await readStorePayload();
-        const stores = Object.values(payload?.stores || {}).map((s: any) => ({
-          ...s,
-          store_slug: s?.store_slug || s?.storeSlug,
-        }));
-        return { stores, products: Array.isArray(payload?.products) ? payload.products : [] };
-      },
-    });
+    const result = await withDeadline(
+      searchMarketplaceProducts({
+        q: str(req.query.q ?? req.query.search ?? req.query.query),
+        category: str(req.query.category ?? req.query.category_id),
+        subCategory: str(req.query.sub_category ?? req.query.subCategory ?? req.query.sub_category_id),
+        excludeIds: typeof req.query.exclude_ids === 'string'
+          ? req.query.exclude_ids.split(',').map((v) => v.trim()).filter(Boolean)
+          : undefined,
+        minPrice: num(req.query.min_price ?? req.query.minPrice),
+        maxPrice: num(req.query.max_price ?? req.query.maxPrice),
+        vendor: str(req.query.vendor ?? req.query.vendor_id ?? req.query.store_slug),
+        vendorName: str(req.query.vendor_name ?? req.query.vendorName),
+        excludeVendor: str(req.query.exclude_vendor ?? req.query.excludeVendor),
+        sort: (str(req.query.sort) as any) || 'newest',
+        page: num(req.query.page),
+        limit: num(req.query.limit),
+        // Offline safety net: when MongoDB is unreachable the marketplace serves
+        // the same on-disk catalogue the storefronts use, instead of going blank.
+        loadLocal: async () => {
+          const payload = await readStorePayload();
+          const stores = Object.values(payload?.stores || {}).map((s: any) => ({
+            ...s,
+            store_slug: s?.store_slug || s?.storeSlug,
+          }));
+          return { stores, products: Array.isArray(payload?.products) ? payload.products : [] };
+        },
+      }),
+      8000,
+      {
+        ok: true, products: [], total: 0, page: 1, limit: 24, pages: 0,
+        vendors: [], categories: [], price_range: null,
+      } as any,
+    );
 
     return res.status(200).json({ ok: result.ok, ...result });
   } catch (err: any) {
@@ -27649,19 +27984,27 @@ app.get('/api/marketplace/storefront', async (_req, res) => {
 app.get('/api/marketplace/featured', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
-    const featured = await getFeaturedConfig();
+    // Bounded: a cold/unreachable database must never let this public endpoint
+    // sit until Vercel's 30s ceiling kills it.
+    const featured = await withDeadline(getFeaturedConfig(), 3000, { ...DEFAULT_FEATURED });
     const limit = Math.min(48, Math.max(1, Number(req.query.limit) || featured.featuredLimit));
-    const [products, deals] = await Promise.all([
-      resolveFeaturedProducts(featured.productIds, featured.vendorRefs, limit),
-      featured.dealsEnabled ? resolveDealProducts(featured.dealsLimit) : Promise.resolve([]),
-    ]);
+    const dealsLimit = Math.min(48, Math.max(1, Number(featured.dealsLimit) || 12));
+    const [products, deals] = await withDeadline(
+      Promise.all([
+        resolveFeaturedProducts(featured.productIds, featured.vendorRefs, limit),
+        featured.dealsEnabled ? resolveDealProducts(dealsLimit) : Promise.resolve([]),
+      ]),
+      6500,
+      [[], []] as [any[], any[]],
+    );
+    res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=120');
     return res.status(200).json({
       ok: true,
       config: featured,
       products,
       deals,
-      productIds: products.map((p: any) => String(p.id ?? p._id ?? '')),
-      dealIds: deals.map((p: any) => String(p.id ?? p._id ?? '')),
+      productIds: products.map((p: any) => String(p?.id ?? p?._id ?? '')),
+      dealIds: deals.map((p: any) => String(p?.id ?? p?._id ?? '')),
     });
   } catch (err: any) {
     console.error('[Server] GET /api/marketplace/featured error:', err);
@@ -30166,6 +30509,69 @@ function coerceStoreSupabasePayload(payload: Record<string, any>): Record<string
       if (coerced === undefined) delete out[key];
       else out[key] = coerced;
     }
+  }
+  return out;
+}
+
+/* ─────────── Supabase `stores` real-column filter ─────────── */
+
+/**
+ * Columns the deployed `stores` table ALMOST NEVER has.
+ *
+ * Sending one of these makes PostgREST reject the WHOLE request
+ * (PGRST204 / 42703 "Could not find the 'updated_at' column"), so the mirror
+ * 400s even though every real column is fine. They are dropped up-front.
+ */
+const STORES_NEVER_COLUMNS = new Set(['updated_at', 'owner_name', 'is_locked']);
+
+/**
+ * Learn the `stores` table's real columns ONCE per process window by reading a
+ * single existing row (`select=*&limit=1` → the 200 response's keys ARE the
+ * columns, no error). Cached 5 min; `null` means "could not be determined".
+ */
+const supabaseStoresColumns: { columns: string[] | null; expiresAt: number } = { columns: null, expiresAt: 0 };
+const STORES_COLUMNS_TTL_MS = 5 * 60 * 1000;
+
+async function getSupabaseStoresColumns(supabaseUrl: string, supabaseKey: string): Promise<string[] | null> {
+  const now = Date.now();
+  if (supabaseStoresColumns.expiresAt > now) return supabaseStoresColumns.columns;
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/stores?select=*&limit=1`, {
+      headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}`, Accept: 'application/json', Prefer: 'count=none' },
+      signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined,
+    });
+    const cols = res.ok ? await res.json().catch(() => null) : null;
+    const row = Array.isArray(cols) ? cols[0] : cols;
+    const columns = row && typeof row === 'object' && !Array.isArray(row) ? Object.keys(row) : null;
+    supabaseStoresColumns.columns = columns && columns.length > 0 ? columns : null;
+    supabaseStoresColumns.expiresAt = now + STORES_COLUMNS_TTL_MS;
+    return supabaseStoresColumns.columns;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Drop columns the `stores` table does not have before a write.
+ *
+ * Owner-derived columns (`owner_name`, `is_locked`), `updated_at`, and any
+ * column discovered to be unknown are removed so the PATCH/INSERT lands on
+ * the first attempt instead of 400ing. When the real schema is known only
+ * those columns are kept; otherwise we at least drop the always-missing set.
+ */
+async function stripUnknownStoreColumns(
+  supabaseUrl: string,
+  supabaseKey: string,
+  payload: Record<string, any>,
+): Promise<Record<string, any>> {
+  const known = await getSupabaseStoresColumns(supabaseUrl, supabaseKey);
+  const out: Record<string, any> = {};
+  const knownSet = known ? new Set(known.map((c) => c.toLowerCase())) : null;
+  for (const [key, value] of Object.entries(payload)) {
+    const lower = key.toLowerCase();
+    if (STORES_NEVER_COLUMNS.has(lower)) continue;
+    if (knownSet && !knownSet.has(lower)) continue;
+    out[key] = value;
   }
   return out;
 }

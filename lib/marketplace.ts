@@ -233,6 +233,39 @@ export interface MarketplaceResult {
   error?: string;
 }
 
+/** Hard ceiling for getting a DB handle inside a marketplace search. */
+const MARKETPLACE_DB_TIMEOUT_MS = 4000;
+/** Ceiling for any single marketplace query (stores / products / facets). */
+const MARKETPLACE_QUERY_TIMEOUT_MS = 6000;
+/** Cap on product rows pulled for facets in one search request. */
+const MARKETPLACE_PRODUCT_SCAN_LIMIT = 600;
+
+function withMarketplaceDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallback);
+    }, Math.max(1, ms));
+    if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
 /**
  * LIST PUBLIC PRODUCTS ACROSS ALL ACTIVE MERCHANTS.
  *
@@ -251,7 +284,7 @@ export async function searchMarketplaceProducts(query: MarketplaceQuery = {}): P
 
   let db: any = null;
   try {
-    db = await getMongoDb(DB_NAME);
+    db = await withMarketplaceDeadline(getMongoDb(DB_NAME), MARKETPLACE_DB_TIMEOUT_MS, null);
   } catch (err: any) {
     console.warn('[Marketplace] database unavailable:', err?.message || err);
   }
@@ -281,7 +314,28 @@ export async function searchMarketplaceProducts(query: MarketplaceQuery = {}): P
 
   try {
     // ── 1. Which stores may sell on the marketplace? ────────────────────────
-    const storeDocs: any[] = await db.collection('stores').find({}).limit(5000).toArray().catch(() => []);
+    // Only the store fields the annotator uses — never the whole store document
+    // (theme snapshots, payment configs, photos) which can be tens of KB each.
+    const storeDocs: any[] = await withMarketplaceDeadline(
+      db.collection('stores')
+        .find({}, {
+          projection: {
+            id: 1, store_id: 1, merchant_id: 1, store_slug: 1, storeSlug: 1,
+            store_code: 1, storeCode: 1, store_name: 1, storeName: 1,
+            is_active: 1, isActive: 1, is_locked: 1, isLocked: 1,
+            is_suspended: 1, suspended: 1, status: 1, store_status: 1,
+            shop_name: 1, display_name: 1, name: 1, shopName: 1,
+            inside_dhaka_fee: 1, insideDhakaFee: 1,
+            sub_dhaka_fee: 1, subDhakaFee: 1,
+            outside_dhaka_fee: 1, outsideDhakaFee: 1,
+          },
+        })
+        .limit(2000)
+        .toArray()
+        .catch(() => []),
+      MARKETPLACE_QUERY_TIMEOUT_MS,
+      [] as any[],
+    );
     const activeStores = storeDocs.filter(isActiveStore);
     const storeByKey = new Map<string, any>();
     for (const s of activeStores) {
@@ -400,12 +454,39 @@ export async function searchMarketplaceProducts(query: MarketplaceQuery = {}): P
     const coll = db.collection('products');
     // Aggregation so `total` and the vendor/category facets all come from the
     // filtered set on the server rather than from unbounded client work.
-    const rows: any[] = await coll
-      .find(filter)
-      .sort(sortSpec as any)
-      .limit(3000)
-      .toArray()
-      .catch(() => []);
+    // Projection keeps only the fields the card + facets need; the query is
+    // bounded by a hard deadline so a slow cursor degrades to an empty page
+    // instead of holding the response until Vercel's 30s timeout.
+    const productProjection: Record<string, 1> = {
+      _id: 1, id: 1, title: 1, name: 1, sku: 1, brand: 1,
+      description: 1, description_en: 1, descriptionEn: 1,
+      price: 1, priceBDT: 1, price_bdt: 1,
+      compareAtPrice: 1, compareAtPriceBDT: 1, compare_at_price: 1, compare_at_price_bdt: 1,
+      discount_percent: 1, discountPercent: 1,
+      image: 1, image_url: 1, imageUrl: 1, images: 1, thumbnail: 1, thumbnails: 1,
+      category: 1, category_id: 1, categoryId: 1, category_name: 1,
+      sub_category: 1, subCategory: 1, subcategory: 1, sub_category_id: 1, subCategoryId: 1,
+      tags: 1, variants: 1, attributes: 1,
+      store_id: 1, storeId: 1, merchant_id: 1, merchantId: 1,
+      store_slug: 1, storeSlug: 1, store_code: 1, storeCode: 1,
+      store_name: 1, storeName: 1, vendor_name: 1, vendorName: 1,
+      stock: 1, stock_quantity: 1, rating: 1, average_rating: 1, avg_rating: 1,
+      review_count: 1, reviewCount: 1, reviews_count: 1,
+      salesCount: 1, sales_count: 1,
+      is_published: 1, isPublished: 1, status: 1,
+      created_at: 1, createdAt: 1,
+    };
+    const rows: any[] = await withMarketplaceDeadline(
+      coll
+        .find(filter)
+        .project(productProjection)
+        .sort(sortSpec as any)
+        .limit(MARKETPLACE_PRODUCT_SCAN_LIMIT)
+        .toArray()
+        .catch(() => []),
+      MARKETPLACE_QUERY_TIMEOUT_MS,
+      [] as any[],
+    );
 
     // ── 3. Annotate with vendor identity, drop non-public / inactive. ──────
     return await buildMarketplaceResult(rows, storeDocs, query, page, limit, 'mongo');

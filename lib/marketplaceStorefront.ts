@@ -46,6 +46,40 @@ import { getPublicTaxonomyTree } from './categoryTaxonomy.js';
 
 export const MARKETPLACE_CONFIG_COLLECTION = 'marketplace_config';
 
+/**
+ * Hard ceiling for obtaining the MongoDB handle inside a storefront read.
+ *
+ * `/api/marketplace/featured` is public and hit on every marketplace page view.
+ * On a cold serverless container `getMongoDb()` can wait two 5s
+ * serverSelection windows before giving up — enough on its own to approach
+ * Vercel's 30s timeout once featured + deals + config are chained. The race
+ * below bounds that wait to a few seconds so the endpoint always answers.
+ */
+const SAFE_DB_TIMEOUT_MS = 4000;
+
+/** Ceiling for any single MongoDB query issued by the storefront resolver. */
+const SAFE_QUERY_TIMEOUT_MS = 5000;
+
+/**
+ * Lightweight projection: the storefront only renders card fields, never the
+ * full product document (variant matrices, long descriptions, video blocks).
+ */
+const PRODUCT_CARD_PROJECTION = {
+  _id: 1, id: 1, product_id: 1, productId: 1,
+  title: 1, name: 1, description: 1, brand: 1, sku: 1,
+  price: 1, priceBDT: 1, price_bdt: 1,
+  compareAtPrice: 1, compareAtPriceBDT: 1, compare_at_price: 1, compare_at_price_bdt: 1,
+  discount_percent: 1, discountPercent: 1,
+  image: 1, image_url: 1, imageUrl: 1, images: 1, thumbnail: 1, thumbnails: 1,
+  category: 1, category_id: 1, categoryId: 1, sub_category: 1, subCategory: 1,
+  store_slug: 1, storeSlug: 1, store_id: 1, storeId: 1, store_code: 1, storeCode: 1,
+  store_name: 1, storeName: 1, merchant_id: 1, merchantId: 1, vendor_id: 1, vendorId: 1,
+  stock: 1, stock_quantity: 1, rating: 1, average_rating: 1, review_count: 1,
+  salesCount: 1, sales_count: 1,
+  is_published: 1, isPublished: 1, status: 1,
+  created_at: 1, createdAt: 1,
+};
+
 export const CONFIG_KEY_BANNERS = 'banners';
 export const CONFIG_KEY_CATEGORIES = 'categories';
 export const CONFIG_KEY_STRIP = 'strip';
@@ -246,11 +280,47 @@ function makeId(prefix: string): string {
 
 async function safeDb() {
   try {
-    return await getMongoDb(DB_NAME);
+    let timer: NodeJS.Timeout | undefined;
+    const db = await Promise.race([
+      getMongoDb(DB_NAME),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), SAFE_DB_TIMEOUT_MS);
+        if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    return db;
   } catch (err: any) {
     console.warn('[MarketplaceStorefront] database unavailable:', err?.message || err);
     return null;
   }
+}
+
+/** Race a query promise against a hard deadline → `fallback` on timeout/error. */
+function withQueryDeadline<T>(promise: Promise<T>, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallback);
+    }, SAFE_QUERY_TIMEOUT_MS);
+    if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
 }
 
 async function readConfigDoc(configKey: string): Promise<Record<string, any> | null> {
@@ -706,10 +776,17 @@ export async function resolveFeaturedProducts(
       .filter((id) => mongoose.Types.ObjectId.isValid(id))
       .map((id) => new mongoose.Types.ObjectId(id));
     const pinned: any[] = pinnedIds.length
-      ? await (coll as any).find({
-        ...publicFilter,
-        $or: [{ id: { $in: pinnedIds } }, { _id: { $in: objectIds } }],
-      }).limit(80).toArray().catch(() => [])
+      ? await withQueryDeadline(
+          (coll as any).find({
+            ...publicFilter,
+            $or: [{ id: { $in: pinnedIds } }, { _id: { $in: objectIds } }],
+          })
+            .project(PRODUCT_CARD_PROJECTION)
+            .limit(80)
+            .toArray()
+            .catch(() => []),
+          [],
+        )
       : [];
 
     // Re-apply the operator's ordering; anything not found is simply skipped.
@@ -737,22 +814,30 @@ export async function resolveFeaturedProducts(
     };
 
     if (vendorOr.length) {
-      const fromVendors = await coll
-        .find({ ...publicFilter, $or: vendorOr })
-        .sort({ created_at: -1 })
-        .limit(limit * 3)
-        .toArray()
-        .catch(() => []);
+      const fromVendors = await withQueryDeadline(
+        coll
+          .find({ ...publicFilter, $or: vendorOr })
+          .project(PRODUCT_CARD_PROJECTION)
+          .sort({ created_at: -1 })
+          .limit(Math.min(limit * 2, 60))
+          .toArray()
+          .catch(() => []),
+        [],
+      );
       pushUnique(fromVendors);
     }
 
     if (ordered.length < limit) {
-      const fill = await coll
-        .find(publicFilter)
-        .sort({ salesCount: -1, created_at: -1 })
-        .limit(limit * 2)
-        .toArray()
-        .catch(() => []);
+      const fill = await withQueryDeadline(
+        coll
+          .find(publicFilter)
+          .project(PRODUCT_CARD_PROJECTION)
+          .sort({ salesCount: -1, created_at: -1 })
+          .limit(Math.min(limit * 2, 60))
+          .toArray()
+          .catch(() => []),
+        [],
+      );
       pushUnique(fill);
     }
 
@@ -768,18 +853,22 @@ export async function resolveDealProducts(limit = 12): Promise<any[]> {
   const db = await safeDb();
   if (!db) return [];
   try {
-    const rows = await db.collection('products')
-      .find({
-        is_published: { $ne: false },
-        status: { $nin: ['archived', 'hidden', 'draft'] },
-      })
-      // Compare-at above price is what makes a product a "deal"; Mongo cannot
-      // diff two fields in a plain find sort, so rank by the stored percent
-      // first and fall back to recency.
-      .sort({ discount_percent: -1, created_at: -1 })
-      .limit(Math.max(limit * 6, 60))
-      .toArray()
-      .catch(() => []);
+    const rows = await withQueryDeadline(
+      db.collection('products')
+        .find({
+          is_published: { $ne: false },
+          status: { $nin: ['archived', 'hidden', 'draft'] },
+        })
+        // Compare-at above price is what makes a product a "deal"; Mongo cannot
+        // diff two fields in a plain find sort, so rank by the stored percent
+        // first and fall back to recency.
+        .project(PRODUCT_CARD_PROJECTION)
+        .sort({ discount_percent: -1, created_at: -1 })
+        .limit(Math.min(Math.max(limit * 4, 40), 120))
+        .toArray()
+        .catch(() => []),
+      [],
+    );
 
     return rows.filter((row: any) => {
       const price = toNum(row.priceBDT ?? row.price ?? row.price_bdt, 0);

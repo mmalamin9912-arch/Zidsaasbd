@@ -68,6 +68,37 @@ function disableSupabaseOnboardingMirror(reason: string | number): void {
 }
 
 /**
+ * Probe ONCE whether the live `stores` table carries the onboarding columns.
+ *
+ * `onboarding` is a JSONB column that only exists on a migrated table. Checking
+ * a single row (`select=onboarding,onboarding_progress&limit=1`) answers 200
+ * when the columns exist and 400/42703 when they do not — so the mirror is
+ * disabled up-front with ONE log line instead of a 400 PATCH on every dashboard
+ * load. Cached for the process (a schema change requires a redeploy anyway).
+ */
+let onboardingColumnsChecked = false;
+
+async function storesHasOnboardingColumns(supabaseUrl: string, supabaseKey: string): Promise<boolean> {
+  if (onboardingColumnsChecked) return isSupabaseOnboardingMirrorEnabled();
+  onboardingColumnsChecked = true;
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/stores?select=onboarding,onboarding_progress&limit=1`, {
+      headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}`, Accept: 'application/json', Prefer: 'count=none' },
+      signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined,
+    });
+    if (!res.ok) {
+      disableSupabaseOnboardingMirror(res.status);
+      return false;
+    }
+    return true;
+  } catch {
+    // Transient network failure: leave the mirror enabled for a later attempt.
+    onboardingColumnsChecked = false;
+    return true;
+  }
+}
+
+/**
  * Resolve once whether the mirror should be attempted. Exposed as a function so
  * the call site reads naturally and the decision stays in one place.
  */
@@ -557,7 +588,7 @@ export async function stampOnboardingStatus(
   if (supabaseMirrorEnabled) {
     try {
       const { supabaseUrl, supabaseKey, isConfigured } = getSupabaseServerConfig();
-      if (isConfigured) {
+      if (isConfigured && await storesHasOnboardingColumns(supabaseUrl, supabaseKey)) {
         const res = await fetch(`${supabaseUrl}/rest/v1/stores?store_slug=eq.${encodeURIComponent(clean)}`, {
           method: 'PATCH',
           headers: {
@@ -566,19 +597,21 @@ export async function stampOnboardingStatus(
             'Content-Type': 'application/json',
             Prefer: 'return=minimal',
           },
+          // Only the onboarding columns — `updated_at` is often absent on the
+          // same drifted schema and would 400 the whole PATCH.
           body: JSON.stringify({
             onboarding,
             onboarding_progress: status.progress,
-            updated_at: now,
           }),
           signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
         });
         if (res.ok) {
           sources.push('supabase');
         } else {
+          const detail = await res.text().catch(() => '');
           // 400/404 means the column or table is absent — disable the mirror so
           // this warning is emitted ONCE per process rather than per request.
-          if (res.status === 400 || res.status === 404) {
+          if (res.status === 400 || res.status === 404 || /PGRST204|42703|column .* does not exist/i.test(detail)) {
             disableSupabaseOnboardingMirror(res.status);
           } else {
             console.warn('[onboarding] Supabase status stamp warning:', res.status);
