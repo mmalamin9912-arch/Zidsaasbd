@@ -220,6 +220,18 @@ const DNS_OVER_HTTPS = [
 ];
 
 const resolvedUriCache = new Map<string, string>();
+/**
+ * In-flight URI-resolution promises, keyed by the raw URI.
+ *
+ * Two concurrent `connectToDatabase()` callers each ran the SRV lookup before
+ * either filled `resolvedUriCache`. The DoH/nslookup answer is not order-stable,
+ * so each got a DIFFERENT seed ordering — a different connection string — and
+ * the second `mongoose.connect()` died with `Can't call openUri() on an active
+ * connection with different connection strings`, forcing a reset/reconnect loop.
+ * Sharing the in-flight promise guarantees every concurrent caller receives the
+ * IDENTICAL resolved URI.
+ */
+const resolvedUriInFlight = new Map<string, Promise<string>>();
 
 function srvHostOf(uri: string): string {
   const match = /^mongodb\+srv:\/\/[^@]*@([^/?]+)/i.exec(uri);
@@ -325,7 +337,21 @@ async function resolveMongoUriForDriver(uri: string): Promise<string> {
   if (!/^mongodb\+srv:\/\//i.test(uri)) return uri;
   const cached = resolvedUriCache.get(uri);
   if (cached) return cached;
+  const pending = resolvedUriInFlight.get(uri);
+  if (pending) return pending;
+  const resolution = resolveMongoUriForDriverUncached(uri)
+    .then((resolved) => {
+      resolvedUriCache.set(uri, resolved);
+      return resolved;
+    })
+    .finally(() => {
+      resolvedUriInFlight.delete(uri);
+    });
+  resolvedUriInFlight.set(uri, resolution);
+  return resolution;
+}
 
+async function resolveMongoUriForDriverUncached(uri: string): Promise<string> {
   const host = srvHostOf(uri);
   if (!host) return uri;
 
@@ -336,7 +362,6 @@ async function resolveMongoUriForDriver(uri: string): Promise<string> {
     ]);
     if (records?.length) {
       // The host resolver works — keep the original (supported) URI.
-      resolvedUriCache.set(uri, uri);
       return uri;
     }
   } catch {
@@ -347,9 +372,15 @@ async function resolveMongoUriForDriver(uri: string): Promise<string> {
   // An empty list must never be used to rewrite the URI: `replace('@…','@')`
   // yields `mongodb://user:pass@/db` (NO HOST), which the driver reports as
   // `bad auth`. Keep the original `+srv` URI instead and let the driver try.
-  const usableSeeds = seeds.filter((s) => /:\d+$/.test(String(s)));
+  //
+  // SORT the seeds so the resolved URI is byte-identical regardless of the
+  // order the DNS resolver happened to return them in (stability for the
+  // openUri() connection-string comparison above).
+  const usableSeeds = seeds
+    .filter((s) => /:\d+$/.test(String(s)))
+    .slice()
+    .sort();
   if (!usableSeeds.length) {
-    resolvedUriCache.set(uri, uri);
     return uri;
   }
 
@@ -375,7 +406,6 @@ async function resolveMongoUriForDriver(uri: string): Promise<string> {
     ? withTls
     : `${withTls}${withTls.includes('?') ? '&' : '?'}authSource=admin`;
   console.log(`[MongoDB] SRV lookup for ${host} refused by the host resolver; using DNS-over-HTTPS seed list (${seeds.length} hosts)${hasAuthSource ? '' : ' with authSource=admin'} .`);
-  resolvedUriCache.set(uri, withAuthSource);
   return withAuthSource;
 }
 
@@ -411,9 +441,19 @@ export const MONGO_CONNECT_TIMEOUT_MS = 5000;
 /** Per-attempt server-selection ceiling: allow a cold Atlas handshake to finish. */
 export const MONGO_SERVER_SELECTION_SERVERLESS_TIMEOUT_MS = 8000;
 export const MONGO_SERVER_SELECTION_LOCAL_TIMEOUT_MS = 12000;
-export const MONGO_SOCKET_TIMEOUT_MS = 10000;
+export const MONGO_SOCKET_TIMEOUT_MS = 15000;
 export const MONGO_WAIT_QUEUE_TIMEOUT_MS = 5000;
-export const MONGO_MAX_IDLE_TIME_MS = 10000;
+/**
+ * Keep idle pooled sockets around longer than a typical pause between dashboard
+ * interactions.
+ *
+ * `maxIdleTimeMS` was 10 s: any request arriving more than 10 s after the last
+ * one found the pool already reaped and paid a FULL TLS + auth handshake
+ * (~5–9 s on a high-latency link) for a single query — which is what pushed
+ * `/api/stores/update` near/past the 30 s ceiling (504). 60 s keeps the warm
+ * pool alive while still letting serverless idle out between invocations.
+ */
+export const MONGO_MAX_IDLE_TIME_MS = 60 * 1000;
 /**
  * Hard ceiling for one connection handshake.
  *
@@ -1114,10 +1154,37 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
   cached.listenersAttached = true;
   const conn = mongooseInstance.connection;
 
-  const resetOnDrop = (reason: string) => {
-    // Ignore stale disconnect events fired while a fresh connect attempt is
-    // actively running — clearing cached.promise mid-handshake caused duplicate
-    // connect() calls and "topology is not alive" races.
+  /*
+   * ONLY RESET ON A GENUINELY FATAL TOPOLOGY / AUTH ERROR.
+   *
+   * The driver emits `disconnected` / `close` for TRANSIENT events too (a
+   * single idle socket reaped by maxIdleTimeMS, a brief Atlas blip, a
+   * serverless freeze/thaw half-close). Previously every one of those wiped
+   * `cached.promise` / `cached.conn` and logged
+   *   "[MongoDB] Connection disconnected; resetting cached connection promise."
+   * even though the pool was healthy — the next request then had to pay a full
+   * cold reconnect (SRV lookup + TLS + auth) while concurrent requests raced a
+   * nulled cache, which is what made writes intermittently stall to the 30 s
+   * ceiling (504).
+   *
+   * Now a drop event only resets when the topology is ACTUALLY dead (checked
+   * via `isConnectionTopologyAlive`), and a transient drop flips `ready` false
+   * only until the pool reports alive again (the driver auto-reconnects and
+   * emits `reconnected`, which restores `ready`). A healthy pooled client is
+   * never torn down.
+   */
+  const isFatalTopologyError = (err: unknown): boolean => {
+    const name = String((err as any)?.name || '');
+    const msg = String((err as any)?.message || err || '');
+    return (
+      name === 'MongoTopologyClosedError' ||
+      name === 'MongoServerClosedError' ||
+      /topology is (closed|not alive)|topology closed|pool (was )?destroyed|MongoServerSelectionError.*bad auth|authentication failed|bad auth/i.test(msg)
+    );
+  };
+
+  const forceReset = (reason: string) => {
+    // Never thrash while a fresh connect attempt is in flight.
     if (cached.promise && !cached.conn) return;
     console.warn(`[MongoDB] ${reason}; resetting cached connection promise.`);
     cached.conn = null;
@@ -1129,23 +1196,45 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
     clearTenantDbCache();
   };
 
+  /** React to a drop event without tearing down a healthy pool. */
+  const onDropEvent = (reason: string) => {
+    if (cached.promise && !cached.conn) return; // mid-handshake noise
+    // If the driver topology is still alive, this was transient: keep the
+    // pool (and its promise) so the next query reuses it. Only flip `ready`
+    // false so callers re-verify rather than assuming the old flag.
+    if (isConnectionTopologyAlive(mongooseInstance.connection)) {
+      cached.ready = Promise.resolve(false);
+      return;
+    }
+    // Topology genuinely closed: clear the cache so the next call reconnects.
+    // (The driver may still auto-reconnect and emit `reconnected`.)
+    if (cached.conn) {
+      console.warn(`[MongoDB] ${reason}; cached topology is closed — it will reconnect on next use.`);
+    }
+    cached.conn = null;
+    cached.promise = null;
+    cached.lastVerifiedAt = null;
+    markReady(false);
+    (global as any).__mongooseLiveClient = null;
+    clearTenantDbCache();
+  };
+
   conn.on('error', (err) => {
     console.error('[MongoDB] Connection error:', err?.message || err);
-    if (isMongoTopologyClosedError(err)) {
-      resetOnDrop('Topology closed/error');
+    if (isFatalTopologyError(err)) {
+      forceReset('Fatal topology/auth error');
     }
   });
 
-  conn.on('disconnected', () => {
-    resetOnDrop('Connection disconnected');
-  });
+  conn.on('disconnected', () => onDropEvent('Connection disconnected'));
+  conn.on('close', () => onDropEvent('Connection closed'));
+  conn.on('closed', () => onDropEvent('Connection closed'));
 
-  conn.on('close', () => {
-    resetOnDrop('Connection closed');
-  });
-
-  conn.on('closed', () => {
-    resetOnDrop('Connection closed');
+  conn.on('connected', () => {
+    // Re-adopt the live pool after an automatic driver reconnect.
+    cached.conn = mongooseInstance;
+    cached.lastVerifiedAt = Date.now();
+    markReady(true);
   });
 
   conn.on('reconnected', () => {

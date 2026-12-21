@@ -1498,17 +1498,31 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
   let db = await probeHandle();
   if (db) return { db };
 
-  // 4. Cached client/topology is closed or stale: drop the cached promise and
-  //    retry ONCE cleanly before failing. `resetConnection()` clears the cached
-  //    promise/conn + tenant cache so `connectToDatabase` opens a fresh pool.
+  // 4. Cached client/topology is closed or stale: retry ONCE cleanly before
+  //    failing.
+  //
+  //    IMPORTANT: if a connect is ALREADY in flight (readyState === 2, or the
+  //    shared cached promise is pending), do NOT call `resetConnection()` —
+  //    nulling the cached promise mid-handshake is what made concurrent
+  //    requests each run their own `mongoose.connect()` and collide with
+  //    `openUri()` ("different connection strings"), turning into a
+  //    reset/reconnect loop that could stall past 30 s. Await the in-flight
+  //    connect instead; only reset when nothing is connecting.
   let lastRetryError: any = null;
   try {
-    resetConnection();
-    console.warn('[Server] /api/stores/update: cached MongoDB handle was stale — resetting and retrying once.');
-    // Await the real connect outcome (it bounds itself with
-    // MONGO_CONNECT_DEADLINE_MS) so a genuine failure surfaces its EXACT driver
-    // error/code instead of a silent deadline fallback.
-    await connectToDatabase(dbName);
+    const connecting = Number(mongoose.connection.readyState ?? 0) === 2
+      || Boolean((global as any).__mongooseCache?.promise);
+    if (connecting) {
+      // Reuse the in-flight handshake rather than tearing it down.
+      await connectToDatabase(dbName);
+    } else {
+      resetConnection();
+      console.warn('[Server] /api/stores/update: cached MongoDB handle was stale — resetting and retrying once.');
+      // Await the real connect outcome (it bounds itself with
+      // MONGO_CONNECT_DEADLINE_MS) so a genuine failure surfaces its EXACT driver
+      // error/code instead of a silent deadline fallback.
+      await connectToDatabase(dbName);
+    }
     db = await probeHandle();
     if (db) return { db };
   } catch (retryErr: any) {
@@ -1624,6 +1638,81 @@ function supabaseRecentlyUnreachable(): boolean {
   return Date.now() < supabaseSkippedUntil;
 }
 
+/**
+ * SUPABASE MIRROR HEALTH GATE (per table).
+ *
+ * The Supabase copy is a best-effort mirror; MongoDB is authoritative. When the
+ * mirror answers 401/403 (the server key is not the service-role key / RLS
+ * denies writes) or 42703/PGRST204 (the deployed table lacks a column), the
+ * SAME request can never start succeeding on its own. Retrying it on every
+ * store/category save produced the repeated "Supabase mirror warning: 401/42703"
+ * noise AND, when combined with the 3 s timeout × 2 retries per table call,
+ * pushed `/api/stores/update` past Vercel's 30 s ceiling (504).
+ *
+ * Once a table is known to reject writes for either reason it is skipped for a
+ * cooldown window so no further network round-trip is spent on it. The gate
+ * self-clears so a later migration/RLS fix starts mirroring again.
+ */
+const mirrorTableBlockedUntil = new Map<string, number>();
+const MIRROR_TABLE_BLOCK_MS = 5 * 60 * 1000; // 5 minutes
+
+type MirrorTableStatus = { ok: true } | { ok: false; reason: 'auth' | 'schema' | 'unreachable' | 'timeout' };
+
+function mirrorTableBlocked(table: string): boolean {
+  const until = mirrorTableBlockedUntil.get(table);
+  if (!until) return false;
+  if (until <= Date.now()) {
+    mirrorTableBlockedUntil.delete(table);
+    return false;
+  }
+  return true;
+}
+
+function blockMirrorTable(table: string, reason: 'auth' | 'schema' | 'unreachable' | 'timeout'): void {
+  mirrorTableBlockedUntil.set(table, Date.now() + MIRROR_TABLE_BLOCK_MS);
+  // Log once per block window (not on every subsequent save).
+  console.warn(
+    `[Server] Supabase mirror for '${table}' paused for ${Math.round(MIRROR_TABLE_BLOCK_MS / 1000)}s (${reason}); MongoDB remains authoritative.`,
+  );
+}
+
+/** Classify a PostgREST status/body for the mirror gate. */
+function classifyMirrorFailure(status: number, detail: string): 'auth' | 'schema' | 'unreachable' | 'timeout' | null {
+  if (status === 0) return 'timeout';
+  if (status === 401 || status === 403 || /42501|row-level security|permission denied/i.test(detail)) return 'auth';
+  if (status === 400 && /42703|PGRST204|does not exist|could not find the '[^']+' column/i.test(detail)) return 'schema';
+  if (status >= 500) return 'unreachable';
+  return null;
+}
+
+/**
+ * Run a Supabase mirror task OFF the request/response critical path.
+ *
+ * The caller fires this without awaiting it, so a slow/unauthorized Supabase
+ * mirror can NEVER hold open `/api/stores/update` (or any other route) and
+ * thereby trip the 30 s serverless timeout. The task is bounded by a hard
+ * timeout and its own try/catch, and it skips entirely when its table is
+ * already known-bad — so this cannot leak an unhandled rejection or spin
+ * forever.
+ */
+function runSupabaseMirror(table: string, task: () => Promise<void>, timeoutMs: number = 8000): void {
+  if (mirrorTableBlocked(table)) return;
+  void Promise.race([
+    task().catch((err: any) => {
+      const detail = String(err?.message || err || '');
+      if (/abort|timeout/i.test(detail)) blockMirrorTable(table, 'timeout');
+      else console.warn(`[Server] Supabase ${table} mirror error (non-blocking):`, detail.slice(0, 200));
+    }),
+    new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        blockMirrorTable(table, 'timeout');
+        resolve();
+      }, timeoutMs);
+      if (t && typeof (t as any).unref === 'function') (t as any).unref();
+    }),
+  ]).catch(() => undefined);
+}
+
 const SUPABASE_TIMEOUT_MS = 2000;
 
 /**
@@ -1662,6 +1751,15 @@ const MONGO_POOL_BUDGET_MS = MONGO_CONNECT_DEADLINE_MS + 3000;
 const MONGO_QUERY_BUDGET_MS = 4500;
 
 /**
+ * Ceiling for a MongoDB WRITE operation on the stores/update path.
+ *
+ * Slightly larger than the read budget because the first write after a cold
+ * connect can include opening the pool sockets, but still well below the 30 s
+ * serverless ceiling so a stuck op fails fast as a 503/504 instead of a hang.
+ */
+const MONGO_WRITE_BUDGET_MS = MONGO_QUERY_BUDGET_MS + 7500; // 12s
+
+/**
  * Race a promise against a hard deadline; resolves with `fallback` on timeout
  * (never rejects). The losing promise is left to settle harmlessly.
  */
@@ -1686,6 +1784,40 @@ function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<
         settled = true;
         clearTimeout(timer);
         resolve(fallback);
+      },
+    );
+  });
+}
+
+/**
+ * Race a MongoDB operation against a deadline and REJECT on timeout.
+ *
+ * Unlike `withDeadline` (which resolves a fallback), the write path must know
+ * an operation timed out so it can answer 503/504 quickly instead of waiting
+ * for the platform's 30 s ceiling. The losing driver promise is left to settle
+ * harmlessly; its socket timeout is separately bounded.
+ */
+function withMongoOperationDeadline<T = any>(promise: Promise<T>, ms: number = MONGO_WRITE_BUDGET_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`MongoDB operation timed out after ${ms}ms`));
+    }, Math.max(1, ms));
+    if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
       },
     );
   });
@@ -5657,6 +5789,11 @@ app.all('/api/categories', async (req, res) => {
       const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
 
       if (isConfigured && categories.length > 0) {
+        // Fire-and-forget mirror: MongoDB is authoritative and the response is
+        // sent immediately. RLS (42501) / 401 / 42703 pauses this mirror in
+        // `runSupabaseMirror` so a stuck Supabase project can never hold the
+        // category save open (or trip the 30s serverless ceiling).
+        runSupabaseMirror('categories', async () => {
         try {
           const knownColumns = await fetchTableColumns(supabaseUrl, supabaseKey, 'categories');
           const records = categories
@@ -5689,6 +5826,8 @@ app.all('/api/categories', async (req, res) => {
             });
             if (sbRes && !sbRes.ok) {
               const text = await sbRes.text().catch(() => '');
+              const reason = classifyMirrorFailure(sbRes.status, text);
+              if (reason) blockMirrorTable('categories', reason);
               // A 401 / 42501 (RLS) is logged ONCE per window, not on every save.
               logMirrorAuthFailure('categories', sbRes.status, text);
             }
@@ -5696,6 +5835,7 @@ app.all('/api/categories', async (req, res) => {
         } catch (sbErr) {
           console.warn('Supabase category REST upsert warning (non-blocking):', sbErr);
         }
+        });
       }
 
       return res.status(200).json({ ok: true, store_slug: storeSlug || 'bd', categories });
@@ -10023,6 +10163,10 @@ app.post('/api/stores/update', async (req, res) => {
     // mirror, which writes asynchronously below and is reported separately.
     let mongoUpdated = false;
     let mongoUnavailableReason: string | undefined;
+    // Captured from the write block so the shipping persist below can pass the
+    // just-updated store record as a hint (avoiding a re-lookup round trip).
+    let matchedForShipping: any = null;
+    let setDocForShipping: any = null;
     const primaryWrite = await resolvePrimaryWriteDb(ORDERS_DB_NAME);
     if (!primaryWrite.db) {
       const retryAfterMs = primaryWrite.retryAfterMs ?? 2000;
@@ -10106,6 +10250,7 @@ app.post('/api/stores/update', async (req, res) => {
             storeSlug: storeSlug || m.storeSlug,
             updated_at: new Date(),
           };
+          setDocForShipping = setDoc;
 
           if (Object.keys(setDoc).length <= 3) {
             console.warn('[Server] /api/stores/update: nothing to update after sanitizing the patch.');
@@ -10125,28 +10270,32 @@ app.post('/api/stores/update', async (req, res) => {
              * row matched, and it refuses to create a second document for a
              * slug that is already taken.
              */
-            const existing = await writeDb.collection('stores').findOne({ $or: filterOr });
+            /*
+             * SINGLE ROUND TRIP: `findOneAndUpdate` returns the pre-image of the
+             * matched row in one call, replacing the previous `findOne` + (after
+             * the slug-immutability check) `updateOne` — two sequential round
+             * trips that, on a high-latency link (~9 s each), were what pushed
+             * the request toward the 30 s ceiling.
+             *
+             * `store_slug`/`storeSlug` are NEVER re-stamped here: the slug is
+             * immutable on this route (see the guard below). They are only
+             * written if the matched row had none at all (rare), handled in a
+             * follow-up update.
+             */
             const targetSlug = storeSlug || String(m.storeSlug || '').trim().toLowerCase();
+            const slugImmutableSet: Record<string, any> = { ...setDoc };
+            delete slugImmutableSet.store_slug;
+            delete slugImmutableSet.storeSlug;
+            const matched: any = await withMongoOperationDeadline(writeDb.collection('stores').findOneAndUpdate(
+              { $or: filterOr },
+              { $set: slugImmutableSet },
+              { returnDocument: 'before' },
+            ));
 
-            if (existing) {
-              /*
-               * THE STORE'S SLUG IS IMMUTABLE ON THIS ROUTE.
-               *
-               * Every product / category / order row is keyed by `store_slug`,
-               * so re-stamping it here silently detaches the merchant from their
-               * entire catalogue: the store is found by `email` (which matched
-               * fine) and then overwritten with whatever slug the browser had in
-               * its in-memory profile. That is exactly how `mystore` became
-               * `mmalamin9912store` and the dashboard dropped to 0 products /
-               * 0 categories / 0 orders — the rows were never touched, only the
-               * pointer to them.
-               *
-               * A genuine rename is an explicit operation with its own endpoint
-               * (`PATCH /api/admin/merchants/:ref/slug`). This route is the
-               * automatic profile auto-sync, so it must never rename a store.
-               */
+            if (matched) {
+              matchedForShipping = matched;
               const existingSlug = String(
-                existing.store_slug || existing.storeSlug || '',
+                matched.store_slug || matched.storeSlug || '',
               ).trim().toLowerCase();
               if (existingSlug && targetSlug && existingSlug !== targetSlug) {
                 console.warn('[Server] /api/stores/update: keeping the existing slug', {
@@ -10155,23 +10304,23 @@ app.post('/api/stores/update', async (req, res) => {
                   email: email || null,
                 });
               }
-              if (existingSlug) {
-                delete setDoc.store_slug;
-                delete setDoc.storeSlug;
+              // Rare: the matched row had NO slug at all — stamp the caller's
+              // slug so the store remains addressable (one extra round trip only
+              // in this uncommon case).
+              if (!existingSlug && targetSlug) {
+                await withMongoOperationDeadline(writeDb.collection('stores').updateOne(
+                  { _id: matched._id },
+                  { $set: { store_slug: targetSlug, storeSlug: targetSlug } },
+                ));
               }
-
-              await writeDb.collection('stores').updateOne(
-                { _id: existing._id },
-                { $set: setDoc },
-              );
               mongoUpdated = true;
             } else if (targetSlug) {
               // No row matched the caller's identity. Refuse to insert a
               // duplicate slug: re-point the update at the row that owns it,
               // so the merchant's edit lands on their real store record.
-              const slugOwner = await writeDb.collection('stores').findOne({
+              const slugOwner: any = await withMongoOperationDeadline(writeDb.collection('stores').findOne({
                 $or: [{ store_slug: targetSlug }, { storeSlug: targetSlug }],
-              });
+              }));
               if (slugOwner) {
                 /*
                  * Same rule as the branch above: this row was found BY its slug,
@@ -10188,10 +10337,10 @@ app.post('/api/stores/update', async (req, res) => {
                   delete ownerSetDoc.store_slug;
                   delete ownerSetDoc.storeSlug;
                 }
-                await writeDb.collection('stores').updateOne(
+                await withMongoOperationDeadline(writeDb.collection('stores').updateOne(
                   { _id: slugOwner._id },
                   { $set: ownerSetDoc },
-                );
+                ));
                 mongoUpdated = true;
               } else {
                 const insertDoc: Record<string, any> = {
@@ -10203,7 +10352,7 @@ app.post('/api/stores/update', async (req, res) => {
                   updated_at: new Date(),
                 };
                 delete insertDoc._id;
-                await writeDb.collection('stores').insertOne(insertDoc);
+                await withMongoOperationDeadline(writeDb.collection('stores').insertOne(insertDoc));
                 mongoUpdated = true;
               }
             }
@@ -10238,11 +10387,14 @@ app.post('/api/stores/update', async (req, res) => {
               // Reuse the canonical shipping normaliser + persistence path so
               // shippingConfig and the deliveryZones/sub-areas it carries are
               // written under the same shape `readStoreConfig('shipping')`
-              // reads back on reload.
+              // reads back on reload. Pass the just-updated store record as a
+              // hint so it does not re-run a full store lookup (one fewer
+              // round trip on a high-latency link).
+              const matchedRow: any = matchedForShipping;
               const persisted = await writeStoreConfig('shipping', shippingTargetSlug, {
                 ...(shippingPatch || {}),
                 ...(shippingSubAreas ? { subDhakaAreas: shippingSubAreas } : {}),
-              });
+              }, matchedRow ? { ...matchedRow, ...(setDocForShipping || {}) } : undefined);
               // Verify: read the document back from the SAME canonical handle.
               const verifyDoc = await withDeadline(
                 writeDb.collection('stores').findOne(
@@ -10302,19 +10454,22 @@ app.post('/api/stores/update', async (req, res) => {
       }
     }
 
-   // 2. Mirror the patch to Supabase (redundancy). The `stores` table only has
-   //    snake_case columns, so unknown camelCase keys are dropped to avoid a
-   //    PostgREST "unknown column" rejection. This is what makes a merchant's
-   //    persisted theme choice (activeThemeId/theme_config) readable from the
-   //    Supabase fallback store, not just MongoDB.
+   // 2. Mirror the patch to Supabase (redundancy) — OFF THE RESPONSE PATH.
    //
-   //    `supabaseMirror` reports the OUTCOME in the HTTP response, so a Render
-   //    log (or the merchant's network tab) shows exactly why a mirror did or
-   //    did not land instead of a bare "warning: 400".
-   let supabaseMirror: Record<string, any> | undefined;
-   try {
+   //    This runs via `runSupabaseMirror('stores', …)` which is fire-and-forget
+   //    and skips entirely while the `stores` mirror is known-bad (401/403 auth or
+   //    42703 missing column). Previously this block was awaited inline on every
+   //    save: `stripUnknownStoreColumns` (3 s) + `postgrestWrite` (3 s × 2 retries)
+   //    + the insert fallback sat in front of the response and, when Supabase
+   //    answered 401/42703 or a slow request, pushed `/api/stores/update` past
+   //    the 30 s serverless ceiling → 504. MongoDB is authoritative; the mirror
+   //    must never stall or fail the write that already landed.
+   const supabaseMirrorTable = 'stores';
+   runSupabaseMirror(supabaseMirrorTable, async () => {
      const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
-     if (isConfigured && (storeSlug || email || storeId)) {
+     if (!(isConfigured && (storeSlug || email || storeId))) return;
+     try {
+       {
        /*
         * ONLY REAL COLUMNS, AND EVERY VALUE UNDER ITS REAL COLUMN NAME.
         *
@@ -10514,33 +10669,31 @@ app.post('/api/stores/update', async (req, res) => {
            });
          }
 
-         if (sbResult && !sbResult.ok) {
-           // Read the body: a bare status code hid the real cause (an unknown
-           // column, a size rejection, or a bigint cast) behind "warning: 400".
-           console.warn(
-             '[Server] /api/stores/update Supabase mirror warning:',
-             sbResult.status,
-             sbResult.detail.slice(0, 300),
-           );
-         } else {
-           console.log('[Server] /api/stores/update Supabase mirror OK:', {
-             store_slug: storeSlug || null,
-             updated_by: updateBy,
-             dropped: sbResult.droppedColumns,
-           });
-         }
-         supabaseMirror = {
-           ok: sbResult.ok,
-           status: sbResult.status,
-           path: updateBy || '/rest/v1/stores',
-           ...(sbResult.ok ? {} : { error: sbResult.detail.slice(0, 300) }),
-           droppedColumns: sbResult.droppedColumns,
-         };
-       }
-     }
-   } catch (sbErr: any) {
-     console.warn('[Server] /api/stores/update Supabase warning:', sbErr?.message || sbErr);
-   }
+          if (sbResult && !sbResult.ok) {
+            // Classify the failure so a permanent one (401/403 auth, 42703 missing
+            // column) pauses the stores mirror instead of re-warning every save.
+            const reason = classifyMirrorFailure(sbResult.status, sbResult.detail || '');
+            if (reason) blockMirrorTable(supabaseMirrorTable, reason);
+            console.warn(
+              '[Server] /api/stores/update Supabase mirror warning:',
+              sbResult.status,
+              sbResult.detail.slice(0, 300),
+            );
+          } else if (sbResult) {
+            console.log('[Server] /api/stores/update Supabase mirror OK:', {
+              store_slug: storeSlug || null,
+              updated_by: updateBy,
+              dropped: sbResult.droppedColumns,
+            });
+          }
+        }
+      }
+    } catch (sbErr: any) {
+      const detail = String(sbErr?.message || sbErr || '');
+      if (/abort|timeout/i.test(detail)) blockMirrorTable(supabaseMirrorTable, 'timeout');
+      else console.warn('[Server] /api/stores/update Supabase warning:', detail.slice(0, 200));
+    }
+  });
 
     if (storeSlug) {
       merchantStore.set(storeSlug, cleanMerchant);
@@ -10589,9 +10742,10 @@ app.post('/api/stores/update', async (req, res) => {
       mongo_updated: mongoUpdated,
       ...(mongoUnavailableReason ? { db_warning: mongoUnavailableReason } : {}),
       ...(onboardingStatus ? { onboarding: onboardingStatus } : {}),
-      // The Supabase mirror's real outcome, so a failed mirror is visible in the
-      // Render log and the merchant's network tab instead of a silent warning.
-      ...(supabaseMirror ? { supabase_mirror: supabaseMirror } : {}),
+      // The Supabase mirror now runs asynchronously (non-blocking) and is
+      // skipped while it is known-bad, so its outcome is not awaited here.
+      supabase_mirror_deferred: true,
+      ...(mirrorTableBlocked('stores') ? { supabase_mirror_paused: true } : {}),
       // Tell the client when an image had to be dropped, so the UI can warn
       // instead of the merchant silently losing their logo.
       ...(imageSanitized.changed
@@ -16303,14 +16457,17 @@ async function readStoreConfig(
  */
 const storeConfigSourceCache = new Map<string, 'database' | 'cache'>();
 
-async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: any) {
+async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: any, recordHint?: Record<string, any> | null) {
   const { cache, normalize } = storeConfigs[name];
   const keys = configKeys(name);
   const key = keys[0];
   const slug = cleanStoreRef(storeRef);
   if (!slug) return null;
 
-  const current = await readStoreConfig(name, slug);
+  // Pass the already-loaded store record (e.g. the row /api/stores/update just
+  // read) so this does not re-run `resolveStoreRecordFlexible` (a Supabase probe
+  // + Mongo lookup) — one fewer round trip on the save path.
+  const current = await readStoreConfig(name, slug, recordHint);
   const next = normalize(patch, current);
   // The SAVED copy, before this write — the fallback for a column whose value
   // is blank in the patch. Using it means a partial save (e.g. "Save COD Rules"
@@ -16437,12 +16594,12 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
 
       const update: Record<string, any> = { $set };
       if (Object.keys($unset).length) update.$unset = $unset;
-      const storesResult: any = await (writeDb.collection('stores') as any)
-        .updateOne({ $or: orClauses }, update);
+      const storesResult: any = await withMongoOperationDeadline((writeDb.collection('stores') as any)
+        .updateOne({ $or: orClauses }, update));
 
       if (!storesResult?.matchedCount) {
-        const merchResult: any = await (writeDb.collection('merchants') as any)
-          .updateOne({ $or: [{ store_slug: slug }, { storeSlug: slug }] }, update);
+        const merchResult: any = await withMongoOperationDeadline((writeDb.collection('merchants') as any)
+          .updateOne({ $or: [{ store_slug: slug }, { storeSlug: slug }] }, update));
 
         // Neither collection holds this store yet (a brand-new merchant whose
         // row is still only in Supabase / the file payload). Without an upsert
@@ -16450,14 +16607,14 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
         // and every value reverted to a default on the next load. Create the
         // row under the canonical identity so the write always lands.
         if (!merchResult?.matchedCount) {
-          await (writeDb.collection('stores') as any).updateOne(
+          await withMongoOperationDeadline((writeDb.collection('stores') as any).updateOne(
             { store_slug: slug },
             {
               $set: { ...$set, store_slug: slug, storeSlug: slug },
               $setOnInsert: { created_at: new Date().toISOString() },
             },
             { upsert: true },
-          );
+          ));
         }
       }
       mongoOk = true;
@@ -16553,9 +16710,13 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
       || normalizeDistrictName(fallbackNum?.baseDistrict)
       || null;
     const notesColumn = String(shippingNext.notes ?? '');
-    try {
+    // Fire-and-forget: the shipping mirror must never hold up the save or fail
+    // it. It is skipped entirely while `stores` is known-bad (401/403 auth,
+    // 42703 missing column) — MongoDB is authoritative.
+    runSupabaseMirror('stores', async () => {
       const { supabaseUrl, supabaseKey, isConfigured } = getServerSupabaseConfig();
       if (isConfigured) {
+        try {
         const sbResult = await postgrestWrite(
           supabaseUrl,
           supabaseKey,
@@ -16647,10 +16808,17 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
             '· run supabase/migrations/0013-0019 to enable the delivery-zone columns.',
           );
         }
+        if (!sbResult.ok) {
+          const reason = classifyMirrorFailure(sbResult.status, sbResult.detail || '');
+          if (reason) blockMirrorTable('stores', reason);
+        }
+        } catch (sbErr: any) {
+          const detail = String(sbErr?.message || sbErr || '');
+          if (/abort|timeout/i.test(detail)) blockMirrorTable('stores', 'timeout');
+          else console.warn('[Server] shipping Supabase mirror warning:', detail.slice(0, 200));
+        }
       }
-    } catch (sbErr: any) {
-      console.warn('[Server] shipping Supabase mirror warning:', sbErr?.message || sbErr);
-    }
+    });
   }
 
   // 2. Best-effort mirror into the local payload file, keeping the legacy key
