@@ -127,6 +127,7 @@ import {
   connectToPrimaryDatabase,
   awaitMongoReady,
   getMongoDb,
+  getLiveMongoDb,
   MONGO_CONNECT_DEADLINE_MS,
 } from './db.js';
 import jwt from 'jsonwebtoken';
@@ -1337,6 +1338,35 @@ async function connectToMongoDB() {
     resetConnectionOnError(err);
     console.error('[Server] connectToMongoDB failed:', err?.message || err);
     throw err;
+  }
+}
+
+/**
+ * The live canonical primary `Db` handle, reusing the single shared pool.
+ *
+ * Store-reference / order / customer lookups only need to read the primary
+ * `stores` + `merchants` collections. Calling `connectToMongoDB()` and then
+ * `getAllTenantDbs()` for each lookup opened/awaited a second pool (with its
+ * own handshake, connect deadline and ping probe) inside the caller's short
+ * resolve budget — the source of the `resolveStoreRefs` lookup timeouts. This
+ * helper asks the single canonical connection for its native client handle and
+ * returns it immediately once the topology is alive, with no extra stalls.
+ */
+async function getCanonicalPrimaryDb(dbName: string = ORDERS_DB_NAME): Promise<any | null> {
+  try {
+    if (!isMongoConfigured()) return null;
+    if (!isMongoReady()) {
+      await connectToMongoDB();
+    }
+    if (!isConnectionTopologyAlive(mongoose.connection)) return null;
+    const live = getLiveMongoDb(dbName);
+    if (live) return live;
+    const conn: any = mongoose.connection;
+    if (conn?.db) return conn.db;
+    const client = typeof conn?.getClient === 'function' ? conn.getClient() : null;
+    return client ? client.db(dbName) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -5920,20 +5950,25 @@ async function resolveStoreIdentity(rawRef: string): Promise<StoreIdentity> {
    */
   try {
     await connectToMongoDB().catch(() => undefined);
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
-      const lower = ref.toLowerCase();
-      const doc: any = await (mongoose.connection.db.collection('stores') as any).findOne({
-        $or: [
-          { store_slug: lower },
-          { storeSlug: lower },
-          { store_slug: { $regex: `^${escapeStoreRefRegex(lower)}$`, $options: 'i' } },
-          { storeSlug: { $regex: `^${escapeStoreRefRegex(lower)}$`, $options: 'i' } },
-          { store_code: { $in: [lower, lower.toUpperCase()] } },
-          { email: lower },
-          { email: { $regex: `^${escapeStoreRefRegex(lower)}@`, $options: 'i' } },
-          ...(isUuidLike(lower) ? [{ id: lower }, { _id: lower }, { store_id: lower }] : []),
-        ],
-      });
+    const lower = ref.toLowerCase();
+    const primaryDb = await getCanonicalPrimaryDb(ORDERS_DB_NAME).catch(() => null);
+    if (primaryDb) {
+      const doc: any = await withDeadline(
+        (primaryDb.collection('stores') as any).findOne({
+          $or: [
+            { store_slug: lower },
+            { storeSlug: lower },
+            { store_slug: { $regex: `^${escapeStoreRefRegex(lower)}$`, $options: 'i' } },
+            { storeSlug: { $regex: `^${escapeStoreRefRegex(lower)}$`, $options: 'i' } },
+            { store_code: { $in: [lower, lower.toUpperCase()] } },
+            { email: lower },
+            { email: { $regex: `^${escapeStoreRefRegex(lower)}@`, $options: 'i' } },
+            ...(isUuidLike(lower) ? [{ id: lower }, { _id: lower }, { store_id: lower }] : []),
+          ],
+        }),
+        1500,
+        null,
+      );
       if (doc) {
         if (doc.store_slug || doc.storeSlug) {
           identity.storeSlug = String(doc.store_slug || doc.storeSlug).toLowerCase();
@@ -6212,14 +6247,54 @@ async function resolveStoreRefs(ref: string): Promise<ResolvedStoreRefs> {
 
   // 1. MongoDB stores + merchants collections (authoritative) — EVERY non-empty cluster.
   try {
-    await connectToMongoDB().catch(() => undefined);
+    /*
+     * REUSE THE CANONICAL PRIMARY HANDLE — ONE POOL READ, NOT A POOL STALL.
+     *
+     * `connectToMongoDB()` + `getAllTenantDbs()` used to await the shared pool
+     * AND the tenant-pool memo (each opening its own pool with a 6.5s connect
+     * deadline and ping probe) on EVERY lookup. On a slow serverless cold start
+     * those stalls exceeded the caller's 2.5s resolve budget, so `/api/orders`
+     * and `/api/customers/:storeRef` kept logging `resolveStoreRefs` lookup
+     * timeouts while the connection itself was already warm. The live native
+     * handle reuses the canonical primary client already opened.
+     */
     const storeDbs: any[] = [];
-    for (const tenantDb of await getAllTenantDbs()) {
-      if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
-      if (!storeDbs.includes(tenantDb)) storeDbs.push(tenantDb);
-    }
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db && !storeDbs.includes(mongoose.connection.db)) {
-      storeDbs.push(mongoose.connection.db);
+    /** Cluster+db key so the same cluster is never queried twice. */
+    const seenClusters = new Set<string>();
+    const clusterKeyOf = (db: any): string => {
+      try {
+        const hosts = (db?.client?.options?.hosts || db?.client?.s?.options?.hosts || [])
+          .map((h: any) => String(h).toLowerCase())
+          .sort()
+          .join(',');
+        return `${hosts}|${db?.databaseName || ''}`;
+      } catch { return ''; }
+    };
+    const addStoreDb = (db: any) => {
+      if (!db) return;
+      if (storeDbs.includes(db)) return;
+      const key = clusterKeyOf(db);
+      if (key && seenClusters.has(key)) return;
+      if (key) seenClusters.add(key);
+      storeDbs.push(db);
+    };
+    const primaryDb = await getCanonicalPrimaryDb().catch(() => null);
+    addStoreDb(primaryDb);
+    let enumeratedTenants = false;
+    const enumerateTenantDbs = async () => {
+      if (enumeratedTenants) return;
+      enumeratedTenants = true;
+      // Bounded tenant-pool enumeration — only when the canonical primary did
+      // not answer, never stacked inside the normal lookup budget.
+      const tenantDbs = await withDeadline(getAllTenantDbs(), 1200, [] as any[]).catch(() => [] as any[]);
+      for (const tenantDb of tenantDbs) {
+        if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
+        addStoreDb(tenantDb);
+      }
+    };
+    if (storeDbs.length === 0) await enumerateTenantDbs();
+    if (isConnectionTopologyAlive(mongoose.connection) && mongoose.connection.db) {
+      addStoreDb(mongoose.connection.db);
     }
 
     if (storeDbs.length > 0 && clean !== 'default' && clean !== 'undefined' && clean !== 'null') {
@@ -6274,11 +6349,20 @@ async function resolveStoreRefs(ref: string): Promise<ResolvedStoreRefs> {
         } catch { /* not a valid ObjectId */ }
       }
 
-      for (const storeDb of storeDbs) {
+      // Query the canonical primary FIRST; only enumerate the remaining
+      // tenant pools when it found nothing, so warm lookups never stall on
+      // a second pool.
+      let dbIndex = 0;
+      while (dbIndex < storeDbs.length) {
+        const storeDb = storeDbs[dbIndex];
         for (const collName of ['stores', 'merchants'] as const) {
           let docs: any[] = [];
           try {
-            docs = await (storeDb.collection(collName) as any).find({ $or: orClauses }).limit(5).toArray();
+            docs = await withDeadline(
+              (storeDb.collection(collName) as any).find({ $or: orClauses }).limit(5).toArray(),
+              1500,
+              [] as any[],
+            );
           } catch (lookupErr: any) {
             console.warn(`[Server] resolveStoreRefs ${collName} lookup warning:`, lookupErr?.message || lookupErr);
           }
@@ -6308,6 +6392,10 @@ async function resolveStoreRefs(ref: string): Promise<ResolvedStoreRefs> {
           } catch { /* users collection optional */ }
         }
         if (storeIdsSet.size > 0 || storeCodesSet.size > 0 || slugsSet.size > 0) break;
+        dbIndex += 1;
+        if (dbIndex >= storeDbs.length && !enumeratedTenants) {
+          await enumerateTenantDbs();
+        }
       }
     }
   } catch (e: any) {
@@ -6997,6 +7085,27 @@ const SUPABASE_PRODUCT_FILTER_COLUMNS = [
   'merchant_email', 'owner_email', 'email',
 ];
 
+/**
+ * Columns the deployed Supabase `products` table answered 400 (SQLSTATE 42703)
+ * for. Cached for the life of the process so the same missing column is never
+ * sent again and the fallback warning is logged ONCE instead of on every
+ * `/api/products` request.
+ */
+const missingSupabaseProductColumns = new Set<string>();
+/** After an unparseable 42703 the fallback is skipped for a cooldown window. */
+let productsSupabaseFallbackSkippedUntil = 0;
+const PRODUCTS_SUPABASE_FALLBACK_COOLDOWN_MS = 10 * 60 * 1000;
+/** Warning is emitted once per process, not per request. */
+let productsSupabase42703Warned = false;
+
+/** Extract the missing column name from a PostgREST 42703 / PGRST204 body. */
+function parseMissingSupabaseColumn(errText: string): string | null {
+  const text = String(errText || '');
+  const match = text.match(/column\s+(?:"?[\w]+?"?\.)?"?([A-Za-z0-9_]+)"?\s+does not exist/i)
+    || text.match(/Could not find the '([^']+)' column/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
 async function querySupabaseProductsForStore(opts: {
   slugs: Iterable<string>;
   codes: Iterable<string>;
@@ -7008,6 +7117,11 @@ async function querySupabaseProductsForStore(opts: {
   // even if resolveStoreRefs previously timed out and tripped the breaker.
   supabaseSkippedUntil = 0;
   if (!isConfigured) return { rows: [], failed: false };
+  // A cached 42703 means the deployed schema cannot serve this query; skip
+  // quietly until the cooldown expires instead of repeating the 400 warning.
+  if (Date.now() < productsSupabaseFallbackSkippedUntil) {
+    return { rows: [], failed: false };
+  }
   try {
     const knownColumns = await withTimeout(
       fetchTableColumns(supabaseUrl, supabaseKey, 'products', SUPABASE_PRODUCT_FILTER_COLUMNS),
@@ -7018,6 +7132,9 @@ async function querySupabaseProductsForStore(opts: {
       colByLower.set(String(c).toLowerCase(), String(c));
     }
     const resolveCol = (name: string): string | null => {
+      const lower = name.toLowerCase();
+      // Never re-send a column already known to be missing from the table.
+      if (missingSupabaseProductColumns.has(lower)) return null;
       if (colByLower.size === 0) {
         const fallbackCols: Record<string, string> = {
           'store_slug': 'store_slug',
@@ -7034,65 +7151,101 @@ async function querySupabaseProductsForStore(opts: {
           owner_email: 'email',
           email: 'email',
         };
-        return fallbackCols[name.toLowerCase()] || null;
+        const fallback = fallbackCols[lower] || null;
+        if (fallback && missingSupabaseProductColumns.has(fallback)) return null;
+        return fallback;
       }
-      return colByLower.get(name.toLowerCase()) || null;
+      return colByLower.get(lower) || null;
     };
 
     const quoteVal = (v: string) => `"${String(v).replace(/["\\,()]/g, '').trim()}"`;
-    const orParts = new Set<string>();
-    const addPart = (colName: string, op: 'eq' | 'ilike', val: string) => {
-      const col = resolveCol(colName);
-      const cleanVal = String(val || '').replace(/["\\,()]/g, '').trim();
-      if (!col || !cleanVal) return;
-      orParts.add(`${col}.${op}.${quoteVal(cleanVal)}`);
+    const buildOrExpr = (): string => {
+      const orParts = new Set<string>();
+      const addPart = (colName: string, op: 'eq' | 'ilike', val: string) => {
+        const col = resolveCol(colName);
+        const cleanVal = String(val || '').replace(/["\\,()]/g, '').trim();
+        if (!col || !cleanVal) return;
+        orParts.add(`${col}.${op}.${quoteVal(cleanVal)}`);
+      };
+
+      for (const s of opts.slugs) {
+        const slug = String(s || '').trim().toLowerCase();
+        if (!slug || slug === 'default' || slug === 'undefined' || slug === 'null') continue;
+        addPart('store_slug', 'ilike', slug);
+        addPart('storeSlug', 'ilike', slug);
+        addPart('vendor_id', 'eq', slug);
+        addPart('owner_id', 'eq', slug);
+        addPart('merchant_id', 'eq', slug);
+      }
+      for (const c of opts.codes) {
+        const code = String(c || '').trim();
+        if (!code) continue;
+        addPart('store_code', 'ilike', code);
+        addPart('storeCode', 'ilike', code);
+        addPart('vendor_id', 'ilike', code);
+        addPart('merchant_id', 'ilike', code);
+      }
+      for (const id of opts.ids) {
+        const idStr = String(id || '').trim();
+        if (!idStr || idStr === 'default' || idStr === 'undefined' || idStr === 'null') continue;
+        for (const col of ['store_id', 'storeId', 'vendor_id', 'vendorId', 'owner_id', 'ownerId', 'merchant_id', 'merchantId', 'seller_id', 'sellerId', 'user_id', 'userId']) {
+          addPart(col, 'eq', idStr);
+        }
+      }
+      for (const em of opts.emails) {
+        const email = String(em || '').trim().toLowerCase();
+        if (!email || !email.includes('@')) continue;
+        addPart('merchant_email', 'ilike', email);
+        addPart('owner_email', 'ilike', email);
+        addPart('email', 'ilike', email);
+      }
+      return orParts.size === 0 ? '' : `(${Array.from(orParts).join(',')})`;
     };
 
-    for (const s of opts.slugs) {
-      const slug = String(s || '').trim().toLowerCase();
-      if (!slug || slug === 'default' || slug === 'undefined' || slug === 'null') continue;
-      addPart('store_slug', 'ilike', slug);
-      addPart('storeSlug', 'ilike', slug);
-      addPart('vendor_id', 'eq', slug);
-      addPart('owner_id', 'eq', slug);
-      addPart('merchant_id', 'eq', slug);
-    }
-    for (const c of opts.codes) {
-      const code = String(c || '').trim();
-      if (!code) continue;
-      addPart('store_code', 'ilike', code);
-      addPart('storeCode', 'ilike', code);
-      addPart('vendor_id', 'ilike', code);
-      addPart('merchant_id', 'ilike', code);
-    }
-    for (const id of opts.ids) {
-      const idStr = String(id || '').trim();
-      if (!idStr || idStr === 'default' || idStr === 'undefined' || idStr === 'null') continue;
-      for (const col of ['store_id', 'storeId', 'vendor_id', 'vendorId', 'owner_id', 'ownerId', 'merchant_id', 'merchantId', 'seller_id', 'sellerId', 'user_id', 'userId']) {
-        addPart(col, 'eq', idStr);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const orExpr = buildOrExpr();
+      if (!orExpr) return { rows: [], failed: false };
+      const sbRes = await supabaseFetch(
+        `${supabaseUrl}/rest/v1/products?or=${encodeURIComponent(orExpr)}&select=*&limit=500`,
+        supabaseKey,
+      );
+      if (sbRes.ok) {
+        const rows = await sbRes.json().catch(() => null);
+        return { rows: Array.isArray(rows) ? rows : [], failed: !Array.isArray(rows) };
       }
-    }
-    for (const em of opts.emails) {
-      const email = String(em || '').trim().toLowerCase();
-      if (!email || !email.includes('@')) continue;
-      addPart('merchant_email', 'ilike', email);
-      addPart('owner_email', 'ilike', email);
-      addPart('email', 'ilike', email);
-    }
-
-    if (orParts.size === 0) return { rows: [], failed: false };
-    const orExpr = `(${Array.from(orParts).join(',')})`;
-    const sbRes = await supabaseFetch(
-      `${supabaseUrl}/rest/v1/products?or=${encodeURIComponent(orExpr)}&select=*&limit=500`,
-      supabaseKey,
-    );
-    if (!sbRes.ok) {
       const errText = await sbRes.text().catch(() => '');
+      const is42703 = sbRes.status === 400 && /42703|PGRST204|column .* does not exist|could not find the '.*' column/i.test(errText);
+      if (is42703) {
+        const missingCol = parseMissingSupabaseColumn(errText);
+        if (missingCol && !missingSupabaseProductColumns.has(missingCol)) {
+          missingSupabaseProductColumns.add(missingCol);
+          if (!productsSupabase42703Warned) {
+            productsSupabase42703Warned = true;
+            console.warn(
+              '[Server] GET /api/products Supabase fallback: products column missing (42703), caching and retrying once:',
+              missingCol,
+            );
+          }
+          // Rebuild the filter without the rejected column and retry.
+          continue;
+        }
+        // Missing column could not be parsed (or retries exhausted): stop
+        // hammering the endpoint with the same doomed query for a while.
+        productsSupabaseFallbackSkippedUntil = Date.now() + PRODUCTS_SUPABASE_FALLBACK_COOLDOWN_MS;
+        if (!productsSupabase42703Warned) {
+          productsSupabase42703Warned = true;
+          console.warn(
+            '[Server] GET /api/products Supabase fallback: schema mismatch (42703) — skipping fallback for',
+            Math.round(PRODUCTS_SUPABASE_FALLBACK_COOLDOWN_MS / 1000),
+            's',
+          );
+        }
+        return { rows: [], failed: true };
+      }
       console.warn('[Server] GET /api/products Supabase fallback warning:', sbRes.status, errText.slice(0, 200));
       return { rows: [], failed: true };
     }
-    const rows = await sbRes.json().catch(() => null);
-    return { rows: Array.isArray(rows) ? rows : [], failed: !Array.isArray(rows) };
+    return { rows: [], failed: true };
   } catch (err: any) {
     console.warn('[Server] GET /api/products Supabase fallback error:', err?.message || err);
     return { rows: [], failed: true };
@@ -9420,7 +9573,10 @@ async function resolveStoreRecordFlexible(ref: string): Promise<Record<string, u
    * RLS rejects with 401: the exact console errors reported.
    */
   try {
-    await connectToMongoDB().catch(() => undefined);
+    // Reuse the canonical primary handle so shippingConfig (and the
+    // deliveryZones it carries) is read from the same live pool without a
+    // second connect/pool stall on every storefront or dashboard load.
+    const db = await getCanonicalPrimaryDb(ORDERS_DB_NAME).catch(() => null);
     const lower = clean.toLowerCase();
     const orClauses: any[] = [
       { store_slug: lower },
@@ -9433,20 +9589,45 @@ async function resolveStoreRecordFlexible(ref: string): Promise<Record<string, u
       { email: { $regex: `^${escapeStoreRefRegex(lower)}@`, $options: 'i' } },
     ];
     if (isUuidLike(clean)) orClauses.push({ id: clean }, { _id: clean }, { store_id: clean });
-
-    const storeDbs = await getAllTenantDbs().catch(() => [] as any[]);
+    if (db) {
+      const storeDoc = await withDeadline(
+        (db.collection('stores') as any).findOne({ $or: orClauses }),
+        2000,
+        null,
+      );
+      if (storeDoc) return canonicalizeThemeConfig(storeDoc as Record<string, unknown>);
+      const merchDoc = await withDeadline(
+        (db.collection('merchants') as any).findOne({ $or: orClauses }),
+        2000,
+        null,
+      );
+      if (merchDoc) return canonicalizeThemeConfig(merchDoc as Record<string, unknown>);
+    }
+    // Fall back to the tenant-pool enumeration only when the canonical handle
+    // did not answer the store (keeps the multi-cluster behaviour intact).
+    const storeDbs = await withDeadline(getAllTenantDbs(), 2000, [] as any[]).catch(() => [] as any[]);
     for (const storeDb of storeDbs) {
+      if (storeDb && (storeDb as any).__isEmpty === true) continue;
+      if (storeDb === db) continue;
       try {
-        const storeDoc = await (storeDb.collection('stores') as any).findOne({ $or: orClauses });
+        const storeDoc = await withDeadline(
+          (storeDb.collection('stores') as any).findOne({ $or: orClauses }),
+          1500,
+          null,
+        );
         if (storeDoc) return canonicalizeThemeConfig(storeDoc as Record<string, unknown>);
-        const merchDoc = await (storeDb.collection('merchants') as any).findOne({ $or: orClauses });
+        const merchDoc = await withDeadline(
+          (storeDb.collection('merchants') as any).findOne({ $or: orClauses }),
+          1500,
+          null,
+        );
         if (merchDoc) return canonicalizeThemeConfig(merchDoc as Record<string, unknown>);
       } catch (lookupErr: any) {
         console.warn('[Server] resolveStoreRecordFlexible mongo cluster warning:', lookupErr?.message || lookupErr);
       }
     }
-  } catch (e: any) {
-    console.warn('[Server] resolveStoreRecordFlexible mongo warning:', e?.message || e);
+  } catch (lookupErr: any) {
+    console.warn('[Server] resolveStoreRecordFlexible mongo warning:', lookupErr?.message || lookupErr);
   }
 
   // 4. Last resort — return the resolved identity envelope so the client still
@@ -15854,11 +16035,12 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
 // their delivery zones were saved when nothing reached the database.
   let mongoOk = false;
   let mongoErr: any = null;
+  let writeDb: any = null;
   try {
-    if (!isMongoReady()) {
-      await connectToMongoDB();
-    }
-    if (isMongoReady() && mongoose.connection.db) {
+    // Reuse the canonical primary handle so the shippingConfig / deliveryZones
+    // save lands on the same live pool the reads use — no reconnect stall on reload.
+    writeDb = await getCanonicalPrimaryDb(ORDERS_DB_NAME).catch(() => null);
+    if (writeDb) {
       const orClauses: any[] = [
         { store_slug: slug },
         { storeSlug: slug },
@@ -15962,11 +16144,11 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
 
       const update: Record<string, any> = { $set };
       if (Object.keys($unset).length) update.$unset = $unset;
-      const storesResult: any = await (mongoose.connection.db.collection('stores') as any)
+      const storesResult: any = await (writeDb.collection('stores') as any)
         .updateOne({ $or: orClauses }, update);
 
       if (!storesResult?.matchedCount) {
-        const merchResult: any = await (mongoose.connection.db.collection('merchants') as any)
+        const merchResult: any = await (writeDb.collection('merchants') as any)
           .updateOne({ $or: [{ store_slug: slug }, { storeSlug: slug }] }, update);
 
         // Neither collection holds this store yet (a brand-new merchant whose
@@ -15975,7 +16157,7 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
         // and every value reverted to a default on the next load. Create the
         // row under the canonical identity so the write always lands.
         if (!merchResult?.matchedCount) {
-          await (mongoose.connection.db.collection('stores') as any).updateOne(
+          await (writeDb.collection('stores') as any).updateOne(
             { store_slug: slug },
             {
               $set: { ...$set, store_slug: slug, storeSlug: slug },
@@ -23979,40 +24161,22 @@ app.get('/api/orders', async (req, res) => {
         return null;
       }
       /*
-       * ONE RETRY ON A TRANSIENT CONNECTION FAILURE.
+       * REUSE THE CANONICAL PRIMARY HANDLE — NO SECOND ATTEMPT STALL.
        *
-       * A brief Atlas/driver blip (server selection timeout, a dropped socket)
-       * used to be reported immediately as "degraded", so the dashboard kept its
-       * old (empty) list and the merchant saw no orders even though every row was
-       * stored. One short retry converts that blip into a normal, populated answer;
-       * a genuinely down database still fails fast (each attempt is bounded by
-       * serverSelectionTimeoutMS).
+       * The old loop ran `connectToMongoDB()` AND a `ping` TWICE (`attempt 1/2`,
+       * then `attempt 2/2`) on every `/api/orders` load, adding a second
+       * connect/ping stall even when the primary pool was already alive. One
+       * connect attempt (which reuses the single shared in-flight promise) plus
+       * the live native handle is enough; `ensureTenantDbs` in parallel holds
+       * the same canonical pool open.
        */
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          await connectToMongoDB();
-          /*
-           * `readyState === 1` IS NOT ENOUGH.
-           *
-           * The shared pool can report READY while its client is still opening
-           * sockets (mongoose opens the pool lazily), and every query on that
-           * client then throws "Client must be connected before running
-           * operations". One cheap command through the SAME handle proves it is
-           * usable; if it is not, the dedicated primary pool below still answers.
-           */
-          const db = mongoose.connection.readyState === 1 ? mongoose.connection.db : null;
-          if (db) {
-            await db.command({ ping: 1 });
-            return db;
-          }
-        } catch (dbErr: any) {
-          console.warn(
-            `[Server] GET /api/orders DB connection warning (attempt ${attempt + 1}/2):`,
-            dbErr?.message || dbErr,
-          );
-        }
+      try {
+        await connectToMongoDB();
+        return await getCanonicalPrimaryDb(ORDERS_DB_NAME);
+      } catch (dbErr: any) {
+        console.warn('[Server] GET /api/orders DB connection warning:', dbErr?.message || dbErr);
+        return null;
       }
-      return null;
     })();
 
     const getTenantDbsOnce = async () => {
@@ -24035,6 +24199,21 @@ app.get('/api/orders', async (req, res) => {
      * call re-opens the pools.
      */
     const ensureTenantDbs = async (): Promise<any[]> => {
+      /*
+       * REUSE THE CANONICAL PRIMARY HANDLE ONCE IT IS LIVE — NO EXTRA POOL WAITS.
+       *
+       * `getAllTenantDbs()` opens/awaits the tenant pools (and on a cold start a
+       * second `connectToDatabase()` handshake) and pings every handle. Running
+       * that unconditionally on `/api/orders` stacked pool stalls in front of
+       * the query. When the primary pool is already warm (the common case),
+       * return the live native handle immediately and skip the enumeration.
+       */
+      const livePrimary = await Promise.race([
+        getCanonicalPrimaryDb(ORDERS_DB_NAME).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 50)),
+      ]);
+      if (livePrimary) return [livePrimary];
+
       const isUsable = async (handles: any[]): Promise<boolean> => {
         const probe = Array.isArray(handles) ? handles.find(Boolean) : null;
         if (!probe) return false;
@@ -31473,8 +31652,9 @@ app.get('/api/customers', async (req, res) => {
   try {
     if (!MONGODB_URI) return res.status(200).json([]);
     try {
-      await connectToMongoDB();
-      if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) return res.status(200).json([]);
+      // Reuse the canonical primary handle — no second pool open per request.
+      const db = await getCanonicalPrimaryDb(ORDERS_DB_NAME);
+      if (!db) return res.status(200).json([]);
       const storeRef = String(
         (req.query.store_slug as string) ||
         (req.query.storeSlug as string) ||
@@ -31488,7 +31668,7 @@ app.get('/api/customers', async (req, res) => {
         ''
       ).trim();
       const query = storeRef ? await buildOrderQuery(storeRef) : {};
-      const rows = await (mongoose.connection.db.collection(CUSTOMERS_COLLECTION) as any)
+      const rows = await (db.collection(CUSTOMERS_COLLECTION) as any)
         .find(query || {})
         .sort({ created_at: -1 })
         .limit(1000)
@@ -31510,11 +31690,12 @@ app.get('/api/customers/:storeRef', async (req, res) => {
   try {
     if (!MONGODB_URI) return res.status(200).json([]);
     try {
-      await connectToMongoDB();
-      if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) return res.status(200).json([]);
+      // Reuse the canonical primary handle — no second pool open per request.
+      const db = await getCanonicalPrimaryDb(ORDERS_DB_NAME);
+      if (!db) return res.status(200).json([]);
       const storeRef = String(req.params.storeRef || '').trim();
       const query = await buildOrderQuery(storeRef);
-      const rows = await (mongoose.connection.db.collection(CUSTOMERS_COLLECTION) as any)
+      const rows = await (db.collection(CUSTOMERS_COLLECTION) as any)
         .find(query || {})
         .sort({ created_at: -1 })
         .limit(1000)
