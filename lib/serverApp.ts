@@ -1803,7 +1803,12 @@ function withMongoOperationDeadline<T = any>(promise: Promise<T>, ms: number = M
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(new Error(`MongoDB operation timed out after ${ms}ms`));
+      const timeoutErr: any = new Error(`MongoDB operation timed out after ${ms}ms`);
+      // Tagged so the route can classify a TIMEOUT as an outage (503 +
+      // retry hint) rather than a "database rejected the write".
+      timeoutErr.name = 'MongoOperationTimeoutError';
+      timeoutErr.code = 'MONGO_OPERATION_TIMEOUT';
+      reject(timeoutErr);
     }, Math.max(1, ms));
     if (timer && typeof (timer as any).unref === 'function') (timer as any).unref();
     promise.then(
@@ -10166,7 +10171,6 @@ app.post('/api/stores/update', async (req, res) => {
     // Captured from the write block so the shipping persist below can pass the
     // just-updated store record as a hint (avoiding a re-lookup round trip).
     let matchedForShipping: any = null;
-    let setDocForShipping: any = null;
     const primaryWrite = await resolvePrimaryWriteDb(ORDERS_DB_NAME);
     if (!primaryWrite.db) {
       const retryAfterMs = primaryWrite.retryAfterMs ?? 2000;
@@ -10250,7 +10254,6 @@ app.post('/api/stores/update', async (req, res) => {
             storeSlug: storeSlug || m.storeSlug,
             updated_at: new Date(),
           };
-          setDocForShipping = setDoc;
 
           if (Object.keys(setDoc).length <= 3) {
             console.warn('[Server] /api/stores/update: nothing to update after sanitizing the patch.');
@@ -10286,10 +10289,38 @@ app.post('/api/stores/update', async (req, res) => {
             const slugImmutableSet: Record<string, any> = { ...setDoc };
             delete slugImmutableSet.store_slug;
             delete slugImmutableSet.storeSlug;
+            /*
+             * PROJECT ONLY THE SMALL FIELDS WE ACTUALLY READ BACK.
+             *
+             * `returnDocument: 'before'` without a projection returns the
+             * ENTIRE pre-image. These store documents carry embedded base64
+             * logos / theme images — `mystore` is ~745 KB and `sadiyastore`
+             * ~3.9 MB — so transferring it over the Atlas link took ~9 s by
+             * itself and was the operation that hit the 12 s write deadline
+             * ("MongoDB operation timed out after 12000ms"). We only need the
+             * identity fields (slug check) and the shipping config fields (for
+             * the hint passed to `writeStoreConfig`).
+             */
             const matched: any = await withMongoOperationDeadline(writeDb.collection('stores').findOneAndUpdate(
               { $or: filterOr },
               { $set: slugImmutableSet },
-              { returnDocument: 'before' },
+              {
+                returnDocument: 'before',
+                projection: {
+                  store_slug: 1,
+                  storeSlug: 1,
+                  shippingConfig: 1,
+                  shipping_config: 1,
+                  deliveryZones: 1,
+                  sub_dhaka_areas: 1,
+                  sub_districts: 1,
+                  inside_dhaka_fee: 1,
+                  outside_dhaka_fee: 1,
+                  sub_dhaka_fee: 1,
+                  base_city: 1,
+                  base_district: 1,
+                },
+              },
             ));
 
             if (matched) {
@@ -10387,14 +10418,15 @@ app.post('/api/stores/update', async (req, res) => {
               // Reuse the canonical shipping normaliser + persistence path so
               // shippingConfig and the deliveryZones/sub-areas it carries are
               // written under the same shape `readStoreConfig('shipping')`
-              // reads back on reload. Pass the just-updated store record as a
-              // hint so it does not re-run a full store lookup (one fewer
-              // round trip on a high-latency link).
+              // reads back on reload. Pass the pre-image (old stored config) as
+              // a hint so it does not re-run a full store lookup — the fallback
+              // for fields absent from a partial patch is the PREVIOUS stored
+              // value, which is exactly what `matchedRow` holds.
               const matchedRow: any = matchedForShipping;
               const persisted = await writeStoreConfig('shipping', shippingTargetSlug, {
                 ...(shippingPatch || {}),
                 ...(shippingSubAreas ? { subDhakaAreas: shippingSubAreas } : {}),
-              }, matchedRow ? { ...matchedRow, ...(setDocForShipping || {}) } : undefined);
+              }, matchedRow || undefined);
               // Verify: read the document back from the SAME canonical handle.
               const verifyDoc = await withDeadline(
                 writeDb.collection('stores').findOne(
@@ -10424,14 +10456,22 @@ app.post('/api/stores/update', async (req, res) => {
           }
         }
       } catch (mongoErr: any) {
-        // Classify the failure: a topology/connectivity error is a DB outage
-        // (503 + retry hint); anything else is a write failure on a reachable DB.
-        const isTopologyErr = isMongoTopologyClosedError(mongoErr) || resetConnectionOnError(mongoErr);
+        // Classify the failure: a topology/connectivity error OR an operation
+        // timeout is a DB outage (503 + retry hint); anything else is a write
+        // failure on a reachable DB.
+        const isOperationTimeout =
+          String(mongoErr?.code || '') === 'MONGO_OPERATION_TIMEOUT'
+          || mongoErr?.name === 'MongoOperationTimeoutError'
+          || /operation timed out/i.test(String(mongoErr?.message || ''));
+        const isTopologyErr = isOperationTimeout
+          || isMongoTopologyClosedError(mongoErr)
+          || resetConnectionOnError(mongoErr);
         mongoUnavailableReason = mongoErr?.message || String(mongoErr);
         const underlyingCode = String(mongoErr?.code ?? mongoErr?.codeName ?? mongoErr?.name ?? '').trim() || undefined;
         console.error('[Server] POST /api/stores/update MongoDB write error:', {
           code: underlyingCode,
           topology: isTopologyErr,
+          timeout: isOperationTimeout,
           message: mongoUnavailableReason,
           store_slug: storeSlug || null,
         });
@@ -10441,11 +10481,15 @@ app.post('/api/stores/update', async (req, res) => {
         }
         return res.status(503).json({
           ok: false,
-          code: isTopologyErr ? 'DB_UNAVAILABLE' : 'DB_WRITE_FAILED',
-          error: 'Database write failed. Store changes were not saved.',
-          message: isTopologyErr
-            ? 'Primary database was unreachable. Store changes were not saved — please retry shortly.'
-            : 'Database rejected the write. Store changes were not saved.',
+          code: isOperationTimeout ? 'DB_TIMEOUT' : isTopologyErr ? 'DB_UNAVAILABLE' : 'DB_WRITE_FAILED',
+          error: isOperationTimeout
+            ? 'Database operation timed out. Store changes are still being saved — please refresh shortly.'
+            : 'Database write failed. Store changes were not saved.',
+          message: isOperationTimeout
+            ? 'Primary database operation timed out. The write may still complete — refresh in a moment before retrying.'
+            : isTopologyErr
+              ? 'Primary database was unreachable. Store changes were not saved — please retry shortly.'
+              : 'Database rejected the write. Store changes were not saved.',
           detail: mongoUnavailableReason,
           errorCode: underlyingCode,
           ...(retryAfterMs ? { retryAfterMs } : {}),
