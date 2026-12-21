@@ -1451,11 +1451,29 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
   const handleIsPrimaryCluster = (db: any): boolean => {
     if (!primaryHost) return true;
     try {
-      const hosts = (db?.client?.options?.hosts || db?.client?.s?.options?.hosts || [])
-        .map((h: any) => String(h).toLowerCase());
+      // The driver may list hosts as strings OR as `{ host, port, isIPv6 }`
+      // objects (mongodb v6). Normalising both is essential — `String(obj)`
+      // yields `[object Object]` and made every healthy primary look foreign.
+      const hostNamesOf = (raw: any): string[] =>
+        (Array.isArray(raw) ? raw : [])
+          .map((h: any) => String(typeof h === 'string' ? h : (h?.host ?? h?.hostname ?? '')).toLowerCase().replace(/\.+$/, ''))
+          .filter(Boolean);
+      const hosts = hostNamesOf(db?.client?.options?.hosts || db?.client?.s?.options?.hosts);
       if (hosts.length === 0) return true; // cannot tell — rely on the configured canonical URI
-      const primaryHosts = primaryHost.split(',').map((h) => h.toLowerCase());
-      return primaryHosts.some((ph) => hosts.some((h) => h === ph || h.startsWith(ph.split('.')[0])));
+      const primaryHosts = primaryHost.split(',').map((h) => h.toLowerCase().replace(/\.+$/, ''));
+      // an EXACT host match is enough
+      if (primaryHosts.some((ph) => hosts.some((h) => h === ph))) return true;
+      // An Atlas `+srv` URI names the CLUSTER LABEL (`cluster0.ww9xpcc.mongodb.net`)
+      // while the driver reports SHARD hosts (`ac-io1mauf-shard-00-00.ww9xpcc.mongodb.net`)
+      // — they share the parent domain (`ww9xpcc.mongodb.net`). Comparing that
+      // parent domain handles both the raw `+srv` connection and the DoH/nslookup
+      // seed-list rewrite (which the local/Windows path always uses).
+      const parentOf = (h: string): string => {
+        const parts = h.split('.');
+        return parts.length > 1 ? parts.slice(1).join('.') : h;
+      };
+      const primaryParents = primaryHosts.map(parentOf).filter(Boolean);
+      return primaryParents.some((pp) => hosts.some((h) => h === pp || h.endsWith(`.${pp}`)));
     } catch {
       return true;
     }
@@ -1483,13 +1501,18 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
   // 4. Cached client/topology is closed or stale: drop the cached promise and
   //    retry ONCE cleanly before failing. `resetConnection()` clears the cached
   //    promise/conn + tenant cache so `connectToDatabase` opens a fresh pool.
+  let lastRetryError: any = null;
   try {
     resetConnection();
     console.warn('[Server] /api/stores/update: cached MongoDB handle was stale — resetting and retrying once.');
-    await withDeadline(connectToDatabase(dbName), MONGO_POOL_BUDGET_MS, undefined as any);
+    // Await the real connect outcome (it bounds itself with
+    // MONGO_CONNECT_DEADLINE_MS) so a genuine failure surfaces its EXACT driver
+    // error/code instead of a silent deadline fallback.
+    await connectToDatabase(dbName);
     db = await probeHandle();
     if (db) return { db };
   } catch (retryErr: any) {
+    lastRetryError = retryErr;
     console.error('[Server] /api/stores/update MongoDB retry failed:', {
       name: retryErr?.name,
       code: retryErr?.code ?? retryErr?.codeName,
@@ -1502,9 +1525,12 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
   const connectionMsg = (() => {
     try { return String(mongoose.connection.readyState); } catch { return 'unknown'; }
   })();
+  const reasonHint = lastRetryError
+    ? String(lastRetryError?.message || lastRetryError)
+    : 'connection reported ready but failed the liveness ping (stale/closed client or wrong cluster)';
   return {
     db: null,
-    error: `Primary MongoDB is not ready after retry (readyState=${connectionMsg}).`,
+    error: `Primary MongoDB is not ready after retry (readyState=${connectionMsg}): ${reasonHint}`,
     errorCode: 'PRIMARY_NOT_READY',
     retryAfterMs: 2000,
   };
@@ -1619,8 +1645,15 @@ const STORE_RESOLVE_BUDGET_MS = 900;
  * budget keeps the response well under Vercel's 30s function timeout: past
  * this the route proceeds with whatever handles it has (or degrades fast)
  * instead of blocking.
+ *
+ * ALWAYS LARGER THAN THE CONNECT DEADLINE: if this fired first the route would
+ * give up on a handshake that was still legitimately completing (a cold SRV
+ * lookup + TLS/auth can take 5–10s) and report the DB as unreachable — the
+ * exact reason `POST /api/stores/update` answered 503 locally while a direct
+ * connection succeeded seconds later. `connectToDatabase` already bounds
+ * itself with `MONGO_CONNECT_DEADLINE_MS`, so this is only a safety ceiling.
  */
-const MONGO_POOL_BUDGET_MS = 7500;
+const MONGO_POOL_BUDGET_MS = MONGO_CONNECT_DEADLINE_MS + 3000;
 
 /**
  * Ceiling for a MongoDB query issued by a read route. A slow cursor must never
@@ -6404,7 +6437,8 @@ async function resolveStoreRefs(ref: string): Promise<ResolvedStoreRefs> {
     const clusterKeyOf = (db: any): string => {
       try {
         const hosts = (db?.client?.options?.hosts || db?.client?.s?.options?.hosts || [])
-          .map((h: any) => String(h).toLowerCase())
+          .map((h: any) => String(typeof h === 'string' ? h : (h?.host ?? h?.hostname ?? '')).toLowerCase())
+          .filter(Boolean)
           .sort()
           .join(',');
         return `${hosts}|${db?.databaseName || ''}`;
@@ -6647,7 +6681,8 @@ export async function getAllTenantDbs(dbName: string = DB_NAME): Promise<any[]> 
     const clusterKey = (db: any): string => {
       try {
         const hosts = (db?.client?.options?.hosts || db?.client?.s?.options?.hosts || [])
-          .map((h: any) => String(h).toLowerCase())
+          .map((h: any) => String(typeof h === 'string' ? h : (h?.host ?? h?.hostname ?? '')).toLowerCase())
+          .filter(Boolean)
           .sort()
           .join(',');
         return `${hosts}|${db?.databaseName || ''}`;
@@ -10000,6 +10035,14 @@ app.post('/api/stores/update', async (req, res) => {
         store_slug: storeSlug || null,
       });
       res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+      // Redacted diagnostics — proves the exact failing condition (missing env
+      // key, stale pool state, runtime) without ever echoing the URI/credentials.
+      const dbDiagnostics = {
+        runtime: process.env.VERCEL || process.env.VERCEL_ENV ? 'serverless' : 'local',
+        hasPrimaryUri: Boolean(readMongoUri('primary')),
+        hasSecondaryUri: Boolean(readMongoUri('secondary')),
+        readyState: (() => { try { return Number(mongoose.connection.readyState); } catch { return -1; } })(),
+      };
       return res.status(503).json({
         ok: false,
         code: 'DB_UNAVAILABLE',
@@ -10008,6 +10051,7 @@ app.post('/api/stores/update', async (req, res) => {
         detail: mongoUnavailableReason,
         errorCode,
         retryAfterMs,
+        diagnostics: dbDiagnostics,
         store_slug: storeSlug,
       });
     }

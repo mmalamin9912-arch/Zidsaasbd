@@ -231,7 +231,10 @@ async function lookupSrvViaHttps(host: string): Promise<string[]> {
     try {
       const res = await fetch(`${endpoint}?name=${encodeURIComponent(`_mongodb._tcp.${host}`)}&type=SRV`, {
         headers: { accept: 'application/dns-json' },
-        signal: AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined,
+        // 3.5s: a 2s cap was too tight on slow/high-latency links and made the
+        // DoH fallback time out on every cold start, leaving the driver with an
+        // unresolvable `+srv` URI (querySrv ECONNREFUSED → 503).
+        signal: AbortSignal.timeout ? AbortSignal.timeout(3500) : undefined,
       });
       if (!res.ok) continue;
       const data: any = await res.json();
@@ -283,7 +286,10 @@ async function lookupSrvViaNslookup(host: string): Promise<string[]> {
     const result = spawnSync(
       process.platform === 'win32' ? 'nslookup.exe' : 'nslookup',
       ['-type=SRV', `_mongodb._tcp.${host}`],
-      { timeout: 2000, windowsHide: true, encoding: 'utf8' },
+      // 5s: `nslookup` regularly needs 2–4s on Windows the first time (cache
+      // warm-up). The old 2s cap aborted it with ETIMEDOUT → empty seeds →
+      // the `+srv` URI was passed to the driver → querySrv ECONNREFUSED → 503.
+      { timeout: 5000, windowsHide: true, encoding: 'utf8' },
     );
     const output = String(result.stdout || '');
     if (!output) return [];
@@ -349,20 +355,28 @@ async function resolveMongoUriForDriver(uri: string): Promise<string> {
 
   // mongodb+srv://user:pass@cluster/db?opts  →  mongodb://user:pass@h1:27017,h2:27017/db?opts&ssl=true
   //
-  // NEVER INVENT `authSource`. `+srv` defaults it to the URI's database (or
-  // `admin`), and Atlas users normally live in `admin` — but a cluster that
-  // authenticates against the DATABASE ITSELF rejects `authSource=admin` with
-  // "Authentication failed". Forcing it here made the primary look permanently
-  // unusable, so every dashboard read silently fell back to the second cluster
-  // (which holds no merchant data). Only the TLS flag is added now; the
-  // driver's own default applies, exactly as for the original `+srv` URI.
+  // PRESERVE THE `+srv` AUTH-SOURCE SEMANTICS.
+  //
+  // A `mongodb+srv://` URI authenticates against `admin` by default, even when
+  // the path names a database (`/zidbdsaas`). Expanding it to a plain
+  // `mongodb://` seed list changes the driver's default: with a database in the
+  // path and no explicit `authSource`, the driver authenticates against
+  // `/zidbdsaas` — where the Atlas user does not exist — and Atlas answers
+  // `bad auth`. That is why locally (where the SRV rewrite is needed on
+  // Windows) every connection failed while Vercel (which resolves SRV itself)
+  // was fine. Only add `authSource=admin` when the URI did not already specify
+  // one, so an explicit `authSource=…` from the caller is left untouched.
   const replaced = uri.replace(/^mongodb\+srv:\/\//i, 'mongodb://').replace(`@${host}`, `@${usableSeeds.join(',')}`);
   const withTls = /[?&](ssl|tls)=/i.test(replaced)
     ? replaced
     : `${replaced}${replaced.includes('?') ? '&' : '?'}ssl=true`;
-  console.log(`[MongoDB] SRV lookup for ${host} refused by the host resolver; using DNS-over-HTTPS seed list (${seeds.length} hosts).`);
-  resolvedUriCache.set(uri, withTls);
-  return withTls;
+  const hasAuthSource = /[?&]authSource=/i.test(withTls);
+  const withAuthSource = hasAuthSource
+    ? withTls
+    : `${withTls}${withTls.includes('?') ? '&' : '?'}authSource=admin`;
+  console.log(`[MongoDB] SRV lookup for ${host} refused by the host resolver; using DNS-over-HTTPS seed list (${seeds.length} hosts)${hasAuthSource ? '' : ' with authSource=admin'} .`);
+  resolvedUriCache.set(uri, withAuthSource);
+  return withAuthSource;
 }
 
 export const mongooseConnectionPromise: Promise<typeof mongoose> | null = null;
@@ -394,10 +408,31 @@ export const mongooseConnectionPromise: Promise<typeof mongoose> | null = null;
  */
 export const MONGO_SERVER_SELECTION_TIMEOUT_MS = 5000;
 export const MONGO_CONNECT_TIMEOUT_MS = 5000;
+/** Per-attempt server-selection ceiling: allow a cold Atlas handshake to finish. */
+export const MONGO_SERVER_SELECTION_SERVERLESS_TIMEOUT_MS = 8000;
+export const MONGO_SERVER_SELECTION_LOCAL_TIMEOUT_MS = 12000;
 export const MONGO_SOCKET_TIMEOUT_MS = 10000;
 export const MONGO_WAIT_QUEUE_TIMEOUT_MS = 5000;
 export const MONGO_MAX_IDLE_TIME_MS = 10000;
-export const MONGO_CONNECT_DEADLINE_MS = 6500;
+/**
+ * Hard ceiling for one connection handshake.
+ *
+ * 6.5s was too tight whenever a cold start also needs the SRV→DoH/nslookup
+ * seed lookup (~2–4s on Windows) AND the Atlas TLS + auth handshake (~4–5s):
+ * the deadline fired before `mongoose.connect()` could finish, `connectToDatabase`
+ * threw `… timed out after 6500ms`, and `POST /api/stores/update` answered 503
+ * even though the cluster was reachable (GET routes relied on a different
+ * ready-flag and answered 200).
+ *
+ * Serverless keeps a bounded ceiling (still well under the 30s function limit);
+ * a non-serverless dev/Node host may take longer on a cold DNS lookup, so it
+ * gets a larger window.
+ */
+const MONGO_CONNECT_DEADLINE_SERVERLESS_MS = 12000;
+const MONGO_CONNECT_DEADLINE_LOCAL_MS = 20000;
+export const MONGO_CONNECT_DEADLINE_MS = (process.env.VERCEL || process.env.VERCEL_ENV)
+  ? MONGO_CONNECT_DEADLINE_SERVERLESS_MS
+  : MONGO_CONNECT_DEADLINE_LOCAL_MS;
 const MONGO_TRANSIENT_COOLDOWN_MS = 5 * 1000;
 const MONGO_AUTH_COOLDOWN_MS = 60 * 1000;
 const MONGO_IDLE_PING_THRESHOLD_MS = 30 * 1000;
@@ -416,7 +451,9 @@ export function getConnectionOpts(dbName: string) {
     // Bounded socket timeout: a stalled socket must never hold a serverless
     // request open until Vercel's 30s function ceiling kills it.
     socketTimeoutMS: MONGO_SOCKET_TIMEOUT_MS,
-    serverSelectionTimeoutMS: MONGO_SERVER_SELECTION_TIMEOUT_MS,
+    serverSelectionTimeoutMS: isServerless
+      ? MONGO_SERVER_SELECTION_SERVERLESS_TIMEOUT_MS
+      : MONGO_SERVER_SELECTION_LOCAL_TIMEOUT_MS,
     heartbeatFrequencyMS: 10000,
     waitQueueTimeoutMS: MONGO_WAIT_QUEUE_TIMEOUT_MS,
     retryWrites: true,
