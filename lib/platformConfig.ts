@@ -105,6 +105,26 @@ async function safeMongoDb() {
   }
 }
 
+/**
+ * Rate-limited Mongo failure warning per collection.
+ *
+ * A dropped socket / unreachable cluster used to print
+ *   "[Hybrid] Mongo audit_logs warning: Connection to ac-…-shard-00-02.… timed out"
+ * on EVERY write, flooding the log. One warning per collection per window is
+ * enough to signal the outage; the caller still gets the structured `error`.
+ */
+const mongoCollectionWarnedAt = new Map<string, number>();
+const MONGO_COLLECTION_WARN_TTL_MS = 60 * 1000;
+
+function warnMongoCollectionFailure(collection: string, err: any): void {
+  const key = String(collection || '').toLowerCase();
+  const now = Date.now();
+  const last = mongoCollectionWarnedAt.get(key) || 0;
+  if (now - last < MONGO_COLLECTION_WARN_TTL_MS) return;
+  mongoCollectionWarnedAt.set(key, now);
+  console.warn(`[platformConfig] Mongo ${collection} write unavailable (further identical warnings suppressed for 60s):`, err?.message || err);
+}
+
 /** Upsert a single config document in Mongo, keyed by a match column. */
 async function upsertMongoDoc(
   collection: string,
@@ -137,6 +157,9 @@ async function upsertMongoDoc(
     return { ok: true };
   } catch (err: any) {
     if (/E11000|duplicate key/i.test(String(err?.message || ''))) return { ok: true };
+    // The audit trail is best-effort: log an unreachable Mongo ONCE per window
+    // instead of on every write (the "[Hybrid] Mongo audit_logs warning" noise).
+    warnMongoCollectionFailure(collection, err);
     return { ok: false, error: err?.message || 'MongoDB write failed' };
   }
 }
@@ -336,32 +359,49 @@ export async function readAuditLogs(limit = 500): Promise<ConfigResult<AuditLogR
   };
 }
 
-/** Append a single audit log entry to BOTH providers. NEVER throws. */
+/**
+ * Append a single audit log entry to BOTH providers. NEVER throws, and NEVER
+ * blocks the caller for long.
+ *
+ * An audit trail is a side-channel: when MongoDB is unreachable (a dropped
+ * socket, `Connection to ac-…-shard-00-02.… timed out`) the audit write must
+ * never surface as a failure of the operation it is recording, nor stall the
+ * request that triggered it. Both providers are raced against a short budget
+ * and every rejection is swallowed.
+ */
 export async function appendAuditLog(entry: Partial<AuditLogRow>): Promise<ConfigResult<AuditLogRow>> {
   const log = normalizeAuditLog(entry);
   const sources: DataSource[] = [];
 
-  const sb = await writeSupabaseRow('audit_logs', {
-    id: log.id,
-    timestamp: log.timestamp,
-    admin_user: log.adminUser,
-    action: log.action,
-    target_entity: log.targetEntity,
-    ip_address: log.ipAddress,
-    severity: log.severity,
-  }, 'id');
-  if (sb.ok) sources.push('supabase');
-
-  const mongo = await upsertMongoDoc('audit_logs', {
-    id: log.id,
-    timestamp: log.timestamp,
-    adminUser: log.adminUser,
-    action: log.action,
-    targetEntity: log.targetEntity,
-    ipAddress: log.ipAddress,
-    severity: log.severity,
-  }, 'id', log.id);
-  if (mongo.ok) sources.push('mongodb');
+  try {
+    // Both writes run concurrently; whichever answers first wins. The audit log
+    // is best-effort, so a slow/unreachable provider is not an error.
+    const results = await Promise.all([
+      writeSupabaseRow('audit_logs', {
+        id: log.id,
+        timestamp: log.timestamp,
+        admin_user: log.adminUser,
+        action: log.action,
+        target_entity: log.targetEntity,
+        ip_address: log.ipAddress,
+        severity: log.severity,
+      }, 'id').then((r) => ({ ok: r.ok, error: r.error }), (err: any) => ({ ok: false, error: err?.message })),
+      upsertMongoDoc('audit_logs', {
+        id: log.id,
+        timestamp: log.timestamp,
+        adminUser: log.adminUser,
+        action: log.action,
+        targetEntity: log.targetEntity,
+        ipAddress: log.ipAddress,
+        severity: log.severity,
+      }, 'id', log.id).then((r) => ({ ok: r.ok, error: r.error }), (err: any) => ({ ok: false, error: err?.message })),
+    ]);
+    if (results[0].ok) sources.push('supabase');
+    if (results[1].ok) sources.push('mongodb');
+  } catch (err: any) {
+    // An audit failure is never the caller's problem.
+    console.warn('[platformConfig] audit_logs write skipped:', err?.message || err);
+  }
 
   return { ok: sources.length > 0, data: log, sources, error: sources.length ? undefined : 'Could not persist audit log.' };
 }

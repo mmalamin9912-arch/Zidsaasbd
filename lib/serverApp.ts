@@ -1828,6 +1828,29 @@ function withMongoOperationDeadline<T = any>(promise: Promise<T>, ms: number = M
   });
 }
 
+/**
+ * Is this a MongoDB failure a single retry after a fresh connection could
+ * plausibly fix? Closed/stale topology, dropped sockets, server-selection and
+ * wait-queue timeouts, and the client-side operation deadline. A genuine
+ * write rejection (duplicate key, cast, auth) is deliberately NOT retryable.
+ */
+function isRetryableMongoWriteError(err: any): boolean {
+  if (!err) return false;
+  if (String(err?.code || '') === 'MONGO_OPERATION_TIMEOUT') return true;
+  if (err?.name === 'MongoOperationTimeoutError') return true;
+  if (isMongoTopologyClosedError(err)) return true;
+  const msg = String(err?.message || '');
+  return /client must be connected|connection .*closed|topology is closed|server selection timed out|wait queue timeout|socket closed|ECONNRESET|ETIMEDOUT|timed out/i.test(msg);
+}
+
+/** Small non-blocking sleep for the retry backoff. */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, Math.max(0, ms));
+    if (t && typeof (t as any).unref === 'function') (t as any).unref();
+  });
+}
+
 /** Pull `sort` + `limit` down to the driver so a collection never loads whole. */
 async function readMongoProductsLimited(
   db: any,
@@ -7426,6 +7449,35 @@ function parseMissingSupabaseColumn(errText: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
+/**
+ * Columns PostgREST has already rejected for a table (cached per process).
+ *
+ * Used to strip known-missing keys from a mirror payload BEFORE sending, so the
+ * same 42703 column is never re-sent (and re-warned) on every save.
+ */
+const mirrorKnownMissingColumns = new Map<string, Set<string>>();
+
+function rememberMirrorMissingColumn(table: string, column: string): void {
+  const key = String(table || '').toLowerCase();
+  const set = mirrorKnownMissingColumns.get(key) || new Set<string>();
+  set.add(String(column || '').toLowerCase());
+  mirrorKnownMissingColumns.set(key, set);
+}
+
+function mirrorColumnIsMissing(table: string, column: string): boolean {
+  const set = mirrorKnownMissingColumns.get(String(table || '').toLowerCase());
+  return Boolean(set && set.has(String(column || '').toLowerCase()));
+}
+
+/** Drop columns already known to be missing from `table` from a mirror body. */
+function stripMirrorKnownMissing(table: string, body: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = { ...body };
+  for (const key of Object.keys(out)) {
+    if (mirrorColumnIsMissing(table, key)) delete out[key];
+  }
+  return out;
+}
+
 async function querySupabaseProductsForStore(opts: {
   slugs: Iterable<string>;
   codes: Iterable<string>;
@@ -10204,8 +10256,21 @@ app.post('/api/stores/update', async (req, res) => {
       });
     }
     {
-      const writeDb: any = primaryWrite.db;
-      try {
+      // Reassigned on the retry path so the shipping verify below reads from a
+      // live handle (the original belongs to the closed topology).
+      let writeDb: any = primaryWrite.db;
+
+      /*
+       * ONE RETRY ON A CLOSED / TRANSIENT TOPOLOGY.
+       *
+       * A single dropped socket ("Connection to ac-…-shard-00-02.… timed out",
+       * "Client must be connected before running operations") fails the whole
+       * write — and even though the app auto-reconnects a moment later, the
+       * merchant sees an intermittent 503. When the failure is a retryable
+       * connectivity error (NOT a write rejection), reset the cached
+       * connection, wait 250ms and redo the whole write once before giving up.
+       */
+      const runStoresWrite = async (dbHandle: any): Promise<{ matched: any; inserted: boolean; targetSlug: string }> => {
         const filterOr: any[] = [];
         // Exact full-string equality for email (never a regex/wildcard), so an
         // update can only ever address the row whose email matches verbatim.
@@ -10216,180 +10281,154 @@ app.post('/api/stores/update', async (req, res) => {
         if (storeSlug) filterOr.push({ store_slug: storeSlug }, { storeSlug });
         if (storeId) filterOr.push({ id: storeId }, { store_id: storeId });
 
-        if (filterOr.length > 0) {
-          // PARTIAL UPDATE ($set), never a whole-document replace.
-          //
-          // The client sends back a merchant object it previously READ from the
-          // API, so it still carries `_id` (Mongo error 66 on $set) AND stale /
-          // absent section keys. A plain `$set` of top-level fields is correct:
-          // fields the patch does not mention (e.g. `theme_config.slides`,
-          // `theme_config.addedSections`, video/custom blocks) are left untouched
-          // instead of being wiped.
-          const cleanPatch = sanitizeMongoPatch(cleanMerchant);
-          delete cleanPatch._id;
+        if (filterOr.length === 0) return { matched: null, inserted: false, targetSlug: '' };
 
-          // `themeConfig` / `theme_config` are nested objects edited section by
-          // section. Write them with DOT-NOTATION per leaf key so saving the
-          // Header section can never delete the Page Content / video / custom
-          // block sections the merchant already configured. Keys explicitly set
-          // to `null` are preserved as explicit clears.
-          const flatTheme: Record<string, any> = {};
-          for (const rawKey of ['themeConfig', 'theme_config'] as const) {
-            const tc = cleanPatch[rawKey];
-            if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue;
-            for (const [k, v] of Object.entries(tc as Record<string, any>)) {
-              if (k === '_id') continue;
-              // Force-purge legacy Unsplash demo rows at the DB boundary: any
-              // `galleryImages` write is sanitised, so old demo data can never
-              // round-trip back into MongoDB (see lib/galleryDefaults.ts).
-              flatTheme[`${rawKey}.${k}`] = k === 'galleryImages' ? sanitizeGalleryImages(v) : v;
-            }
-            delete cleanPatch[rawKey];
+        // PARTIAL UPDATE ($set), never a whole-document replace.
+        const cleanPatch = sanitizeMongoPatch(cleanMerchant);
+        delete cleanPatch._id;
+
+        // `themeConfig` / `theme_config` are nested objects edited section by
+        // section. Write them with DOT-NOTATION per leaf key so saving the
+        // Header section can never delete the Page Content / video / custom
+        // block sections the merchant already configured.
+        const flatTheme: Record<string, any> = {};
+        for (const rawKey of ['themeConfig', 'theme_config'] as const) {
+          const tc = cleanPatch[rawKey];
+          if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue;
+          for (const [k, v] of Object.entries(tc as Record<string, any>)) {
+            if (k === '_id') continue;
+            flatTheme[`${rawKey}.${k}`] = k === 'galleryImages' ? sanitizeGalleryImages(v) : v;
           }
-
-          const setDoc: Record<string, any> = {
-            ...cleanPatch,
-            ...flatTheme,
-            store_slug: storeSlug || m.storeSlug,
-            storeSlug: storeSlug || m.storeSlug,
-            updated_at: new Date(),
-          };
-
-          if (Object.keys(setDoc).length <= 3) {
-            console.warn('[Server] /api/stores/update: nothing to update after sanitizing the patch.');
-          } else {
-            /*
-             * UPDATE FIRST, INSERT ONLY WHEN NOTHING MATCHED (store_slug fix).
-             *
-             * The previous `updateOne({$or: filterOr}, {$set…}, {upsert:true})`
-             * could INSERT a document that reused the patch's `store_slug` while
-             * a DIFFERENT store already owned that slug — the filter matched on
-             * `email`, the insert carried the other store's slug, and Mongo
-             * answered `E11000 duplicate key error … stores.store_slug`. The
-             * save then silently warned and the merchant's change was lost.
-             *
-             * A plain update (no upsert) can only ever touch the rows the
-             * caller identified; the insert path below is reached ONLY when no
-             * row matched, and it refuses to create a second document for a
-             * slug that is already taken.
-             */
-            /*
-             * SINGLE ROUND TRIP: `findOneAndUpdate` returns the pre-image of the
-             * matched row in one call, replacing the previous `findOne` + (after
-             * the slug-immutability check) `updateOne` — two sequential round
-             * trips that, on a high-latency link (~9 s each), were what pushed
-             * the request toward the 30 s ceiling.
-             *
-             * `store_slug`/`storeSlug` are NEVER re-stamped here: the slug is
-             * immutable on this route (see the guard below). They are only
-             * written if the matched row had none at all (rare), handled in a
-             * follow-up update.
-             */
-            const targetSlug = storeSlug || String(m.storeSlug || '').trim().toLowerCase();
-            const slugImmutableSet: Record<string, any> = { ...setDoc };
-            delete slugImmutableSet.store_slug;
-            delete slugImmutableSet.storeSlug;
-            /*
-             * PROJECT ONLY THE SMALL FIELDS WE ACTUALLY READ BACK.
-             *
-             * `returnDocument: 'before'` without a projection returns the
-             * ENTIRE pre-image. These store documents carry embedded base64
-             * logos / theme images — `mystore` is ~745 KB and `sadiyastore`
-             * ~3.9 MB — so transferring it over the Atlas link took ~9 s by
-             * itself and was the operation that hit the 12 s write deadline
-             * ("MongoDB operation timed out after 12000ms"). We only need the
-             * identity fields (slug check) and the shipping config fields (for
-             * the hint passed to `writeStoreConfig`).
-             */
-            const matched: any = await withMongoOperationDeadline(writeDb.collection('stores').findOneAndUpdate(
-              { $or: filterOr },
-              { $set: slugImmutableSet },
-              {
-                returnDocument: 'before',
-                projection: {
-                  store_slug: 1,
-                  storeSlug: 1,
-                  shippingConfig: 1,
-                  shipping_config: 1,
-                  deliveryZones: 1,
-                  sub_dhaka_areas: 1,
-                  sub_districts: 1,
-                  inside_dhaka_fee: 1,
-                  outside_dhaka_fee: 1,
-                  sub_dhaka_fee: 1,
-                  base_city: 1,
-                  base_district: 1,
-                },
-              },
-            ));
-
-            if (matched) {
-              matchedForShipping = matched;
-              const existingSlug = String(
-                matched.store_slug || matched.storeSlug || '',
-              ).trim().toLowerCase();
-              if (existingSlug && targetSlug && existingSlug !== targetSlug) {
-                console.warn('[Server] /api/stores/update: keeping the existing slug', {
-                  kept: existingSlug,
-                  ignored: targetSlug,
-                  email: email || null,
-                });
-              }
-              // Rare: the matched row had NO slug at all — stamp the caller's
-              // slug so the store remains addressable (one extra round trip only
-              // in this uncommon case).
-              if (!existingSlug && targetSlug) {
-                await withMongoOperationDeadline(writeDb.collection('stores').updateOne(
-                  { _id: matched._id },
-                  { $set: { store_slug: targetSlug, storeSlug: targetSlug } },
-                ));
-              }
-              mongoUpdated = true;
-            } else if (targetSlug) {
-              // No row matched the caller's identity. Refuse to insert a
-              // duplicate slug: re-point the update at the row that owns it,
-              // so the merchant's edit lands on their real store record.
-              const slugOwner: any = await withMongoOperationDeadline(writeDb.collection('stores').findOne({
-                $or: [{ store_slug: targetSlug }, { storeSlug: targetSlug }],
-              }));
-              if (slugOwner) {
-                /*
-                 * Same rule as the branch above: this row was found BY its slug,
-                 * so re-stamping that slug is a no-op at best and a corruption at
-                 * worst (it is already `targetSlug`). Dropping the key keeps the
-                 * write from touching a value the caller cannot legitimately set
-                 * on this route.
-                 */
-                const ownerSlug = String(
-                  slugOwner.store_slug || slugOwner.storeSlug || '',
-                ).trim().toLowerCase();
-                const ownerSetDoc: Record<string, any> = { ...setDoc };
-                if (ownerSlug) {
-                  delete ownerSetDoc.store_slug;
-                  delete ownerSetDoc.storeSlug;
-                }
-                await withMongoOperationDeadline(writeDb.collection('stores').updateOne(
-                  { _id: slugOwner._id },
-                  { $set: ownerSetDoc },
-                ));
-                mongoUpdated = true;
-              } else {
-                const insertDoc: Record<string, any> = {
-                  ...sanitizeMongoPatch(cleanMerchant),
-                  store_slug: targetSlug,
-                  storeSlug: targetSlug,
-                  email: email || m.email,
-                  created_at: new Date(),
-                  updated_at: new Date(),
-                };
-                delete insertDoc._id;
-                await withMongoOperationDeadline(writeDb.collection('stores').insertOne(insertDoc));
-                mongoUpdated = true;
-              }
-            }
-          }
+          delete cleanPatch[rawKey];
         }
 
+        const setDoc: Record<string, any> = {
+          ...cleanPatch,
+          ...flatTheme,
+          store_slug: storeSlug || m.storeSlug,
+          storeSlug: storeSlug || m.storeSlug,
+          updated_at: new Date(),
+        };
+
+        if (Object.keys(setDoc).length <= 3) {
+          console.warn('[Server] /api/stores/update: nothing to update after sanitizing the patch.');
+          return { matched: null, inserted: false, targetSlug: '' };
+        }
+
+        /*
+         * SINGLE ROUND TRIP + NARROW PROJECTION.
+         *
+         * `findOneAndUpdate` returns the pre-image in one call. Without a
+         * projection it returns the ENTIRE document — these store docs carry
+         * embedded base64 logos/themes (mystore ~745 KB, sadiyastore ~3.9 MB),
+         * which is what made the write exceed the operation deadline.
+         *
+         * `store_slug`/`storeSlug` are NEVER re-stamped: the slug is immutable
+         * on this route; only a row with no slug at all is stamped.
+         */
+        const targetSlug = storeSlug || String(m.storeSlug || '').trim().toLowerCase();
+        const slugImmutableSet: Record<string, any> = { ...setDoc };
+        delete slugImmutableSet.store_slug;
+        delete slugImmutableSet.storeSlug;
+        const matched: any = await withMongoOperationDeadline(dbHandle.collection('stores').findOneAndUpdate(
+          { $or: filterOr },
+          { $set: slugImmutableSet },
+          {
+            returnDocument: 'before',
+            projection: {
+              store_slug: 1,
+              storeSlug: 1,
+              shippingConfig: 1,
+              shipping_config: 1,
+              deliveryZones: 1,
+              sub_dhaka_areas: 1,
+              sub_districts: 1,
+              inside_dhaka_fee: 1,
+              outside_dhaka_fee: 1,
+              sub_dhaka_fee: 1,
+              base_city: 1,
+              base_district: 1,
+            },
+          },
+        ));
+
+        if (matched) {
+          const existingSlug = String(matched.store_slug || matched.storeSlug || '').trim().toLowerCase();
+          if (existingSlug && targetSlug && existingSlug !== targetSlug) {
+            console.warn('[Server] /api/stores/update: keeping the existing slug', {
+              kept: existingSlug,
+              ignored: targetSlug,
+              email: email || null,
+            });
+          }
+          // Rare: the matched row had NO slug at all — stamp the caller's slug.
+          if (!existingSlug && targetSlug) {
+            await withMongoOperationDeadline(dbHandle.collection('stores').updateOne(
+              { _id: matched._id },
+              { $set: { store_slug: targetSlug, storeSlug: targetSlug } },
+            ));
+          }
+          return { matched, inserted: false, targetSlug };
+        }
+
+        if (!targetSlug) return { matched: null, inserted: false, targetSlug: '' };
+
+        // No row matched the caller's identity. Refuse to insert a duplicate
+        // slug: re-point the update at the row that owns it.
+        const slugOwner: any = await withMongoOperationDeadline(dbHandle.collection('stores').findOne({
+          $or: [{ store_slug: targetSlug }, { storeSlug: targetSlug }],
+        }));
+        if (slugOwner) {
+          const ownerSlug = String(slugOwner.store_slug || slugOwner.storeSlug || '').trim().toLowerCase();
+          const ownerSetDoc: Record<string, any> = { ...setDoc };
+          if (ownerSlug) {
+            delete ownerSetDoc.store_slug;
+            delete ownerSetDoc.storeSlug;
+          }
+          await withMongoOperationDeadline(dbHandle.collection('stores').updateOne(
+            { _id: slugOwner._id },
+            { $set: ownerSetDoc },
+          ));
+          return { matched: slugOwner, inserted: false, targetSlug };
+        }
+        const insertDoc: Record<string, any> = {
+          ...sanitizeMongoPatch(cleanMerchant),
+          store_slug: targetSlug,
+          storeSlug: targetSlug,
+          email: email || m.email,
+          created_at: new Date(),
+          updated_at: new Date(),
+        };
+        delete insertDoc._id;
+        await withMongoOperationDeadline(dbHandle.collection('stores').insertOne(insertDoc));
+        return { matched: null, inserted: true, targetSlug };
+      };
+
+      try {
+        const result = await runStoresWrite(writeDb);
+        matchedForShipping = result.matched;
+        mongoUpdated = true;
+      } catch (firstErr: any) {
+        if (!isRetryableMongoWriteError(firstErr)) throw firstErr;
+        console.warn(
+          '[Server] POST /api/stores/update: retryable MongoDB failure — resetting cached connection and retrying once:',
+          firstErr?.message || String(firstErr),
+        );
+        try {
+          resetConnection();
+        } catch { /* ignore */ }
+        await delay(250);
+        // Re-resolve a FRESH canonical handle: the old `writeDb` belongs to the
+        // closed topology that just failed.
+        const retryPrimary = await resolvePrimaryWriteDb(ORDERS_DB_NAME);
+        if (!retryPrimary.db) throw firstErr;
+        writeDb = retryPrimary.db;
+        const result = await runStoresWrite(writeDb);
+        matchedForShipping = result.matched;
+        mongoUpdated = true;
+      }
+
+      try {
         /*
          * SHIPPING CONFIG / DELIVERY ZONES — EXPLICIT PERSIST + VERIFY.
          *
@@ -16769,7 +16808,10 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
             method: 'PATCH',
             timeoutMs: 3000,
             maxRetries: 2,
-            body: {
+            // Strip columns this process already learned the `stores` table does
+            // not have, so a missing `updated_at` (and friends) is never re-sent
+            // — and re-warned — on every save.
+            body: stripMirrorKnownMissing('stores', {
               // Master COD switch — read back by the storefront to HIDE the COD
               // option entirely when the merchant turns it off.
               is_cod_enabled: codEnabledColumn,
@@ -16793,7 +16835,7 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
               base_district: baseDistrictColumn,
               shipping_config: shippingNext,
               updated_at: new Date().toISOString(),
-            },
+            }),
           },
         );
         // A PATCH that matches NO row returns 204 (ok) and silently updates
@@ -16803,6 +16845,12 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
         // updated" and fall back to an upsert, so the row is created.
         const updatedNothing = sbResult.ok && sbResult.status === 204
           && !sbResult.droppedColumns.length;
+
+        // Cache every column PostgREST just rejected so subsequent saves do not
+        // re-send (and re-warn about) them.
+        for (const dropped of sbResult.droppedColumns) {
+          rememberMirrorMissingColumn('stores', dropped);
+        }
 
         // Only retry INSERT when PATCH actually reported 204 (no row matched) or 404/405.
         // Never block on secondary mirror retries after a timeout/network/auth/5xx failure.
@@ -16843,14 +16891,21 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
         }
 
         // A dropped column means the deployed `stores` table predates the
-        // advance-charge / delivery-fee migration. Never fail silently: say so,
-        // because the storefront is then reading a column that does not exist.
+        // advance-charge / delivery-fee migration. Never fail silently: say so
+        // ONCE per table (cached), because the storefront is then reading a
+        // column that does not exist — and repeating it on every save filled
+        // the log with "columns missing on public.stores — updated_…".
         if (sbResult.droppedColumns.length || updatedNothing) {
-          console.warn(
-            '[Server] shipping Supabase mirror: columns missing on public.stores —',
-            sbResult.droppedColumns.join(', ') || '(row not found, upserted)',
-            '· run supabase/migrations/0013-0019 to enable the delivery-zone columns.',
-          );
+          const cacheKey = `stores:${sbResult.droppedColumns.join(',') || 'row-not-found'}`;
+          const alreadyWarned = mirrorTableBlocked(`miss:${cacheKey}`);
+          if (!alreadyWarned) {
+            blockMirrorTable(`miss:${cacheKey}`, 'schema');
+            console.warn(
+              '[Server] shipping Supabase mirror: columns missing on public.stores —',
+              sbResult.droppedColumns.join(', ') || '(row not found, upserted)',
+              '· run supabase/migrations/0013-0019 to enable the delivery-zone columns. (This warning is cached for 5m.)',
+            );
+          }
         }
         if (!sbResult.ok) {
           const reason = classifyMirrorFailure(sbResult.status, sbResult.detail || '');
