@@ -128,6 +128,7 @@ import {
   awaitMongoReady,
   getMongoDb,
   getLiveMongoDb,
+  isMongoTimeoutError,
   MONGO_CONNECT_DEADLINE_MS,
 } from './db.js';
 import jwt from 'jsonwebtoken';
@@ -1335,7 +1336,18 @@ async function connectToMongoDB() {
       ]).catch(() => undefined);
     }
   } catch (err: any) {
-    resetConnectionOnError(err);
+    /*
+     * ISOLATE TRANSIENT TIME-OUTS FROM GLOBAL STATE.
+     *
+     * A timeout while connecting is a transient "cluster is slow right now"
+     * signal. Tearing down and resetting the shared pool here used to poison
+     * every other route on this warm instance (e.g. a store shipping-config
+     * save after a timed-out analytics read). Only a genuine closed/destroyed
+     * topology warrants resetting the cached connection; a timeout is recorded
+     * as a brief read-only "unreachable" hint (in db.ts) so only read-only
+     * callers fail fast, while this route's caller can retry cleanly.
+     */
+    if (!isMongoTimeoutError(err)) resetConnectionOnError(err);
     console.error('[Server] connectToMongoDB failed:', err?.message || err);
     throw err;
   }
@@ -2803,9 +2815,25 @@ app.get('/api/admin/analytics', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
     const result = await getPlatformAnalytics();
+    /*
+     * GRACEFUL, BOUNDED RESPONSE.
+     *
+     * A successful payload (fresh or cached/stale-served) answers 200. When
+     * the database is genuinely unavailable the endpoint answers 503 with a
+     * well-formed degraded JSON envelope + `retryAfterMs` (and a Retry-After
+     * header) so the dashboard can retry smartly — instead of hanging until
+     * Vercel kills the function with a 504.
+     */
+    if (result.ok === false) {
+      const retryAfterMs = result.retryAfterMs ?? 5000;
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
+      return res.status(503).json({ ...result, retryAfterMs });
+    }
+    if (result.cached) res.setHeader('X-Analytics-Cache', 'stale');
     return res.status(200).json(result);
   } catch (err: any) {
     console.error('[Server] GET /api/admin/analytics error:', err);
+    res.setHeader('Retry-After', '5');
     return res.status(200).json({
       ok: false,
       generatedAt: new Date().toISOString(),
@@ -2821,6 +2849,7 @@ app.get('/api/admin/analytics', async (req, res) => {
       },
       topStores: [],
       recentRenewals: [],
+      retryAfterMs: 5000,
       error: err?.message || 'Could not aggregate platform analytics.',
     });
   }

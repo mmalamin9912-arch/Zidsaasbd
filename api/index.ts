@@ -30,7 +30,13 @@
 export const maxDuration = 30;
 
 import app from '../lib/serverApp.js';
-import { connectToDatabase, describeMongoError, DB_NAME } from '../lib/db.js';
+import {
+  connectToDatabase,
+  describeMongoError,
+  isConnectionTopologyAlive,
+  DB_NAME,
+} from '../lib/db.js';
+import mongoose from 'mongoose';
 
 /**
  * Process-level safety nets. On Vercel a stray unhandled rejection can kill the
@@ -78,7 +84,27 @@ function isStaticCrawlerPath(req: any): boolean {
  * `__vercelMongoCache` here created a second pool per container and exhausted
  * the Atlas M0 connection limit ("too many connections").
  */
-async function ensureMongo(): Promise<{ ok: boolean; error?: string; code?: string }> {
+/**
+ * Routes that are background/analytics reads. They must never make the whole
+ * function wait on a MongoDB handshake: a slow/unreachable Atlas node would
+ * hold the invocation until Vercel's 30s ceiling (504) and also delay the
+ * unrelated config routes that share this warm function. For these paths we
+ * skip the eager `ensureMongo()` connect and rely on the route's own bounded,
+ * cached, fail-fast logic.
+ */
+const NON_BLOCKING_MONGO_PATHS = /^\/(api\/)?admin\/analytics(\/|$)/i;
+
+function isNonBlockingMongoPath(req: any): boolean {
+  const raw = String(req.url || req.path || '/');
+  const pathname = raw.split('?')[0].split('#')[0];
+  return NON_BLOCKING_MONGO_PATHS.test(pathname);
+}
+
+async function ensureMongo(): Promise<{ ok: boolean; error?: string; code?: string; skipped?: boolean }> {
+  // Fast path: a live cached pool needs no handshake at all.
+  if (isConnectionTopologyAlive(mongoose.connection) && mongoose.connection.db) {
+    return { ok: true };
+  }
   try {
     await connectToDatabase(DB_NAME);
     return { ok: true };
@@ -134,6 +160,25 @@ export default async function handler(req: any, res: any) {
       console.error('[api/index] Crawler file error:', err?.message || err);
       if (!res.headersSent) {
         res.status(500).type('text/plain').send('Internal Server Error');
+      }
+      return;
+    }
+  }
+
+  if (isNonBlockingMongoPath(req)) {
+    // Analytics owns its own bounded connect + cache; do not block here.
+    res.setHeader('x-mongodb-status', 'deferred');
+    try {
+      return await expressApp(req, res);
+    } catch (err: any) {
+      console.error('[api/index] Non-blocking Mongo route error:', err?.message || err);
+      if (!res.headersSent) {
+        res.setHeader('Retry-After', '5');
+        return res.status(503).json({
+          ok: false,
+          error: 'Analytics temporarily unavailable — please retry shortly.',
+          retryAfterMs: 5000,
+        });
       }
       return;
     }

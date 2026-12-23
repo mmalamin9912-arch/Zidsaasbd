@@ -131,6 +131,16 @@ type MongooseCache = {
   activeDbName?: string | null;
   /** Set once the single "which cluster is active" warning has been logged. */
   activeClusterWarned?: boolean;
+  /** Set once the primary-active info line has been logged (avoids reconnects spamming). */
+  primaryActiveLogged?: boolean;
+  /**
+   * When a connect attempt failed because the cluster was unreachable/timed
+   * out (NOT an auth/credential error), a SEPARATE short cooldown is recorded
+   * here. Read-only callers (e.g. admin analytics) check this to fail fast
+   * instead of retrying a dead cluster, while explicit writes still get their
+   * own clean reconnect attempt.
+   */
+  unreachableAt?: number | null;
 };
 
 type SecondaryCache = {
@@ -464,11 +474,20 @@ export const mongooseConnectionPromise: Promise<typeof mongoose> | null = null;
  * HTTP 500 in serverless routes. Only the camelCase driver options below are
  * standard and supported by Mongoose 9 / MongoDB driver 6.
  */
+/*
+ * BOUNDED CONNECT TIMEOUTS.
+ *
+ * Unbounded driver defaults (30s server selection / 30s connect) let a single
+ * unreachable Atlas node hold a Vercel function open past its 30s ceiling —
+ * the client saw a 504 for a request that was only ever going to time out.
+ * Everything here is capped in the 5–8s range so a dead cluster fails fast
+ * and deterministically.
+ */
 export const MONGO_SERVER_SELECTION_TIMEOUT_MS = 5000;
 export const MONGO_CONNECT_TIMEOUT_MS = 5000;
 /** Per-attempt server-selection ceiling: allow a cold Atlas handshake to finish. */
-export const MONGO_SERVER_SELECTION_SERVERLESS_TIMEOUT_MS = 8000;
-export const MONGO_SERVER_SELECTION_LOCAL_TIMEOUT_MS = 12000;
+export const MONGO_SERVER_SELECTION_SERVERLESS_TIMEOUT_MS = 6000;
+export const MONGO_SERVER_SELECTION_LOCAL_TIMEOUT_MS = 8000;
 export const MONGO_SOCKET_TIMEOUT_MS = 15000;
 export const MONGO_WAIT_QUEUE_TIMEOUT_MS = 5000;
 /**
@@ -647,6 +666,18 @@ export function describeMongoError(err: unknown): MongoFailure {
   return { code: 'connection_failed', message: 'Database unavailable: could not establish a MongoDB connection.', detail };
 }
 
+/** True when an error is a MongoDB network/server-selection timeout (not auth). */
+export function isMongoTimeoutError(err: unknown): boolean {
+  const name = String((err as any)?.name || '');
+  const msg = String((err as any)?.message || err || '');
+  return (
+    name === 'MongoNetworkTimeoutError' ||
+    name === 'MongoServerSelectionError' ||
+    name === 'MongoExecutionTimeoutError' ||
+    /timed out|timeout|server selection|not responding|ECONNRESET|ETIMEDOUT|ENOTFOUND|querySrv/i.test(msg)
+  );
+}
+
 /** Credentials stripped, so a failure log can never leak the URI. */
 function redactUri(uri: string): string {
   return uri.replace(/\/\/[^@/]*@/, '//***:***@');
@@ -706,6 +737,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
       cached.lastVerifiedAt = Date.now();
       cached.failureAt = null;
       cached.failureMessage = null;
+      cached.unreachableAt = null;
       markReady(true);
       return cached.conn;
     }
@@ -720,6 +752,9 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   // Short rapid-fail cooldown so an unreachable cluster fails in <1ms instead of
   // stacking multiple timeouts inside one request or burst.
   if (cached.failureAt) {
+    // Auth failures keep their long cooldown; transient network failures now
+    // use a short cooldown so a write arriving moments after a failed read
+    // still gets a clean reconnect attempt instead of being refused.
     const cooldown = cached.failureCooldownMs ?? MONGO_TRANSIENT_COOLDOWN_MS;
     const elapsed = Date.now() - cached.failureAt;
     if (elapsed < cooldown) {
@@ -828,6 +863,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
           cached.failureAt = null;
           cached.failureMessage = null;
           cached.failureCooldownMs = null;
+          cached.unreachableAt = null;
           markReady(true);
           logActiveCluster(target.label, dbName, primaryUri ? lastErr : undefined);
           return connection;
@@ -861,12 +897,35 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     cached.uri = null;
     cached.activeCluster = null;
     cached.lastVerifiedAt = null;
-    cached.failureAt = Date.now();
-    cached.failureMessage = isAuth
-      ? `Authentication failed for the ${label} URI. Check the username and password.`
-      : message;
+    const isAuthFailure = /bad auth|authentication failed|auth failed|invalid credentials/i.test(message);
+    const isTimeout = isMongoTimeoutError(err) || /timed out|timeout|server selection/i.test(message);
+    /*
+     * ISOLATE READ TIMEOUTS FROM OTHER ROUTES.
+     *
+     * A transient timeout here (server selection / connect deadline) used to
+     * write a global `failureAt` that made EVERY subsequent route on this warm
+     * instance fail fast for 5s — so a timed-out analytics read could make a
+     * /api/store/shipping-config read or write answer unavailable even though
+     * the cluster had recovered. A timeout now records ONLY the read-only
+     * `unreachableAt` mark (read callers fail fast; writes still get a clean
+     * reconnect). Only genuine auth failures keep the long global cooldown.
+     */
+    cached.unreachableAt = isAuthFailure ? null : Date.now();
+    cached.failureAt = (isAuthFailure || !isTimeout) ? Date.now() : null;
+    cached.failureMessage = (isAuthFailure || !isTimeout) ? message : null;
+    if (isAuth) cached.failureMessage = `Authentication failed for the ${label} URI. Check the username and password.`;
+    // Auth failures keep their long cooldown; transient/topology failures only
+    // get a short one so later writes are not poisoned by an earlier timeout.
     cached.failureCooldownMs = isAuth ? MONGO_AUTH_COOLDOWN_MS : MONGO_TRANSIENT_COOLDOWN_MS;
-    markReady(false);
+    /*
+     * ISOLATE PER-REQUEST FAILURES FROM THE SHARED READY FLAG.
+     *
+     * A transient timeout only means "the cluster is unreachable right now".
+     * Flipping the shared master `ready` promise false for that would make
+     * every concurrent/next route treat a meanwhile-recovered pool as dead.
+     * Only a genuine auth rejection (a persistent misconfiguration) flips it.
+     */
+    if (isAuth) markReady(false);
     (global as any).__mongooseLiveClient = null;
     clearTenantDbCache();
     // Cleanly tear down a half-open / conflicted default connection so the next
@@ -875,7 +934,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
       await mongoose.disconnect().catch(() => undefined);
     }
     console.error('[MongoDB] Connection failed:', message);
-    throw new Error(cached.failureMessage);
+    throw new Error(isAuth ? cached.failureMessage! : message);
   });
 
   cached.promise = promise;
@@ -910,8 +969,11 @@ function isPinnedToFallback(): boolean {
  */
 function logActiveCluster(label: MongoConnectionRole, dbName: string, primaryError?: unknown): void {
   if (label === 'primary') {
-    console.log(`[MongoDB] Active cluster: PRIMARY (MONGODB_URI), db=${dbName}. Writes go to the primary cluster only.`);
     cached.activeClusterWarned = false;
+    if (!cached.primaryActiveLogged) {
+      cached.primaryActiveLogged = true;
+      console.log(`[MongoDB] Active cluster: PRIMARY (MONGODB_URI), db=${dbName}. Writes go to the primary cluster only.`);
+    }
     return;
   }
   if (cached.activeClusterWarned) return;
@@ -921,6 +983,16 @@ function logActiveCluster(label: MongoConnectionRole, dbName: string, primaryErr
     `[MongoDB] WARNING: Active cluster is the BACKUP/FAILOVER URI (MONGODB_FALLBACK_URI/MONGODB_URI_2), db=${dbName}.${reason} ` +
     'All reads and writes (shippingConfig, orders, etc.) are pinned to this single backup cluster — nothing is split across clusters.',
   );
+}
+
+/**
+ * Register that the cluster was proven unreachable by a failed read probe,
+ * without tearing down any other caller's state. Read-only callers use this
+ * after they have already decided their own request is done, so subsequent
+ * read probes fail fast instead of timing out again.
+ */
+export function markMongoUnreachable(): void {
+  cached.unreachableAt = Date.now();
 }
 
 /**
@@ -936,6 +1008,32 @@ export function getActiveMongoCluster(): MongoConnectionRole | null {
 /** True when the shared pool is deliberately pinned to the backup cluster. */
 export function isMongoPinnedToFallback(): boolean {
   return isPinnedToFallback() && cached.activeCluster !== 'primary';
+}
+
+/**
+ * True when the shared cluster was recently proven unreachable (a timeout /
+ * topology error, NOT a credential rejection) and the failure is still fresh.
+ *
+ * READ-ONLY callers use this to answer with a graceful retryable payload
+ * immediately rather than stacking another full multi-second connect timeout.
+ *
+ * It deliberately does NOT clear the cached connection or fail future writes:
+ * an explicit write path can still reset and try its own clean reconnect, so
+ * a transient timeout seen by one route never poisons the pool for others.
+ */
+export function isMongoRecentlyUnreachable(withinMs: number = MONGO_TRANSIENT_COOLDOWN_MS): boolean {
+  const at = cached.unreachableAt;
+  if (!at) return false;
+  if (Date.now() - at > withinMs) {
+    cached.unreachableAt = null;
+    return false;
+  }
+  return true;
+}
+
+/** Clear a recorded unreachable mark (e.g. after a successful probe). */
+export function clearMongoUnreachableMark(): void {
+  cached.unreachableAt = null;
 }
 
 /** Settle the master readiness promise (true = pool open, false = failed). */
@@ -1206,7 +1304,10 @@ async function connectNamedPool(
               ...(backupUri && backupUri !== primaryUri ? [{ uri: backupUri, role: 'secondary' as MongoConnectionRole }] : []),
             ]
           : [{ uri: cleanRaw, role: 'secondary' as MongoConnectionRole }])
-      : [{ uri: cleanRaw, role: 'primary' as MongoConnectionRole }];
+      : [
+          { uri: cleanRaw, role: 'primary' as MongoConnectionRole },
+          ...(backupUri && backupUri !== cleanRaw ? [{ uri: backupUri, role: 'secondary' as MongoConnectionRole }] : []),
+        ];
 
   const openNamed = async (raw: string, role: MongoConnectionRole): Promise<mongoose.Connection> => {
     const uri = await resolveMongoUriForDriver(raw);
@@ -1239,7 +1340,7 @@ async function connectNamedPool(
         try {
           const connection = await openNamed(target.uri, target.role);
           cache.activeRole = target.role;
-          if (label === 'secondary' && target.role === 'secondary' && primaryUri) {
+          if (target.role === 'secondary' && primaryUri) {
             console.warn(`[MongoDB] WARNING: ${label} pool active on BACKUP cluster (MONGODB_FALLBACK_URI/MONGODB_URI_2) after primary failed.`);
           }
           return connection;
@@ -1397,6 +1498,7 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
     // Re-adopt the live pool after an automatic driver reconnect.
     cached.conn = mongooseInstance;
     cached.lastVerifiedAt = Date.now();
+    cached.unreachableAt = null;
     markReady(true);
     if (cached.activeCluster) logActiveCluster(cached.activeCluster, cached.activeDbName || DB_NAME);
   });
@@ -1406,6 +1508,7 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
     cached.lastVerifiedAt = Date.now();
     cached.failureAt = null;
     cached.failureMessage = null;
+    cached.unreachableAt = null;
     markReady(true);
     console.log('[MongoDB] Connection reconnected');
   });
@@ -1495,6 +1598,7 @@ export function resetConnection(): void {
   cached.failureAt = null;
   cached.failureMessage = null;
   cached.failureCooldownMs = null;
+  cached.unreachableAt = null;
   secondaryCached.promise = null;
   secondaryCached.conn = null;
   secondaryCached.uri = null;

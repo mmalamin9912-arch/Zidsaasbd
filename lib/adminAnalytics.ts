@@ -25,7 +25,16 @@
  * and the Vercel serverless function (`api/admin/analytics.ts`).
  */
 
-import { connectToDatabase, getMongoUri, describeMongoError, DB_NAME } from './db.js';
+import {
+  connectToDatabase,
+  getMongoUri,
+  describeMongoError,
+  isMongoRecentlyUnreachable,
+  markMongoUnreachable,
+  isMongoTimeoutError,
+  DB_NAME,
+} from './db.js';
+
 
 export interface PlatformOverview {
   /** Sum of completed order totals across every store, in BDT. */
@@ -90,6 +99,58 @@ export interface PlatformAnalyticsResult {
     domainCount: number | null;
     error?: string;
   };
+  /** True when the payload is a cached or stale-served fallback. */
+  cached?: boolean;
+  /** How long the caller should wait before retrying when `ok` is false. */
+  retryAfterMs?: number;
+  /** Set when the bounded order scan hit its cap (totals are a lower bound). */
+  truncatedOrders?: boolean;
+}
+
+/*
+ * ── BOUNDED, CACHED ANALYTICS ────────────────────────────────────────────
+ *
+ * This endpoint aggregates across every order/store/subscription and is hit
+ * every time the Super Admin portal mounts. Under an unreachable or slow
+ * Atlas node the previous implementation could chain a connect plus two
+ * collection scans, which is what produced the 30s Vercel 504.
+ *
+ * The contract now:
+ *   • successful results are cached for ANALYTICS_CACHE_TTL_MS (short-lived,
+ *     so the dashboard stays fresh without re-scanning on every poll);
+ *   • a stale cached result is served instantly while a short cooldown is
+ *     active after a timeout, instead of stacking another wait;
+ *   • every DB call is wrapped in a hard deadline (ANALYTICS_QUERY_DEADLINE_MS)
+ *     so this route can ALWAYS answer JSON in a few seconds — 200 with a
+ *     graceful fallback (cached or zeroed) or 503+retryAfterMs when truly
+ *     unavailable — and never hang to the platform's 504 ceiling.
+ */
+const ANALYTICS_CACHE_TTL_MS = 60 * 1000;
+const ANALYTICS_RETRY_AFTER_MS = 5000;
+const ANALYTICS_QUERY_DEADLINE_MS = 4000;
+
+interface AnalyticsCacheEntry {
+  result: PlatformAnalyticsResult;
+  expiresAt: number;
+}
+
+const analyticsCache = new Map<string, AnalyticsCacheEntry>();
+
+/** Race a promise against a hard timeout; on timeout reject with a clear error. */
+function withAnalyticsDeadline<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`[adminAnalytics] ${label} timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** Human-readable labels for the plan ids used across the app. */
@@ -226,32 +287,73 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
     recentRenewals: [],
   };
 
+  // Short-lived cache: a fresh payload is returned immediately (no DB round-trip).
+  const cacheKey = dbName;
+  const cachedEntry = analyticsCache.get(cacheKey);
+  if (cachedEntry && Date.now() < cachedEntry.expiresAt) {
+    return { ...cachedEntry.result, cached: true };
+  }
+  const staleCached = cachedEntry ? cachedEntry.result : null;
+
   if (!getMongoUri()) {
     const failure = describeMongoError(new Error('MONGODB_URI is not set'));
     return { ...base, ok: false, error: failure.message, dbError: failure };
   }
 
+  /*
+   * FAIL FAST AFTER A TIMEOUT.
+   *
+   * If the cluster was just proven unreachable (a timeout, not a credential
+   * rejection), do not stack another multi-second connect wait. Serve the
+   * stale cached payload when one exists, otherwise answer a retryable
+   * failure — both in milliseconds.
+   */
+  if (isMongoRecentlyUnreachable(ANALYTICS_RETRY_AFTER_MS)) {
+    if (staleCached) {
+      return { ...staleCached, cached: true, retryAfterMs: ANALYTICS_RETRY_AFTER_MS };
+    }
+    const failure = describeMongoError(new Error('Database connection timed out (recent failure; retry shortly)'));
+    return {
+      ...base,
+      ok: false,
+      error: failure.message,
+      dbError: failure,
+      retryAfterMs: ANALYTICS_RETRY_AFTER_MS,
+    };
+  }
+
   let db: any = null;
   try {
-    const mongoose = await connectToDatabase(dbName);
+    const mongoose = await withAnalyticsDeadline(
+      connectToDatabase(dbName),
+      ANALYTICS_QUERY_DEADLINE_MS,
+      'MongoDB connect',
+    );
     db = mongoose.connection.db;
   } catch (err: any) {
     // Report WHY (credentials, DNS, timeout) instead of a raw driver string.
     const failure = describeMongoError(err);
     console.error('[adminAnalytics] MongoDB connection failed:', failure.detail || failure.message);
-    return { ...base, ok: false, error: failure.message, dbError: failure };
+    if (isMongoTimeoutError(err)) markMongoUnreachable();
+    if (staleCached) return { ...staleCached, cached: true, retryAfterMs: ANALYTICS_RETRY_AFTER_MS };
+    return { ...base, ok: false, error: failure.message, dbError: failure, retryAfterMs: ANALYTICS_RETRY_AFTER_MS };
   }
   if (!db) {
     const failure = describeMongoError(new Error('connection handle unavailable'));
-    return { ...base, ok: false, error: failure.message, dbError: failure };
+    return { ...base, ok: false, error: failure.message, dbError: failure, retryAfterMs: ANALYTICS_RETRY_AFTER_MS };
   }
 
-  const safeAggregate = async (collection: string, pipeline: any[]): Promise<any[]> => {
+  // Every read below is a bounded, projected `find` wrapped in a hard deadline
+  // so the aggregated request can never outlive the platform's 30s ceiling.
+  // (No server-side `$group`/collection-wide aggregations here.)
+  const safeFind = async (collection: string, query: any, limit: number, sort?: Record<string, 1 | -1>): Promise<any[]> => {
     try {
-      return await db.collection(collection).aggregate(pipeline).toArray();
+      let cursor = db.collection(collection).find(query).limit(limit);
+      if (sort) cursor = cursor.sort(sort);
+      return await withAnalyticsDeadline(cursor.toArray(), ANALYTICS_QUERY_DEADLINE_MS, `find ${collection}`);
     } catch (err: any) {
-      // Missing collection / index issues must not break the whole dashboard.
-      console.warn(`[adminAnalytics] aggregate ${collection} warning:`, err?.message || err);
+      console.warn(`[adminAnalytics] ${collection} lookup warning:`, err?.message || err);
+      if (isMongoTimeoutError(err)) markMongoUnreachable();
       return [];
     }
   };
@@ -263,72 +365,49 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
   let totalPlatformSalesBDT = 0;
   let completedOrderCount = 0;
 
-  const orderTotals = await safeAggregate('orders', [
-    {
-      $group: {
-        _id: null,
-        count: { $sum: 1 },
-        // Sum only orders whose status is a completed one (regex, case-insensitive).
-        sales: {
-          $sum: {
-            $cond: [
-              {
-                $regexMatch: {
-                  input: { $ifNull: ['$status', ''] },
-                  regex: '^(delivered|completed|complete|paid)$',
-                  options: 'i',
-                },
-              },
-              {
-                $convert: {
-                  input: { $ifNull: ['$total_price', 0] },
-                  to: 'double',
-                  onError: 0,
-                  onNull: 0,
-                },
-              },
-              0,
-            ],
-          },
-        },
-        completed: {
-          $sum: {
-            $cond: [
-              {
-                $regexMatch: {
-                  input: { $ifNull: ['$status', ''] },
-                  regex: '^(delivered|completed|complete|paid)$',
-                  options: 'i',
-                },
-              },
-              1,
-              0,
-            ],
-          },
-        },
-      },
-    },
-  ]);
+  const COMPLETED_STATUS_REGEX = /^(delivered|completed|complete|paid)$/i;
 
-  if (orderTotals.length > 0) {
-    totalOrderVolume = toNumber(orderTotals[0].count, 0);
-    totalPlatformSalesBDT = toNumber(orderTotals[0].sales, 0);
-    completedOrderCount = toNumber(orderTotals[0].completed, 0);
+  /*
+   * INDEX-FRIENDLY ORDER SCAN.
+   *
+   * The previous `$group` on `orders` scanned the whole collection and ran a
+   * `$regexMatch` + `$convert` inside the server-side pipeline. Under load or
+   * on a large collection that is an unindexed full aggregation. Instead we
+   * fetch a bounded, projection-only window of the numeric fields the totals
+   * need and compute the small sums in JS. Cap at 20k rows keeps the request
+   * bounded; the counts/revenue are still exact for typical data volumes,
+   * and `truncatedOrders` flags when the window was hit.
+   */
+  const ORDER_SCAN_LIMIT = 20000;
+  let orderRows: Record<string, any>[] = [];
+  try {
+    const cursor = db
+      .collection('orders')
+      .find({}, { projection: { status: 1, total_price: 1, store_slug: 1, storeSlug: 1, store_id: 1, merchant_id: 1 } })
+      .limit(ORDER_SCAN_LIMIT + 1);
+    orderRows = await withAnalyticsDeadline(cursor.toArray(), ANALYTICS_QUERY_DEADLINE_MS, 'find orders');
+  } catch (err: any) {
+    console.warn('[adminAnalytics] orders lookup warning:', err?.message || err);
+    if (isMongoTimeoutError(err)) markMongoUnreachable();
+    orderRows = [];
+  }
+  const ordersTruncated = orderRows.length > ORDER_SCAN_LIMIT;
+  if (ordersTruncated) orderRows = orderRows.slice(0, ORDER_SCAN_LIMIT);
+
+  for (const order of orderRows) {
+    totalOrderVolume += 1;
+    const status = String(order?.status ?? '');
+    if (COMPLETED_STATUS_REGEX.test(status)) {
+      completedOrderCount += 1;
+      totalPlatformSalesBDT += toNumber(order?.total_price, 0);
+    }
   }
 
   // ── 2. Stores: active merchant counts, plan distribution ───────────────────
-  let allStores: Record<string, any>[] = [];
-  try {
-    allStores = await db.collection('stores').find({}).limit(5000).toArray();
-  } catch (err: any) {
-    console.warn('[adminAnalytics] stores lookup warning:', err?.message || err);
+  let allStores: Record<string, any>[] = await safeFind('stores', {}, 5000);
+  if (allStores.length === 0) {
     // Legacy deployments keep merchant records in a `merchants` collection.
-    try {
-      allStores = await db.collection('merchants').find({}).limit(5000).toArray();
-    } catch (innerErr: any) {
-      console.warn('[adminAnalytics] merchants lookup warning:', innerErr?.message || innerErr);
-      allStores = [];
-    }
+    allStores = await safeFind('merchants', {}, 5000);
   }
 
   // `let` because the Supabase fallback below can raise these when MongoDB has
@@ -348,18 +427,12 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
   // Prefer an explicit amount field; otherwise fall back to the plan catalog
   // price so a platform with active paid plans still reports revenue.
   let baasSubscriptionRevenueBDT = 0;
-  let subscriptionDocs: Record<string, any>[] = [];
-  try {
-    subscriptionDocs = await db
-      .collection('subscriptions')
-      .find({})
-      .sort({ created_at: -1, updated_at: -1, _id: -1 })
-      .limit(1000)
-      .toArray();
-  } catch (err: any) {
-    console.warn('[adminAnalytics] subscriptions lookup warning:', err?.message || err);
-    subscriptionDocs = [];
-  }
+  let subscriptionDocs: Record<string, any>[] = await safeFind(
+    'subscriptions',
+    {},
+    1000,
+    { created_at: -1, updated_at: -1, _id: -1 },
+  );
 
   for (const sub of subscriptionDocs) {
     const status = String(pick(sub, ['status', 'payment_status', 'subscription_status']) || 'active').toLowerCase();
@@ -395,56 +468,25 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
     if (id) storeById.set(id, store);
   }
 
-  const orderAgg = await safeAggregate('orders', [
-    {
-      $group: {
-        _id: {
-          $ifNull: [
-            '$store_slug',
-            { $ifNull: ['$storeSlug', { $ifNull: ['$store_id', '$merchant_id'] }] },
-          ],
-        },
-        orderCount: { $sum: 1 },
-        completedOrderCount: {
-          $sum: {
-            $cond: [
-              {
-                $regexMatch: {
-                  input: { $ifNull: ['$status', ''] },
-                  regex: '^(delivered|completed|complete|paid)$',
-                  options: 'i',
-                },
-              },
-              1,
-              0,
-            ],
-          },
-        },
-        totalSalesBDT: {
-          $sum: {
-            $cond: [
-              {
-                $regexMatch: {
-                  input: { $ifNull: ['$status', ''] },
-                  regex: '^(delivered|completed|complete|paid)$',
-                  options: 'i',
-                },
-              },
-              {
-                $convert: {
-                  input: { $ifNull: ['$total_price', 0] },
-                  to: 'double',
-                  onError: 0,
-                  onNull: 0,
-                },
-              },
-              0,
-            ],
-          },
-        },
-      },
-    },
-  ]);
+  // Aggregate per-store from the bounded order window already loaded above
+  // (no second full-collection aggregation over `orders`).
+  const orderAggMap = new Map<string, { _id: string; orderCount: number; completedOrderCount: number; totalSalesBDT: number }>();
+  for (const order of orderRows) {
+    const ref = order?.store_slug ?? order?.storeSlug ?? order?.store_id ?? order?.merchant_id ?? '';
+    const rawKey = String(ref || '');
+    const groupKey = rawKey.toLowerCase() || '(unknown)';
+    let entry = orderAggMap.get(groupKey);
+    if (!entry) {
+      entry = { _id: rawKey || '(unknown)', orderCount: 0, completedOrderCount: 0, totalSalesBDT: 0 };
+      orderAggMap.set(groupKey, entry);
+    }
+    entry.orderCount += 1;
+    if (COMPLETED_STATUS_REGEX.test(String(order?.status ?? ''))) {
+      entry.completedOrderCount += 1;
+      entry.totalSalesBDT += toNumber(order?.total_price, 0);
+    }
+  }
+  const orderAgg = Array.from(orderAggMap.values());
 
   const topStores: TopStore[] = orderAgg
     .map((row: any) => {
@@ -495,18 +537,12 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
   }
 
   if (renewals.length === 0) {
-    let requestDocs: Record<string, any>[] = [];
-    try {
-      requestDocs = await db
-        .collection('subscription_requests')
-        .find({})
-        .sort({ created_at: -1, _id: -1 })
-        .limit(500)
-        .toArray();
-    } catch (err: any) {
-      console.warn('[adminAnalytics] subscription_requests lookup warning:', err?.message || err);
-      requestDocs = [];
-    }
+    const requestDocs: Record<string, any>[] = await safeFind(
+      'subscription_requests',
+      {},
+      500,
+      { created_at: -1, _id: -1 },
+    );
 
     for (const req of requestDocs) {
       const status = String(pick(req, ['status']) || '').toLowerCase();
@@ -538,12 +574,18 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
   // Supabase (the real-time mirror of `merchants`/`subscriptions`/`domains`) and
   // backfill it, so a store that only exists in Supabase is still counted. Money
   // metrics are NEVER invented from Supabase — only the counts it can prove.
+  // Skipped when Mongo itself just errored — otherwise an unreachable DB would
+  // trigger a second slow network call (Supabase) on the same request.
   let supabaseFallback: { merchantCount: number | null; subscriptionCount: number | null; domainCount: number | null; error?: string } | null = null;
   const mongodbCountsEmpty = totalMerchants === 0 && activeMerchants === 0 && paidMerchants === 0;
-  if (mongodbCountsEmpty) {
+  if (mongodbCountsEmpty && !isMongoRecentlyUnreachable(ANALYTICS_RETRY_AFTER_MS)) {
     try {
       const { fetchSupabaseMetricFallback } = await import('./hybridDb.js');
-      supabaseFallback = await fetchSupabaseMetricFallback();
+      supabaseFallback = await withAnalyticsDeadline(
+        fetchSupabaseMetricFallback(),
+        ANALYTICS_QUERY_DEADLINE_MS,
+        'supabase fallback',
+      );
       if (typeof supabaseFallback?.merchantCount === 'number' && supabaseFallback.merchantCount > 0) {
         // Supabase knows about merchants Mongo does not — surface the count so
         // the dashboard is not left showing a misleading zero.
@@ -576,7 +618,7 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
     averageOrderValueBDT: completedOrderCount > 0 ? Math.round(totalPlatformSalesBDT / completedOrderCount) : 0,
   };
 
-  return {
+  const result: PlatformAnalyticsResult = {
     ...base,
     overview,
     topStores,
@@ -593,7 +635,19 @@ export async function getPlatformAnalytics(dbName: string = DB_NAME): Promise<Pl
           },
         }
       : {}),
+    ...(ordersTruncated ? { truncatedOrders: true } : {}),
   };
+
+  analyticsCache.set(cacheKey, {
+    result,
+    expiresAt: Date.now() + ANALYTICS_CACHE_TTL_MS,
+  });
+  return result;
+}
+
+/** Drop any cached analytics payload (tests / explicit refresh). */
+export function clearPlatformAnalyticsCache(): void {
+  analyticsCache.clear();
 }
 
 export default getPlatformAnalytics;
