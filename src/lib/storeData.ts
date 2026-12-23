@@ -1,5 +1,6 @@
 import type { MerchantProfile, Product, ThemeConfig } from '../types';
-import { safeSetItem } from '../utils/safeStorage';
+import { safeSetItem, sanitizeDataForStorage } from '../utils/safeStorage';
+import { sanitizeImagePayload, approximateSize, MAX_PAYLOAD_BYTES } from '../../lib/imagePayload';
 // Force-purge legacy Unsplash demo rows out of the cached theme config so the
 // localStorage copy can never resurface them (lib/galleryDefaults.ts).
 import { sanitizeStoredThemeConfig } from '../../lib/galleryDefaults';
@@ -55,8 +56,65 @@ export function readZidStoreData(storeSlug?: string): ZidStoreData {
   }
 }
 
+/*
+ * CAP THE CACHED PAYLOAD.
+ *
+ * `zid_store_data:<slug>` is a full mirror of the merchant object (products,
+ * categories, theme config, gallery images). Embedded base64 images easily
+ * push it past localStorage's limit — the `[safeStorage] Skipping oversized
+ * payload for key "zid_store_data:mystore" (~1.55 MB)` warning — so the cache
+ * silently stopped updating. Strip oversized inline images and drop the
+ * heaviest non-essential lists when the payload is still too large.
+ */
+const STORE_DATA_CACHE_BUDGET = 1_200_000; // under safeStorage's 1.5MB ceiling
+
+export function trimStoreDataForCache(input: ZidStoreData): ZidStoreData {
+  // 1. Replace/strip any oversized base64 image fields recursively.
+  let trimmed = sanitizeImagePayload(input).value as ZidStoreData;
+  trimmed = sanitizeDataForStorage(trimmed);
+  if (approximateSize(trimmed) <= STORE_DATA_CACHE_BUDGET) return trimmed;
+
+  // 2. Still too big: drop the heavy, non-essential collections first.
+  const lean: ZidStoreData = { ...trimmed };
+  for (const key of ['orders', 'customers', 'auditLogs', 'products', 'categories']) {
+    if (key in lean) delete (lean as any)[key];
+    if (approximateSize(lean) <= STORE_DATA_CACHE_BUDGET) return lean;
+  }
+
+  // 3. Last resort: drop the theme customization blob's gallery images.
+  const merchant = lean.merchant as any;
+  if (merchant && typeof merchant === 'object') {
+    const theme = merchant.themeConfig || merchant.theme_config;
+    if (theme && typeof theme === 'object') {
+      const leanTheme = { ...theme };
+      delete leanTheme.galleryImages;
+      lean.merchant = { ...merchant, themeConfig: leanTheme, theme_config: leanTheme } as MerchantProfile;
+    }
+  }
+  if (lean.themeCustomization && typeof lean.themeCustomization === 'object') {
+    const tc = { ...(lean.themeCustomization as Record<string, unknown>) };
+    delete (tc as any).galleryImages;
+    lean.themeCustomization = tc;
+  }
+  if (approximateSize(lean) > MAX_PAYLOAD_BYTES) {
+    // Absolutely minimal shape: keep only identity + slug so reads still work.
+    const minimal: ZidStoreData = { merchant: lean.merchant };
+    if (approximateSize(minimal) > STORE_DATA_CACHE_BUDGET && lean.merchant) {
+      const m = lean.merchant as any;
+      minimal.merchant = {
+        storeSlug: m.storeSlug,
+        store_slug: m.store_slug,
+        storeName: m.storeName,
+        email: m.email,
+      } as MerchantProfile;
+    }
+    return minimal;
+  }
+  return lean;
+}
+
 export function writeZidStoreData(update: Partial<ZidStoreData>, storeSlug?: string): ZidStoreData {
-  const next = { ...readZidStoreData(storeSlug), ...update };
+  const next = trimStoreDataForCache({ ...readZidStoreData(storeSlug), ...update });
   if (typeof window === 'undefined') return next;
   safeSetItem(keyFor(storeSlug), next);
   // CustomEvent notifies the current tab; the storage event handles other tabs.

@@ -55,6 +55,7 @@ import {
   saveDeliveryConfigSnapshot,
 } from './lib/deliveryConfig';
 import { writeZidStoreData } from './lib/storeData';
+import { postStoreUpdate, isStoreUpdateCoolingDown } from './lib/storeUpdateApi';
 import { verifySuperAdminPin } from './lib/adminAuth';
 import { isStoreCode, isUuid } from './lib/storeId';
 import { findThemeById } from './lib/themeRegistry';
@@ -1277,11 +1278,15 @@ export default function App() {
     if (merchantJson === lastSyncedMerchantRef.current) return;
     lastSyncedMerchantRef.current = merchantJson;
     const timer = setTimeout(() => {
-      fetch('/api/stores/update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(merchant)
-      }).catch(err => console.warn('Merchant auto-sync warning:', err));
+      // Skip while a 503 backoff is active, and trim oversized fields before
+      // sending. `postStoreUpdate` never retries on its own, so a 503 cannot
+      // turn into a save loop.
+      if (isStoreUpdateCoolingDown()) return;
+      void postStoreUpdate(merchant).then((result) => {
+        if (!result.ok && !result.skipped) {
+          console.warn('Merchant auto-sync warning:', result.error || result.status);
+        }
+      });
     }, 1200);
     return () => clearTimeout(timer);
   }, [merchant]);

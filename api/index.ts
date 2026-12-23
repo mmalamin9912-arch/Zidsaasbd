@@ -92,7 +92,7 @@ function isStaticCrawlerPath(req: any): boolean {
  * skip the eager `ensureMongo()` connect and rely on the route's own bounded,
  * cached, fail-fast logic.
  */
-const NON_BLOCKING_MONGO_PATHS = /^\/(api\/)?admin\/analytics(\/|$)/i;
+const NON_BLOCKING_MONGO_PATHS = /^\/(api\/)?(admin\/analytics|categories|storefront|taxonomy)(\/|$)/i;
 
 function isNonBlockingMongoPath(req: any): boolean {
   const raw = String(req.url || req.path || '/');
@@ -166,7 +166,8 @@ export default async function handler(req: any, res: any) {
   }
 
   if (isNonBlockingMongoPath(req)) {
-    // Analytics owns its own bounded connect + cache; do not block here.
+    // These routes own their own bounded connect/handle resolution; do not block
+    // the whole function on an eager handshake here.
     res.setHeader('x-mongodb-status', 'deferred');
     try {
       return await expressApp(req, res);

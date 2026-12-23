@@ -7,6 +7,7 @@ import { useToast } from '../ToastProvider';
 // with the storefront checkout so the merchant picks the SAME city names the
 // customer selects.
 import { loadShippingConfig, saveShippingConfig } from '../../lib/logisticsApi';
+import { postStoreUpdate } from '../../lib/storeUpdateApi';
 import { saveDeliveryConfigSnapshot } from '../../lib/deliveryConfig';
 import {
   BANGLADESH_DISTRICTS,
@@ -1760,16 +1761,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const { id: _stripId, _id: _stripMongoId, ...cleanPayload } = merchantPayload;
     setIsSaving(true);
     try {
-      const res = await fetch('/api/stores/update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ merchant: cleanPayload }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || data?.ok === false) {
-        const msg = data?.error || `HTTP ${res.status}`;
+      // Shared helper: trims oversized base64 fields, caps payload size, and
+      // enforces a 503 backoff so a transient DB outage cannot become a retry
+      // loop. `force: true` lets an explicit user click retry even during the
+      // cooldown.
+      const result = await postStoreUpdate({ merchant: cleanPayload }, { force: true });
+      if (!result.ok) {
+        const msg = result.error || `HTTP ${result.status}`;
         setSavedSuccess(false);
-        toastError('Settings save failed: ' + msg);
+        toastError(
+          result.status === 503
+            ? 'Database is temporarily unavailable. Your settings were not saved — please retry shortly.'
+            : 'Settings save failed: ' + msg,
+        );
         return;
       }
       toastSuccess('Store details saved successfully');

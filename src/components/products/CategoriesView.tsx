@@ -90,6 +90,9 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
    * Only VENDOR rows are written back to `/api/categories`, so the shared
    * taxonomy can never be copied into a store's own rows.
    */
+  // Tracks the last vendor-owned category list sent to the server so the
+  // persistence effect only POSTs on a real change (never on load/hydration).
+  const lastPostedFingerprintRef = useRef<string | null>(null);
   const [categories, setCategories] = useState<CategoryNode[]>(() => {
     const saved = localStorage.getItem(`zid_store_categories_v2:${storeSlug}`);
     if (saved) {
@@ -277,8 +280,13 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
         };
         // A fresh serverless instance legitimately returns an empty list. Keep
         // locally persisted tenant data in that case instead of erasing it.
-        if (Array.isArray(payload?.categories)) adopt(payload.categories);
-        else if (Array.isArray(payload)) adopt(payload);
+        const serverList = Array.isArray(payload?.categories) ? payload.categories : Array.isArray(payload) ? payload : null;
+        if (serverList) {
+          // Seed the write fingerprint with the server's own vendor-owned rows so
+          // the persistence effect does not immediately POST them back.
+          lastPostedFingerprintRef.current = JSON.stringify(serverList.filter(isVendorOwnedCategory));
+          adopt(serverList);
+        }
       } catch (error) {
         if ((error as Error).name !== 'AbortError') console.warn('Category API unavailable; using local tenant data.', error);
       }
@@ -308,6 +316,25 @@ export const CategoriesView: React.FC<CategoriesViewProps> = ({
       }
     }
     writeZidStoreData({ categories: persistent }, storeSlug);
+
+    /*
+     * DO NOT RE-POST ON HYDRATION / UNCHANGED STATE.
+     *
+     * This effect runs on every `categories` identity change — including the
+     * initial load and the server-driven `adopt()` from GET /api/categories.
+     * Posting unconditionally made the dashboard fire POST /api/categories and
+     * POST /api/storefront on every mount and load (the connection-reset storm
+     * in the logs). Only persist when the vendor-owned list actually changed.
+     */
+    const fingerprint = JSON.stringify(persistent);
+    if (lastPostedFingerprintRef.current === null) {
+      // First render after load: remember it, do not write.
+      lastPostedFingerprintRef.current = fingerprint;
+      return;
+    }
+    if (fingerprint === lastPostedFingerprintRef.current) return;
+    lastPostedFingerprintRef.current = fingerprint;
+
     fetch(`/api/storefront?store_slug=${encodeURIComponent(storeSlug)}`, {
       method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' }, body: JSON.stringify({ patch: { categories: persistent } }),
     }).catch(() => undefined);

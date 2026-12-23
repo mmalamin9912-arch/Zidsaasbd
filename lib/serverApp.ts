@@ -5795,13 +5795,17 @@ app.all('/api/categories', async (req, res) => {
 
     await withDeadline(
       connectToMongoDB().catch((dbErr: any) => {
-        resetConnectionOnError(dbErr);
+        // Only a genuine closed topology resets the shared pool; a transient
+        // timeout must not poison other routes sharing this warm instance.
+        if (!isMongoTimeoutError(dbErr)) resetConnectionOnError(dbErr);
         console.warn('[Server] /api/categories MongoDB connection warning:', dbErr?.message || dbErr);
       }),
       MONGO_POOL_BUDGET_MS,
       undefined,
     );
-    const db = isMongoReady() ? mongoose.connection.db : null;
+    // Read/write EXCLUSIVELY from the shared canonical pool (the active primary
+    // cluster), never a stale/reset secondary handle.
+    const db = isMongoReady() ? mongoose.connection.db : await getCanonicalPrimaryDb(ORDERS_DB_NAME);
 
     if (req.method === 'POST' || req.method === 'PUT') {
       if (storeSlug) {
@@ -5838,7 +5842,7 @@ app.all('/api/categories', async (req, res) => {
             );
           }
         } catch (mongoCatErr) {
-          resetConnectionOnError(mongoCatErr);
+          if (!isMongoTimeoutError(mongoCatErr)) resetConnectionOnError(mongoCatErr);
           console.warn('[Server] /api/categories MongoDB upsert warning:', mongoCatErr);
         }
       }
@@ -5915,7 +5919,7 @@ app.all('/api/categories', async (req, res) => {
               { $set: { parent_id: null, parentId: null } }
             );
           } catch (mongoDelErr) {
-            resetConnectionOnError(mongoDelErr);
+            if (!isMongoTimeoutError(mongoDelErr)) resetConnectionOnError(mongoDelErr);
             console.warn('[Server] /api/categories MongoDB delete warning:', mongoDelErr);
           }
         }
@@ -6002,7 +6006,7 @@ app.all('/api/categories', async (req, res) => {
             if (canonicalSlug) categoryStore.set(canonicalSlug, cats);
           }
         } catch (mongoGetErr) {
-          resetConnectionOnError(mongoGetErr);
+          if (!isMongoTimeoutError(mongoGetErr)) resetConnectionOnError(mongoGetErr);
           console.warn('[Server] /api/categories MongoDB query warning:', mongoGetErr);
         }
       }
@@ -8940,23 +8944,23 @@ app.get('/api/storefront/:slug?', async (req, res) => {
       try {
         await withDeadline(connectToMongoDB(), MONGO_POOL_BUDGET_MS, undefined);
       } catch (dbErr: any) {
-        resetConnectionOnError(dbErr);
+        // Transient timeouts are NOT a reason to tear down the shared pool
+        // (that poisons other routes on this warm instance). Only a genuinely
+        // closed topology resets it.
+        if (!isMongoTimeoutError(dbErr)) resetConnectionOnError(dbErr);
         dbFailureReason = dbErr?.message || String(dbErr);
         console.error('[Server] GET /api/storefront/:slug MongoDB unavailable:', dbFailureReason);
       }
     } else {
       dbFailureReason = 'MongoDB is not configured.';
     }
-    const mongoReady = isMongoReady();
-    if (!mongoReady) {
-      return res.status(503).json({
-        ok: false,
-        code: 'DB_UNAVAILABLE',
-        error: 'Database unavailable. Please retry in a moment.',
-        detail: dbFailureReason || 'MongoDB topology is not alive.',
-        store_slug: rawRef.toLowerCase() || 'bd',
-      });
-    }
+    // Exclusive read source: the shared canonical pool (the active primary
+    // cluster). If it is not alive right now the storefront still degrades
+    // gracefully from the mirrored payload below instead of answering 503.
+    const primaryDb = isMongoReady()
+      ? mongoose.connection.db
+      : await getCanonicalPrimaryDb(ORDERS_DB_NAME).catch(() => null);
+    const mongoReady = Boolean(primaryDb);
 
     // Resolve the reference (slug / UUID / store_code / custom domain) to the
     // canonical slug + identity. Bounded so a degraded mirror never stalls the route.
@@ -8984,16 +8988,10 @@ app.get('/api/storefront/:slug?', async (req, res) => {
       emails: storefrontEmails,
       domains: storefrontDomains,
     });
+    // Active primary cluster ONLY — product reads never fan out to a separate
+    // (possibly empty/stale) secondary cluster.
     const storefrontDbs: any[] = [];
-    if (mongoReady) {
-      if (mongoose.connection.db) storefrontDbs.push(mongoose.connection.db);
-      try {
-        for (const tenantDb of await withDeadline(getAllTenantDbs(), 2000, [] as any[])) {
-          if (tenantDb && (tenantDb as any).__isEmpty === true) continue;
-          if (tenantDb && !storefrontDbs.includes(tenantDb)) storefrontDbs.push(tenantDb);
-        }
-      } catch { /* ignore */ }
-    }
+    if (primaryDb) storefrontDbs.push(primaryDb);
     if (storefrontDbs.length > 0 && mongoOr.length > 0) {
       const seenSfIds = new Set<string>();
       const collected: any[] = [];
@@ -9011,7 +9009,7 @@ app.get('/api/storefront/:slug?', async (req, res) => {
             collected.push(normalizeMongoProduct(row));
           }
         } catch (mongoErr) {
-          resetConnectionOnError(mongoErr);
+          if (!isMongoTimeoutError(mongoErr)) resetConnectionOnError(mongoErr);
           console.warn('[Server] GET /api/storefront/:slug MongoDB query warning:', mongoErr);
         }
       }
@@ -9367,16 +9365,19 @@ app.post('/api/storefront', async (req, res) => {
     const categories = Array.isArray(patch.categories) ? patch.categories : Array.isArray(body.categories) ? body.categories : [];
     const merchant = patch.merchant || body.merchant || {};
 
-    // 1. MongoDB write (authoritative)
+    // 1. MongoDB write (authoritative) — active primary cluster only.
     try {
       await connectToMongoDB();
     } catch (dbErr: any) {
       console.error('[Server] POST /api/storefront MongoDB unavailable:', dbErr?.message || dbErr);
     }
 
-    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+    const storefrontWriteDb = isMongoReady()
+      ? mongoose.connection.db
+      : await getCanonicalPrimaryDb(ORDERS_DB_NAME).catch(() => null);
+    if (storefrontWriteDb) {
       try {
-        const db = mongoose.connection.db;
+        const db: any = storefrontWriteDb;
         const now = new Date();
 
         // Upsert products
