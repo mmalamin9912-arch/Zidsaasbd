@@ -47,7 +47,15 @@ export function readMongoUri(role: MongoConnectionRole = 'primary'): string {
       .replace(/^["'`\\]+|["'`\\]+$/g, '')
       .trim();
 
-  if (role === 'secondary') return clean(process.env.MONGODB_URI_2);
+  if (role === 'secondary') {
+    // Explicit backup/failover URI first, then the legacy MONGODB_URI_2 name.
+    // It is ONLY ever used after the primary fails its connection/topology
+    // checks (see connectToDatabase).
+    return clean(
+      process.env.MONGODB_FALLBACK_URI ||
+      process.env.MONGODB_URI_2,
+    );
+  }
   return clean(
     process.env.MONGODB_URI ||
     process.env.MONGODB_URL ||
@@ -117,12 +125,19 @@ type MongooseCache = {
   failureCooldownMs?: number | null;
   /** Timestamp of the last verified alive handshake/ping on the cached client. */
   lastVerifiedAt?: number | null;
+  /** Which cluster the shared pool is bound to: 'primary' | 'secondary' | null. */
+  activeCluster?: MongoConnectionRole | null;
+  /** dbName the active cluster was opened with (for the reconnected warning). */
+  activeDbName?: string | null;
+  /** Set once the single "which cluster is active" warning has been logged. */
+  activeClusterWarned?: boolean;
 };
 
 type SecondaryCache = {
   conn?: Connection | null;
   promise?: Promise<Connection> | null;
   uri?: string | null;
+  activeRole?: MongoConnectionRole | null;
   listenersAttached?: boolean;
   failureAt?: number | null;
   failureMessage?: string | null;
@@ -141,7 +156,20 @@ declare global {
   var __mongooseLiveClient: any;
   var __mongoosePrimaryLiveClient: any;
   var __mongooseSecondaryLiveClient: any;
+  var __mongoFailoverState: MongoFailoverState | undefined;
 }
+
+/**
+ * How long the pool stays pinned to the backup cluster before the primary URI
+ * is tried again. Until then the backup is used directly (no repeated timeout
+ * on the dead primary for every request) — but ALWAYS on the same one cluster.
+ */
+const MONGO_SECONDARY_PIN_MS = 5 * 60 * 1000;
+
+type MongoFailoverState = {
+  /** Epoch ms until which the shared pool stays deliberately pinned to the backup. */
+  pinnedUntil?: number | null;
+};
 
 const cached: MongooseCache =
   global.__mongooseCache ?? (global.__mongooseCache = {
@@ -627,15 +655,16 @@ function redactUri(uri: string): string {
 /**
  * Establish (or reuse) a single shared mongoose connection.
  *
- * URI FAILOVER: the candidates from `listMongoUriCandidates()` are tried in
- * order (MONGODB_URI, then MONGODB_URI_2). If the primary is missing, malformed
- * or its cluster is unreachable/DNS-failing, the next URI is used instead of
- * failing the request. A broken primary used to surface as an error on every
- * data route at once; the secondary is often a working replica of the same data.
- *
- * A wrong PASSWORD is not treated as failover-worthy — that points at a
- * configuration mistake the operator must see, not a dead cluster — so it is
- * rethrown with a clear message.
+ * SAFE URI FAILOVER:
+ *   1. The PRIMARY URI (MONGODB_URI / MONGODB_URL / DATABASE_URL) is always
+ *      tried first, including one clean retry after closing a stale handle.
+ *   2. The BACKUP URI (MONGODB_FALLBACK_URI, or the legacy MONGODB_URI_2) is
+ *      tried ONLY when the primary fails its connection/topology checks after
+ *      that retry — or when no primary URI is configured at all.
+ *   3. The pool is then PINNED to whichever cluster succeeded (backup pin
+ *      expires after MONGO_SECONDARY_PIN_MS, after which the primary is probed
+ *      again). One clear warning names the active cluster. Writes are never
+ *      split across both clusters: every caller shares this single pool.
  *
  * Throws a descriptive Error only when EVERY candidate has failed, so callers
  * can surface real details instead of an opaque 500.
@@ -644,7 +673,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   const canonicalUri = getCanonicalMongoUri();
   if (!canonicalUri) {
     throw new Error(
-      '[MongoDB] Neither MONGODB_URI nor MONGODB_URI_2 is set. Add one in your environment variables.'
+      '[MongoDB] Neither MONGODB_URI nor MONGODB_FALLBACK_URI (MONGODB_URI_2) is set. Add one in your environment variables.'
     );
   }
 
@@ -671,6 +700,9 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
     if (!idleLong || (await pingConnectionAlive(mongoose.connection, 1500))) {
       cached.conn = mongoose;
       if (!cached.uri) cached.uri = canonicalUri;
+      if (!cached.activeCluster) {
+        cached.activeCluster = canonicalUri === readMongoUri('primary') ? 'primary' : 'secondary';
+      }
       cached.lastVerifiedAt = Date.now();
       cached.failureAt = null;
       cached.failureMessage = null;
@@ -747,59 +779,87 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   // Open the SINGLE canonical URI on the default mongoose connection, with ONE
   // clean reset-and-reconnect attempt if the topology drops/closes mid-handshake.
   const opts = getConnectionOpts(dbName);
-  const label = canonicalUri === readMongoUri('primary') ? 'primary' : 'secondary';
-  const openOnce = async (): Promise<typeof mongoose> => {
-    const resolvedUri = await resolveMongoUriForDriver(canonicalUri);
+  const primaryUri = readMongoUri('primary');
+  const fallbackUri = readMongoUri('secondary');
+  const pinnedToFallback = isPinnedToFallback();
+  // SAFE FAILOVER ORDER: the primary URI is ALWAYS tried first and is retried
+  // once on a transient/topology failure. The backup URI (MONGODB_FALLBACK_URI /
+  // MONGODB_URI_2) is attempted ONLY after the primary has failed those retries,
+  // or when no primary URI is configured at all.
+  const targets: { label: MongoConnectionRole; uri: string }[] = [];
+  if (primaryUri && !pinnedToFallback) targets.push({ label: 'primary', uri: primaryUri });
+  if (fallbackUri && fallbackUri !== primaryUri) targets.push({ label: 'secondary', uri: fallbackUri });
+
+  const openOnce = async (uri: string, label: MongoConnectionRole): Promise<typeof mongoose> => {
+    const resolvedUri = await resolveMongoUriForDriver(uri);
     console.log(`[MongoDB] Opening canonical connection pool via ${label} URI (dbName=${dbName}, host=${redactUri(resolvedUri)})`);
     const connection = await raceWithDeadline(
       mongoose.connect(resolvedUri, opts),
       MONGO_CONNECT_DEADLINE_MS,
       `[MongoDB] Canonical ${label} connection timed out after ${MONGO_CONNECT_DEADLINE_MS}ms`,
     );
-    // Double-check driver topology liveness right after connect resolves.
-    if (!isConnectionTopologyAlive(connection.connection)) {
-      throw new Error('[MongoDB] Connected but topology is not alive.');
+    // Verify the connection AND its driver topology before accepting it.
+    if (!isConnectionTopologyAlive(connection.connection) || !(await pingConnectionAlive(connection.connection, 2000))) {
+      throw new Error(`[MongoDB] Connected via ${label} but topology check (ping) failed.`);
     }
     return connection;
   };
 
   const promise = (async () => {
     let lastErr: any;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        const connection = await openOnce();
-        cached.conn = connection;
-        cached.uri = canonicalUri;
-        cached.lastVerifiedAt = Date.now();
-        cached.failureAt = null;
-        cached.failureMessage = null;
-        cached.failureCooldownMs = null;
-        markReady(true);
-        console.log(`[MongoDB] Connected successfully via canonical ${label} URI`);
-        return connection;
-      } catch (err: any) {
-        lastErr = err;
-        const msg = String(err?.message || err);
-        const isAuth = /bad auth|authentication failed|auth failed|invalid credentials/i.test(msg);
-        if (isAuth) break;
-        // Cleanly close & reset before the single retry on stale/closed topology.
-        if (attempt === 0 && isMongoTopologyClosedError(err)) {
-          console.warn(`[MongoDB] ${msg} — closing stale handle and retrying once.`);
+    let lastLabel: MongoConnectionRole = primaryUri ? 'primary' : 'secondary';
+    for (const target of targets) {
+      lastLabel = target.label;
+      // The primary gets one clean retry on a topology/transient failure; the
+      // backup gets a single attempt so a fully dead environment fails fast.
+      const maxAttempts = target.label === 'primary' ? 2 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          const connection = await openOnce(target.uri, target.label);
+          cached.conn = connection;
+          cached.uri = target.uri;
+          cached.activeCluster = target.label;
+          cached.activeDbName = dbName;
+          if (target.label === 'secondary' && primaryUri) {
+            const state = mongoFailoverState();
+            state.pinnedUntil = Date.now() + MONGO_SECONDARY_PIN_MS;
+          }
+          cached.lastVerifiedAt = Date.now();
+          cached.failureAt = null;
+          cached.failureMessage = null;
+          cached.failureCooldownMs = null;
+          markReady(true);
+          logActiveCluster(target.label, dbName, primaryUri ? lastErr : undefined);
+          return connection;
+        } catch (err: any) {
+          lastErr = err;
+          const msg = String(err?.message || err);
+          // Cleanly close & reset before a retry or before moving to the next URI.
           await mongoose.disconnect().catch(() => undefined);
           (global as any).__mongooseLiveClient = null;
           clearTenantDbCache();
-          continue;
+          if (attempt + 1 < maxAttempts) {
+            console.warn(`[MongoDB] ${target.label} connection attempt ${attempt + 1} failed (${safeDbError(msg)}) — closing stale handle and retrying once.`);
+            continue;
+          }
+          if (target.label === 'primary' && fallbackUri && fallbackUri !== primaryUri) {
+            console.warn(`[MongoDB] Primary connection failed after retry (${safeDbError(msg)}); checking backup URI.`);
+          }
+          break;
         }
-        break;
       }
     }
+    if (!lastErr && pinnedToFallback) lastErr = new Error('[MongoDB] Fallback URI unavailable while pinned to backup cluster.');
+    (lastErr as any).__mongoLabel = lastLabel;
     throw lastErr || new Error('[MongoDB] Connection failed.');
   })().catch(async (err: any) => {
+    const label: MongoConnectionRole = err?.__mongoLabel || (primaryUri ? 'primary' : 'secondary');
     const message = String(err?.message || err);
     const isAuth = /bad auth|authentication failed|auth failed|invalid credentials/i.test(message);
     cached.promise = null;
     cached.conn = null;
     cached.uri = null;
+    cached.activeCluster = null;
     cached.lastVerifiedAt = null;
     cached.failureAt = Date.now();
     cached.failureMessage = isAuth
@@ -827,6 +887,55 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
   } catch (err: any) {
     throw new Error(`[MongoDB] Unable to establish connection: ${err?.message || err}`);
   }
+}
+
+/** Failover pin state (global so it survives serverless module re-evaluation). */
+function mongoFailoverState(): MongoFailoverState {
+  return global.__mongoFailoverState ?? (global.__mongoFailoverState = { pinnedUntil: null });
+}
+
+function isPinnedToFallback(): boolean {
+  const until = mongoFailoverState().pinnedUntil;
+  if (!until) return false;
+  if (Date.now() < until) return true;
+  mongoFailoverState().pinnedUntil = null;
+  return false;
+}
+
+/**
+ * Log ONE clear warning stating which cluster the shared pool is bound to.
+ * Writes never fan out across both clusters: the whole app uses the single
+ * active cluster until the process restarts or the pin expires and the
+ * primary passes its connection/topology checks again.
+ */
+function logActiveCluster(label: MongoConnectionRole, dbName: string, primaryError?: unknown): void {
+  if (label === 'primary') {
+    console.log(`[MongoDB] Active cluster: PRIMARY (MONGODB_URI), db=${dbName}. Writes go to the primary cluster only.`);
+    cached.activeClusterWarned = false;
+    return;
+  }
+  if (cached.activeClusterWarned) return;
+  cached.activeClusterWarned = true;
+  const reason = primaryError ? ` Primary failed: ${safeDbError(primaryError)}.` : ' No primary MONGODB_URI is configured.';
+  console.warn(
+    `[MongoDB] WARNING: Active cluster is the BACKUP/FAILOVER URI (MONGODB_FALLBACK_URI/MONGODB_URI_2), db=${dbName}.${reason} ` +
+    'All reads and writes (shippingConfig, orders, etc.) are pinned to this single backup cluster — nothing is split across clusters.',
+  );
+}
+
+/**
+ * Which cluster the shared pool is currently bound to, or null when not
+ * connected. Callers that must refuse to write during a failover (e.g. orders)
+ * can check this: `'secondary'` means the primary was unreachable.
+ */
+export function getActiveMongoCluster(): MongoConnectionRole | null {
+  if (!isConnectionTopologyAlive(mongoose.connection)) return null;
+  return cached.activeCluster ?? null;
+}
+
+/** True when the shared pool is deliberately pinned to the backup cluster. */
+export function isMongoPinnedToFallback(): boolean {
+  return isPinnedToFallback() && cached.activeCluster !== 'primary';
 }
 
 /** Settle the master readiness promise (true = pool open, false = failed). */
@@ -1081,24 +1190,79 @@ async function connectNamedPool(
     cache.promise = null;
   }
 
-  const uri = await resolveMongoUriForDriver(cleanRaw);
-  if (!uri || /^\s*$/.test(uri)) {
-    throw new Error(`[MongoDB] No URI configured for the ${label} database.`);
-  }
-  const targetDb = uriDatabaseName(uri) || dbName;
-  const opts = getConnectionOpts(targetDb);
-  console.log(`[MongoDB] Opening ${label} connection pool (dbName=${targetDb})`);
+  /*
+   * Same safe failover rule as the shared pool: for the backup-preferring
+   * 'secondary' pool, try the PRIMARY URI first (with one retry) and only use
+   * the backup URI once the primary has failed its connection/topology checks.
+   * 'primary-direct' only ever opens the primary URI.
+   */
+  const primaryUri = readMongoUri('primary');
+  const backupUri = readMongoUri('secondary');
+  const namedTargets: { uri: string; role: MongoConnectionRole }[] =
+    label === 'secondary'
+      ? (primaryUri
+          ? [
+              { uri: primaryUri, role: 'primary' as MongoConnectionRole },
+              ...(backupUri && backupUri !== primaryUri ? [{ uri: backupUri, role: 'secondary' as MongoConnectionRole }] : []),
+            ]
+          : [{ uri: cleanRaw, role: 'secondary' as MongoConnectionRole }])
+      : [{ uri: cleanRaw, role: 'primary' as MongoConnectionRole }];
 
-  const promise = raceWithDeadline(
-    mongoose
-      .createConnection(uri, opts)
-      .asPromise()
-      .then((connection) => {
+  const openNamed = async (raw: string, role: MongoConnectionRole): Promise<mongoose.Connection> => {
+    const uri = await resolveMongoUriForDriver(raw);
+    if (!uri || /^\s*$/.test(uri)) {
+      throw new Error(`[MongoDB] No URI configured for the ${label} database.`);
+    }
+    const roleDb = uriDatabaseName(uri) || dbName;
+    console.log(`[MongoDB] Opening ${label} connection pool via ${role} URI (dbName=${roleDb})`);
+    return raceWithDeadline(
+      mongoose.createConnection(uri, getConnectionOpts(roleDb)).asPromise(),
+      MONGO_CONNECT_DEADLINE_MS,
+      `[MongoDB] ${label} connection timed out after ${MONGO_CONNECT_DEADLINE_MS}ms`,
+    ).then(async (connection) => {
+      if (!isConnectionTopologyAlive(connection)) {
+        throw new Error(`[MongoDB] ${label} connected with closed topology.`);
+      }
+      if (!(await pingConnectionAlive(connection, 2000))) {
+        await connection.close().catch(() => undefined);
+        throw new Error(`[MongoDB] ${label} topology check (ping) failed on ${role} URI.`);
+      }
+      return connection;
+    });
+  };
+
+  const promise = (async () => {
+    let lastErr: any;
+    for (const target of namedTargets) {
+      const maxAttempts = target.role === 'primary' ? 2 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          const connection = await openNamed(target.uri, target.role);
+          cache.activeRole = target.role;
+          if (label === 'secondary' && target.role === 'secondary' && primaryUri) {
+            console.warn(`[MongoDB] WARNING: ${label} pool active on BACKUP cluster (MONGODB_FALLBACK_URI/MONGODB_URI_2) after primary failed.`);
+          }
+          return connection;
+        } catch (err: any) {
+          lastErr = err;
+          if (attempt + 1 < maxAttempts) {
+            console.warn(`[MongoDB] ${label} ${target.role} attempt ${attempt + 1} failed (${safeDbError(err)}); retrying once.`);
+            continue;
+          }
+          if (target.role === 'primary' && namedTargets.length > 1) {
+            console.warn(`[MongoDB] ${label} primary failed after retry (${safeDbError(err)}); checking backup URI.`);
+          }
+        }
+      }
+    }
+    throw lastErr || new Error(`[MongoDB] ${label} connection failed.`);
+  })()
+    .then((connection: any) => {
         if (!isConnectionTopologyAlive(connection)) {
           throw new Error(`[MongoDB] ${label} connected with closed topology.`);
         }
         cache.conn = connection;
-        cache.uri = cleanRaw;
+        cache.uri = cache.activeRole === 'secondary' ? backupUri : (cache.activeRole === 'primary' && label === 'secondary' ? primaryUri : cleanRaw);
         cache.failureAt = null;
         cache.failureMessage = null;
         if (!cache.listenersAttached) {
@@ -1125,10 +1289,8 @@ async function connectNamedPool(
         } catch { /* ignore */ }
         console.log(`[MongoDB] ${label} connection established`);
         return connection;
-      }),
-    MONGO_CONNECT_DEADLINE_MS,
-    `[MongoDB] ${label} connection timed out after ${MONGO_CONNECT_DEADLINE_MS}ms`,
-  ).catch((err) => {
+    })
+    .catch((err) => {
     cache.promise = null;
     cache.conn = null;
     cache.failureAt = Date.now();
@@ -1214,6 +1376,7 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
     cached.conn = null;
     cached.promise = null;
     cached.lastVerifiedAt = null;
+    cached.activeCluster = null;
     markReady(false);
     (global as any).__mongooseLiveClient = null;
     clearTenantDbCache();
@@ -1235,6 +1398,7 @@ function setupConnectionListeners(mongooseInstance: typeof mongoose): void {
     cached.conn = mongooseInstance;
     cached.lastVerifiedAt = Date.now();
     markReady(true);
+    if (cached.activeCluster) logActiveCluster(cached.activeCluster, cached.activeDbName || DB_NAME);
   });
 
   conn.on('reconnected', () => {
@@ -1320,6 +1484,9 @@ export async function closeConnection(): Promise<void> {
  * or when you need to guarantee a fresh connection on the next request.
  */
 export function resetConnection(): void {
+  cached.activeCluster = null;
+  cached.activeClusterWarned = false;
+  global.__mongoFailoverState = { pinnedUntil: null };
   cached.promise = null;
   cached.conn = null;
   cached.uri = null;
