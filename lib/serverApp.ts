@@ -28119,12 +28119,23 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
       body.vendor_id ?? body.vendorId ?? body.store_slug ?? body.storeSlug ??
       req.query.vendor_id ?? req.query.store_slug
     );
+    const storeSlug = strParam(
+      body.store_slug ?? body.storeSlug ?? req.query.store_slug ?? req.query.storeSlug
+    );
     if (!vendorRef) {
-      return res.status(400).json({ ok: false, error: 'A vendor_id or store_slug is required.' });
+      return res.status(400).json({
+        ok: false,
+        reasonCode: 'MISSING_VENDOR_REF',
+        availableBalance: 0,
+        settledCodBalance: 0,
+        pendingPayouts: 0,
+        error: 'A vendor_id or store_slug is required.',
+      });
     }
 
     const result = await createPayoutRequest({
       vendorRef,
+      storeSlug: storeSlug || undefined,
       amountBDT: toNumeric(body.amount_bdt ?? body.amountBDT ?? body.amount, 0),
       method: body.method ?? body.payout_method,
       accountName: body.account_name ?? body.accountName,
@@ -28250,11 +28261,15 @@ app.post('/api/marketplace/payout-requests', async (req, res) => {
       })();
     }
 
-    return res.status(result.ok ? 200 : 200).json({
+    return res.status(result.ok ? 200 : (result.status || 422)).json({
       ok: result.ok,
       request: result.request ?? null,
       wallet: result.wallet ?? null,
       notified,
+      availableBalance: result.availableBalance ?? null,
+      settledCodBalance: result.settledCodBalance ?? null,
+      pendingPayouts: result.pendingPayouts ?? null,
+      reasonCode: result.reasonCode ?? null,
       error: result.error ?? null,
     });
   } catch (err: any) {

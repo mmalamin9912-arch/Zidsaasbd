@@ -358,6 +358,21 @@ export async function fetchCodLedger(params: {
  * idempotent — it only credits the missing difference). So "orders say Paid,
  * wallet says ৳0" can never stick.
  */
+const PAYOUT_REQUESTS_TTL_MS = 10_000;
+type PayoutRequestsResponse = {
+  ok: boolean;
+  requests: PayoutRequest[];
+  summary: { pending_bdt: number; paid_bdt: number };
+  error?: string;
+};
+const inFlightPayoutRequests = new Map<string, Promise<PayoutRequestsResponse>>();
+const cachedPayoutRequests = new Map<string, { fetchedAt: number; data: PayoutRequestsResponse }>();
+const inFlightVendorWallets = new Map<string, Promise<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }>>();
+
+export function invalidatePayoutRequestsCache(): void {
+  cachedPayoutRequests.clear();
+}
+
 export async function fetchVendorWallet(params: {
   vendorId?: string;
   storeSlug?: string;
@@ -367,39 +382,67 @@ export async function fetchVendorWallet(params: {
   if (params.vendorId) qs.set('vendor_id', params.vendorId);
   if (params.storeSlug) qs.set('store_slug', params.storeSlug);
   if (params.email) qs.set('email', params.email);
-  const result = await safeFetch<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }>(
-    `/api/marketplace/vendor-wallet${qs.toString() ? `?${qs}` : ''}`,
+  const key = qs.toString();
+  const existing = inFlightVendorWallets.get(key);
+  if (existing) return existing;
+
+  const req = safeFetch<{ ok: boolean; wallet: VendorWallet | null; payout_rules?: PayoutRules; diagnostics?: WalletDiagnostics | null; error?: string }>(
+    `/api/marketplace/vendor-wallet${key ? `?${key}` : ''}`,
     { cache: 'no-store' },
     { ok: false, wallet: null },
-  );
-  return result.data || { ok: false, wallet: null, error: result.message };
+  )
+    .then((result) => result.data || { ok: false, wallet: null, error: result.message })
+    .finally(() => {
+      inFlightVendorWallets.delete(key);
+    });
+  inFlightVendorWallets.set(key, req);
+  return req;
 }
 
-/** The vendor's withdrawal history. */
+/** The vendor's withdrawal history (deduplicated & throttled). */
 export async function fetchPayoutRequests(params: {
   vendorId?: string;
   storeSlug?: string;
   status?: string;
   limit?: number;
-} = {}): Promise<{
-  ok: boolean;
-  requests: PayoutRequest[];
-  summary: { pending_bdt: number; paid_bdt: number };
-  error?: string;
-}> {
+  force?: boolean;
+} = {}): Promise<PayoutRequestsResponse> {
   const qs = new URLSearchParams();
   if (params.vendorId) qs.set('vendor_id', params.vendorId);
   if (params.storeSlug) qs.set('store_slug', params.storeSlug);
   if (params.status) qs.set('status', params.status);
   if (params.limit) qs.set('limit', String(params.limit));
+  const key = qs.toString();
 
-  const empty = { ok: false, requests: [], summary: { pending_bdt: 0, paid_bdt: 0 } };
-  const result = await safeFetch<typeof empty>(
-    `/api/marketplace/payout-requests${qs.toString() ? `?${qs}` : ''}`,
+  if (!params.force) {
+    const cached = cachedPayoutRequests.get(key);
+    if (cached && Date.now() - cached.fetchedAt < PAYOUT_REQUESTS_TTL_MS) {
+      return cached.data;
+    }
+  }
+
+  const existing = inFlightPayoutRequests.get(key);
+  if (existing) return existing;
+
+  const empty: PayoutRequestsResponse = { ok: false, requests: [], summary: { pending_bdt: 0, paid_bdt: 0 } };
+  const req = safeFetch<PayoutRequestsResponse>(
+    `/api/marketplace/payout-requests${key ? `?${key}` : ''}`,
     { cache: 'no-store' },
     empty,
-  );
-  return result.data ? { ...empty, ...result.data } : empty;
+  )
+    .then((result) => {
+      const payload = result.data ? { ...empty, ...result.data } : empty;
+      if (payload.ok) {
+        cachedPayoutRequests.set(key, { fetchedAt: Date.now(), data: payload });
+      }
+      return payload;
+    })
+    .finally(() => {
+      inFlightPayoutRequests.delete(key);
+    });
+
+  inFlightPayoutRequests.set(key, req);
+  return req;
 }
 
 /** Log a withdrawal request against the vendor's settled earnings. */
@@ -417,8 +460,26 @@ export async function requestPayout(input: {
   vendorName?: string;
   vendorContact?: string;
   vendorEmail?: string;
-}): Promise<{ ok: boolean; request?: PayoutRequest | null; wallet?: VendorWallet | null; error?: string }> {
-  const result = await safeFetch<{ ok: boolean; request?: PayoutRequest | null; wallet?: VendorWallet | null; error?: string }>(
+}): Promise<{
+  ok: boolean;
+  request?: PayoutRequest | null;
+  wallet?: VendorWallet | null;
+  availableBalance?: number | null;
+  settledCodBalance?: number | null;
+  pendingPayouts?: number | null;
+  reasonCode?: string | null;
+  error?: string;
+}> {
+  const result = await safeFetch<{
+    ok: boolean;
+    request?: PayoutRequest | null;
+    wallet?: VendorWallet | null;
+    availableBalance?: number | null;
+    settledCodBalance?: number | null;
+    pendingPayouts?: number | null;
+    reasonCode?: string | null;
+    error?: string;
+  }>(
     '/api/marketplace/payout-requests',
     {
       method: 'POST',
@@ -440,6 +501,9 @@ export async function requestPayout(input: {
     },
     { ok: false },
   );
+  if (result.data?.ok) {
+    invalidatePayoutRequestsCache();
+  }
   return result.data || { ok: false, error: result.message };
 }
 

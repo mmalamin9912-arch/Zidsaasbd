@@ -108,7 +108,13 @@ export const WalletView: React.FC<WalletViewProps> = ({ merchant }: WalletViewPr
         toast.success(`Payout request ৳${amount.toLocaleString()} submitted.`);
         void load();
       } else {
-        toast.error(res.error || 'The payout request could not be created.');
+        const details: string[] = [];
+        if (res.reasonCode) details.push(`code: ${res.reasonCode}`);
+        if (typeof res.availableBalance === 'number') details.push(`available: ৳${res.availableBalance.toLocaleString()}`);
+        if (typeof res.settledCodBalance === 'number') details.push(`settled COD: ৳${res.settledCodBalance.toLocaleString()}`);
+        if (typeof res.pendingPayouts === 'number') details.push(`payouts: ৳${res.pendingPayouts.toLocaleString()}`);
+        const base = res.error || 'The payout request could not be created.';
+        toast.error(details.length ? `${base} (${details.join(', ')})` : base);
       }
     } catch (err: any) {
       toast.error(err?.message || 'The payout request could not be created.');

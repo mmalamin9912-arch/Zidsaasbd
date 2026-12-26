@@ -7,7 +7,7 @@ import {
 } from '../lib/notificationsApi';
 
 /** How often the bell re-checks while the dropdown is open (the list is visible). */
-const NOTIFICATION_POLL_MS = 10_000;
+const NOTIFICATION_POLL_MS = 15_000;
 
 /**
  * Slower background cadence for a settled bell.
@@ -17,7 +17,7 @@ const NOTIFICATION_POLL_MS = 10_000;
  * something was unread meant the timer switched itself off and new announcements
  * never arrived until a manual refresh.
  */
-const NOTIFICATION_IDLE_POLL_MS = 30_000;
+const NOTIFICATION_IDLE_POLL_MS = 60_000;
 
 /** Relative time for the bell rows ("5m ago"). Falls back to a plain date. */
 function relativeTime(iso: string): string {

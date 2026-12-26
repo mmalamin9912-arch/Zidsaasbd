@@ -78,35 +78,67 @@ function resolveRef(storeRef?: string | null): string {
   return String(slug || '').split(':')[0].trim();
 }
 
+const NOTIFICATION_FETCH_MIN_INTERVAL_MS = 15_000;
+const inFlightNotifications = new Map<string, Promise<NotificationFeed>>();
+const cachedNotifications = new Map<string, { fetchedAt: number; feed: NotificationFeed }>();
+
+/** Invalidate the cached notification feed for a store (e.g. after marking read). */
+export function invalidateNotificationsCache(storeRef?: string | null): void {
+  const store_slug = resolveRef(storeRef);
+  if (store_slug) cachedNotifications.delete(store_slug);
+}
+
 /** Load the live notification feed for the signed-in store. */
-export async function fetchNotifications(storeRef?: string | null): Promise<NotificationFeed> {
+export async function fetchNotifications(
+  storeRef?: string | null,
+  options: { force?: boolean } = {},
+): Promise<NotificationFeed> {
   const store_slug = resolveRef(storeRef);
   if (!store_slug) return { notifications: [], unreadCount: 0, ok: false, error: 'No active store.' };
 
-  try {
-    const res = await fetch(`/api/notifications?store_slug=${encodeURIComponent(store_slug)}`, {
-      headers: { Accept: 'application/json' },
-    });
-    const data = await safeJson<NotificationResponse>(res);
-    if (!data || data.ok === false) {
-      return { notifications: [], unreadCount: 0, ok: false, error: data?.error || 'Could not load notifications.' };
+  if (!options.force) {
+    const cached = cachedNotifications.get(store_slug);
+    if (cached && Date.now() - cached.fetchedAt < NOTIFICATION_FETCH_MIN_INTERVAL_MS) {
+      return cached.feed;
     }
-    const notifications = Array.isArray(data.notifications) ? data.notifications : [];
-    return {
-      notifications,
-      // Trust the server's count, but fall back to counting locally so the badge
-      // still works if an older server build omits the field.
-      unreadCount: Number.isFinite(Number(data.unreadCount))
-        ? Number(data.unreadCount)
-        : notifications.filter((n) => !n.isRead).length,
-      ok: true,
-      fromCache: Boolean(data.fromCache),
-      warning: data.warning,
-    };
-  } catch (err: any) {
-    console.warn('[notificationsApi] fetchNotifications failed:', err?.message || err);
-    return { notifications: [], unreadCount: 0, ok: false, error: 'Could not load notifications.' };
   }
+
+  const existing = inFlightNotifications.get(store_slug);
+  if (existing) return existing;
+
+  const request = (async (): Promise<NotificationFeed> => {
+    try {
+      const res = await fetch(`/api/notifications?store_slug=${encodeURIComponent(store_slug)}`, {
+        headers: { Accept: 'application/json' },
+      });
+      const data = await safeJson<NotificationResponse>(res);
+      if (!data || data.ok === false) {
+        return { notifications: [], unreadCount: 0, ok: false, error: data?.error || 'Could not load notifications.' };
+      }
+      const notifications = Array.isArray(data.notifications) ? data.notifications : [];
+      const feed: NotificationFeed = {
+        notifications,
+        // Trust the server's count, but fall back to counting locally so the badge
+        // still works if an older server build omits the field.
+        unreadCount: Number.isFinite(Number(data.unreadCount))
+          ? Number(data.unreadCount)
+          : notifications.filter((n) => !n.isRead).length,
+        ok: true,
+        fromCache: Boolean(data.fromCache),
+        warning: data.warning,
+      };
+      cachedNotifications.set(store_slug, { fetchedAt: Date.now(), feed });
+      return feed;
+    } catch (err: any) {
+      console.warn('[notificationsApi] fetchNotifications failed:', err?.message || err);
+      return { notifications: [], unreadCount: 0, ok: false, error: 'Could not load notifications.' };
+    } finally {
+      inFlightNotifications.delete(store_slug);
+    }
+  })();
+
+  inFlightNotifications.set(store_slug, request);
+  return request;
 }
 
 /**
@@ -129,6 +161,7 @@ export async function markNotificationRead(
       { method: 'POST', headers: { Accept: 'application/json' } }
     );
     const data = await safeJson<{ ok?: boolean }>(res);
+    if (data?.ok) cachedNotifications.clear();
     return Boolean(data?.ok);
   } catch (err: any) {
     console.warn('[notificationsApi] markNotificationRead failed:', err?.message || err);
@@ -161,6 +194,7 @@ export async function sendNotification(input: SendNotificationInput): Promise<bo
       }),
     });
     const data = await safeJson<{ ok?: boolean }>(res);
+    if (data?.ok) cachedNotifications.clear();
     return Boolean(data?.ok);
   } catch (err: any) {
     console.warn('[notificationsApi] sendNotification failed:', err?.message || err);

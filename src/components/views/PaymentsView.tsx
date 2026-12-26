@@ -177,7 +177,13 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         accountNumber: payoutAccount || undefined,
       });
       if (!result.ok) {
-        setPayoutNotice(result.error || 'The payout request could not be created.');
+        const details: string[] = [];
+        if (result.reasonCode) details.push(`code: ${result.reasonCode}`);
+        if (typeof result.availableBalance === 'number') details.push(`available: ৳${result.availableBalance.toLocaleString()}`);
+        if (typeof result.settledCodBalance === 'number') details.push(`settled COD: ৳${result.settledCodBalance.toLocaleString()}`);
+        if (typeof result.pendingPayouts === 'number') details.push(`payouts: ৳${result.pendingPayouts.toLocaleString()}`);
+        const base = result.error || 'The payout request could not be created.';
+        setPayoutNotice(details.length ? `${base} (${details.join(', ')})` : base);
         return;
       }
       toast.success('Payout requested', {

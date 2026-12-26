@@ -3031,6 +3031,7 @@ export interface PayoutRequestInput {
   bankName?: string;
   notes?: string;
   requestedBy?: string;
+  storeSlug?: string;
   /** Fallbacks used only when the `stores` row does not carry them. */
   storeName?: string;
   vendorName?: string;
@@ -3048,48 +3049,154 @@ export interface PayoutRequestInput {
  * race-free (a plain read-then-write would let both requests pass).
  */
 export async function createPayoutRequest(input: PayoutRequestInput): Promise<{
-  ok: boolean; request?: Record<string, any>; wallet?: Record<string, any>; error?: string;
+  ok: boolean;
+  status?: number;
+  reasonCode?: string;
+  availableBalance?: number;
+  settledCodBalance?: number;
+  pendingPayouts?: number;
+  request?: Record<string, any>;
+  wallet?: Record<string, any>;
+  error?: string;
 }> {
   try {
     // Validate the request BEFORE touching the database, so the vendor gets the
     // real reason ("below minimum") instead of an infrastructure error.
     const amount = round2(toNum(input.amountBDT, 0));
-    if (!(amount > 0)) return { ok: false, error: 'Enter a withdrawal amount greater than zero.' };
-    if (amount < PAYOUT_RULES.minAmountBDT) {
-      return { ok: false, error: `The minimum withdrawal is ৳${PAYOUT_RULES.minAmountBDT}.` };
-    }
-
-    const db = await getMongoDb(DB_NAME);
-    if (!db) return { ok: false, error: 'The database is unavailable.' };
-
-    const ref = await resolveStoreRef(input.vendorRef);
-    const vendorId = ref.storeId || String(input.vendorRef);
-    const or = [
-      { vendor_id: vendorId },
-      ...(ref.slug ? [{ store_slug: ref.slug }] : []),
-      { vendor_id: String(input.vendorRef) },
-    ];
-
-    // Atomic, race-free debit: only succeeds when the balance covers it.
-    const debit = await db.collection(VENDOR_WALLETS_COLLECTION).findOneAndUpdate(
-      { $and: [{ $or: or }, { available_bdt: { $gte: amount } }] },
-      {
-        $inc: { available_bdt: -amount, pending_payout_bdt: amount, withdrawn_bdt: amount },
-        $set: { updated_at: new Date() },
-      },
-      { returnDocument: 'after' }
-    );
-
-    const wallet = (debit as any)?.value ?? (debit as any);
-    if (!wallet || !wallet.vendor_id) {
-      const current = await db.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
-      const available = toNum(current?.available_bdt, 0);
+    if (!(amount > 0)) {
       return {
         ok: false,
-        error: available > 0
-          ? `Insufficient available balance. You can withdraw up to ৳${available.toFixed(2)}.`
+        status: 400,
+        reasonCode: 'INVALID_AMOUNT',
+        error: 'Enter a withdrawal amount greater than zero.',
+      };
+    }
+    if (amount < PAYOUT_RULES.minAmountBDT) {
+      return {
+        ok: false,
+        status: 400,
+        reasonCode: 'BELOW_MINIMUM',
+        error: `The minimum withdrawal is ৳${PAYOUT_RULES.minAmountBDT}.`,
+      };
+    }
+
+    // Align payout eligibility with GET /api/marketplace/vendor-wallet:
+    // compute settled COD earnings and pending/paid holds from the exact same
+    // MongoDB order-ledger + payout-requests reconciliation path.
+    const walletSync = await getVendorWallet(input.vendorRef, {
+      storeSlug: input.storeSlug,
+      email: input.vendorEmail,
+    });
+    const syncedWallet = walletSync.wallet;
+    const availableBalance = round2(toNum(syncedWallet?.available_bdt, 0));
+    const settledCodBalance = round2(toNum(syncedWallet?.lifetime_credit_bdt, 0));
+    const pendingPayouts = round2(
+      toNum(syncedWallet?.pending_payout_bdt, 0) + toNum(syncedWallet?.lifetime_paid_bdt, 0),
+    );
+
+    if (!walletSync.ok && !syncedWallet) {
+      return {
+        ok: false,
+        status: 503,
+        reasonCode: 'DB_UNAVAILABLE',
+        availableBalance: 0,
+        settledCodBalance: 0,
+        pendingPayouts: 0,
+        error: walletSync.error || 'The database is unavailable.',
+      };
+    }
+
+    if (availableBalance < amount) {
+      return {
+        ok: false,
+        status: 422,
+        reasonCode: availableBalance > 0 ? 'INSUFFICIENT_BALANCE' : 'NO_SETTLED_EARNINGS',
+        availableBalance,
+        settledCodBalance,
+        pendingPayouts,
+        error: availableBalance > 0
+          ? `Insufficient available balance. You can withdraw up to ৳${availableBalance.toFixed(2)}.`
           : 'No settled COD earnings are available to withdraw yet.',
-        wallet: toPlain(current),
+        wallet: syncedWallet ?? undefined,
+      };
+    }
+
+    const identities = await resolveVendorIdentities(input.vendorRef, {
+      storeSlug: input.storeSlug,
+      email: input.vendorEmail,
+    });
+    const or = identityClauses(identities);
+    const vendorId = String(identities.ids[0] || syncedWallet?.vendor_id || input.vendorRef).trim();
+    const slug = String(identities.slugs[0] || syncedWallet?.store_slug || input.storeSlug || '').trim().toLowerCase();
+
+    // Pick the live tenant DB that actually holds this vendor's synced wallet
+    // (avoiding an empty failover cluster when primary holds the wallet).
+    const candidateDbs: any[] = [];
+    const primaryTrusted = await getPrimaryTrustedDb(DB_NAME).catch(() => null);
+    if (primaryTrusted) candidateDbs.push(primaryTrusted);
+    const tenantDbs = await getTenantDbs(DB_NAME).catch(() => [] as any[]);
+    for (const candidate of tenantDbs) {
+      if (candidate && !candidateDbs.includes(candidate)) candidateDbs.push(candidate);
+    }
+    if (candidateDbs.length === 0) {
+      const sharedDb = await getMongoDb(DB_NAME).catch(() => null);
+      if (sharedDb) candidateDbs.push(sharedDb);
+    }
+    if (candidateDbs.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        reasonCode: 'DB_UNAVAILABLE',
+        availableBalance,
+        settledCodBalance,
+        pendingPayouts,
+        error: 'The database is unavailable.',
+        wallet: syncedWallet ?? undefined,
+      };
+    }
+
+    let db: any = null;
+    let wallet: any = null;
+    for (const candidateDb of candidateDbs) {
+      const debit = await candidateDb.collection(VENDOR_WALLETS_COLLECTION).findOneAndUpdate(
+        { $and: [{ $or: or }, { available_bdt: { $gte: amount } }] },
+        {
+          $inc: { available_bdt: -amount, pending_payout_bdt: amount, withdrawn_bdt: amount },
+          $set: { updated_at: new Date() },
+        },
+        { returnDocument: 'after' }
+      ).catch(() => null);
+      const candidateWallet = (debit as any)?.value ?? (debit as any);
+      if (candidateWallet && candidateWallet.vendor_id) {
+        db = candidateDb;
+        wallet = candidateWallet;
+        break;
+      }
+    }
+
+    if (!wallet || !wallet.vendor_id || !db) {
+      let current: any = null;
+      for (const candidateDb of candidateDbs) {
+        current = await candidateDb.collection(VENDOR_WALLETS_COLLECTION).findOne({ $or: or }).catch(() => null);
+        if (current) break;
+      }
+      const currentAvailable = round2(toNum(current?.available_bdt ?? availableBalance, 0));
+      const currentSettled = round2(toNum(current?.lifetime_credit_bdt ?? settledCodBalance, 0));
+      const currentPending = round2(
+        toNum(current?.pending_payout_bdt ?? syncedWallet?.pending_payout_bdt, 0) +
+        toNum(current?.lifetime_paid_bdt ?? syncedWallet?.lifetime_paid_bdt, 0),
+      );
+      return {
+        ok: false,
+        status: 422,
+        reasonCode: currentAvailable > 0 ? 'INSUFFICIENT_BALANCE' : 'NO_SETTLED_EARNINGS',
+        availableBalance: currentAvailable,
+        settledCodBalance: currentSettled,
+        pendingPayouts: currentPending,
+        error: currentAvailable > 0
+          ? `Insufficient available balance. You can withdraw up to ৳${currentAvailable.toFixed(2)}.`
+          : 'No settled COD earnings are available to withdraw yet.',
+        wallet: toPlain(current) ?? syncedWallet ?? undefined,
       };
     }
 
@@ -3102,7 +3209,7 @@ export async function createPayoutRequest(input: PayoutRequestInput): Promise<{
     const storeRow: any = await db.collection('stores').findOne({
       $or: [
         { id: vendorId }, { store_id: vendorId }, { _id: safeObjectId(vendorId) },
-        ...(ref.slug ? [{ store_slug: ref.slug }, { storeSlug: ref.slug }] : []),
+        ...(slug ? [{ store_slug: slug }, { storeSlug: slug }] : []),
       ].filter((clause: any) => clause._id !== null),
     }).catch(() => null);
     const storeName = String(
@@ -3124,7 +3231,7 @@ export async function createPayoutRequest(input: PayoutRequestInput): Promise<{
     const requestDoc: Record<string, any> = {
       request_number: `PR-${Date.now().toString(36).toUpperCase()}`,
       vendor_id: vendorId,
-      store_slug: ref.slug || storeRow?.store_slug || storeRow?.storeSlug || wallet.store_slug || null,
+      store_slug: slug || storeRow?.store_slug || storeRow?.storeSlug || wallet.store_slug || null,
       store_name: storeName || null,
       vendor_name: vendorName || null,
       vendor_contact: vendorContact || null,
