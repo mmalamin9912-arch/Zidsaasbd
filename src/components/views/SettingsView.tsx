@@ -6,7 +6,7 @@ import { useToast } from '../ToastProvider';
 // Delivery-fee persistence + the canonical Bangladesh district list, shared
 // with the storefront checkout so the merchant picks the SAME city names the
 // customer selects.
-import { loadShippingConfig, saveShippingConfig } from '../../lib/logisticsApi';
+import { loadShippingConfig, saveShippingConfig, formatShippingSaveError } from '../../lib/logisticsApi';
 import { postStoreUpdate } from '../../lib/storeUpdateApi';
 import { saveDeliveryConfigSnapshot } from '../../lib/deliveryConfig';
 import {
@@ -1768,10 +1768,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const result = await postStoreUpdate({ merchant: cleanPayload }, { force: true });
       if (!result.ok) {
         const msg = result.error || `HTTP ${result.status}`;
+        const diagTags: string[] = [];
+        if (result.data?.code) diagTags.push(`code: ${result.data.code}`);
+        if (result.data?.activeCluster !== undefined) diagTags.push(`cluster: ${result.data.activeCluster ?? 'none'}`);
+        if (typeof result.retryAfterMs === 'number' && result.retryAfterMs > 0) {
+          diagTags.push(`retry in ${Math.max(1, Math.ceil(result.retryAfterMs / 1000))}s`);
+        }
+        const diagSuffix = diagTags.length ? ` (${diagTags.join(', ')})` : '';
         setSavedSuccess(false);
         toastError(
           result.status === 503
-            ? 'Database is temporarily unavailable. Your settings were not saved — please retry shortly.'
+            ? `${msg}${diagSuffix}`
             : 'Settings save failed: ' + msg,
         );
         return;
@@ -1869,8 +1876,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         baseDistrict: baseCity,
       });
       if (!saved) {
-        setConstraintsNotice({ type: 'error', text: 'Delivery settings could not be saved to the database. Please try again.' });
-        toastError('Delivery settings could not be saved to the database. Please try again.');
+        const errMsg = formatShippingSaveError('Delivery settings could not be saved to the database. Please try again.');
+        setConstraintsNotice({ type: 'error', text: errMsg });
+        toastError(errMsg);
         return;
       }
       saveDeliveryConfigSnapshot(storeRef, {

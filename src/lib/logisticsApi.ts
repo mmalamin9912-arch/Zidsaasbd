@@ -122,12 +122,42 @@ function resolveRef(storeRef?: string | null): string {
 }
 
 /** Persist the delivery-fee rules. Returns the server's normalised copy. */
+export interface ShippingSaveError {
+  status: number;
+  code?: string;
+  retryAfterMs?: number;
+  activeCluster?: string | null;
+  message: string;
+}
+
+let lastShippingSaveError: ShippingSaveError | null = null;
+
+/** Last error returned by `POST /api/store/shipping-config` (independent of `/api/stores/update`). */
+export function getLastShippingSaveError(): ShippingSaveError | null {
+  return lastShippingSaveError;
+}
+
+/** Human-readable diagnostic summary for `saveShippingConfig` failures. */
+export function formatShippingSaveError(fallback: string): string {
+  const err = lastShippingSaveError;
+  if (!err) return fallback;
+  const parts = [err.message || fallback];
+  const tags: string[] = [];
+  if (err.code) tags.push(`code: ${err.code}`);
+  if (err.activeCluster !== undefined) tags.push(`cluster: ${err.activeCluster ?? 'none'}`);
+  if (typeof err.retryAfterMs === 'number' && err.retryAfterMs > 0) {
+    tags.push(`retry in ${Math.max(1, Math.ceil(err.retryAfterMs / 1000))}s`);
+  }
+  return tags.length ? `${parts[0]} (${tags.join(', ')})` : parts[0];
+}
+
 export async function saveShippingConfig(
   storeRef: string | null | undefined,
   config: Partial<ShippingConfig> & Record<string, any>,
 ): Promise<ShippingConfig | null> {
   const store_slug = resolveRef(storeRef);
   if (!store_slug) return null;
+  lastShippingSaveError = null;
   try {
     const res = await fetch('/api/store/shipping-config', {
       method: 'POST',
@@ -135,12 +165,25 @@ export async function saveShippingConfig(
       body: JSON.stringify({ store_slug, shippingConfig: config }),
     });
     const data = await safeJson<Record<string, any>>(res);
-    if (!data || data.ok === false) {
-      if (data?.error) console.warn('[logisticsApi] shipping save rejected:', data.error);
+    if (!res.ok || !data || data.ok === false) {
+      lastShippingSaveError = {
+        status: res.status,
+        code: typeof data?.code === 'string' ? data.code : undefined,
+        retryAfterMs: typeof data?.retryAfterMs === 'number' ? data.retryAfterMs : undefined,
+        activeCluster: data?.activeCluster !== undefined ? data.activeCluster : undefined,
+        message: String(data?.message || data?.error || `HTTP ${res.status}`),
+      };
+      if (data?.error || data?.message) {
+        console.warn('[logisticsApi] shipping save rejected:', lastShippingSaveError);
+      }
       return null;
     }
     return normalizeShipping(data.shippingConfig);
   } catch (e: any) {
+    lastShippingSaveError = {
+      status: 0,
+      message: e?.message || 'Network error.',
+    };
     console.warn('[logisticsApi] shipping save failed:', e?.message || e);
     return null;
   }

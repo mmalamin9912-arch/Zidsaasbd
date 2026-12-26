@@ -33,6 +33,7 @@ import app from '../lib/serverApp.js';
 import {
   connectToDatabase,
   describeMongoError,
+  getActiveMongoCluster,
   isConnectionTopologyAlive,
   DB_NAME,
 } from '../lib/db.js';
@@ -177,8 +178,10 @@ export default async function handler(req: any, res: any) {
         res.setHeader('Retry-After', '5');
         return res.status(503).json({
           ok: false,
+          code: 'ANALYTICS_UNAVAILABLE',
           error: 'Analytics temporarily unavailable — please retry shortly.',
           retryAfterMs: 5000,
+          activeCluster: getActiveMongoCluster(),
         });
       }
       return;

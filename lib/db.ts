@@ -732,7 +732,7 @@ export async function connectToDatabase(dbName: string = DB_NAME): Promise<typeo
       cached.conn = mongoose;
       if (!cached.uri) cached.uri = canonicalUri;
       if (!cached.activeCluster) {
-        cached.activeCluster = canonicalUri === readMongoUri('primary') ? 'primary' : 'secondary';
+        cached.activeCluster = (cached.uri || canonicalUri) === readMongoUri('primary') ? 'primary' : 'secondary';
       }
       cached.lastVerifiedAt = Date.now();
       cached.failureAt = null;
@@ -1246,10 +1246,12 @@ async function connectNamedPool(
     throw new Error(`[MongoDB] No URI configured for the ${label} database.`);
   }
 
-  // Reuse the single canonical default connection when it already targets this URI.
+  // Reuse the single canonical default connection when it already targets this URI
+  // and (for primary-direct) is actually bound to the primary cluster.
   if (
     getCanonicalMongoUri() === cleanRaw &&
-    isConnectionTopologyAlive(mongoose.connection)
+    isConnectionTopologyAlive(mongoose.connection) &&
+    (label !== 'primary-direct' || cached.activeCluster === 'primary')
   ) {
     return mongoose.connection;
   }
@@ -1304,10 +1306,12 @@ async function connectNamedPool(
               ...(backupUri && backupUri !== primaryUri ? [{ uri: backupUri, role: 'secondary' as MongoConnectionRole }] : []),
             ]
           : [{ uri: cleanRaw, role: 'secondary' as MongoConnectionRole }])
-      : [
-          { uri: cleanRaw, role: 'primary' as MongoConnectionRole },
-          ...(backupUri && backupUri !== cleanRaw ? [{ uri: backupUri, role: 'secondary' as MongoConnectionRole }] : []),
-        ];
+      : label === 'primary-direct'
+        ? [{ uri: cleanRaw, role: 'primary' as MongoConnectionRole }]
+        : [
+            { uri: cleanRaw, role: 'primary' as MongoConnectionRole },
+            ...(backupUri && backupUri !== cleanRaw ? [{ uri: backupUri, role: 'secondary' as MongoConnectionRole }] : []),
+          ];
 
   const openNamed = async (raw: string, role: MongoConnectionRole): Promise<mongoose.Connection> => {
     const uri = await resolveMongoUriForDriver(raw);

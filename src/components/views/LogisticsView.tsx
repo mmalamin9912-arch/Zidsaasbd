@@ -17,6 +17,7 @@ import {
 import {
   loadShippingConfig,
   saveShippingConfig,
+  formatShippingSaveError,
   loadCourierConfig,
   saveCourierConfig,
   type CourierConfig,
@@ -420,7 +421,7 @@ export const LogisticsView: React.FC<LogisticsViewProps> = ({
       // — that silent local echo is what made the district look like it
       // "reverted" on the next load.
       toast.error('Shipping settings could not be saved to the database.', {
-        description: 'Your changes are kept locally. Please check the connection and try again.',
+        description: formatShippingSaveError('Your changes are kept locally. Please check the connection and try again.'),
       });
       return;
     }

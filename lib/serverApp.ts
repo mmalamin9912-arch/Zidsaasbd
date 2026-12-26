@@ -128,6 +128,7 @@ import {
   awaitMongoReady,
   getMongoDb,
   getLiveMongoDb,
+  getActiveMongoCluster,
   isMongoTimeoutError,
   MONGO_CONNECT_DEADLINE_MS,
 } from './db.js';
@@ -1422,6 +1423,7 @@ export interface PrimaryWriteHandle {
   error?: string;
   errorCode?: string;
   retryAfterMs?: number;
+  activeCluster?: 'primary' | 'secondary' | null;
 }
 
 async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<PrimaryWriteHandle> {
@@ -1435,6 +1437,7 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
       errorCode: code || name || undefined,
       // Short hint so a client can retry quickly after a transient blip.
       retryAfterMs: 2000,
+      activeCluster: getActiveMongoCluster(),
     };
   };
 
@@ -1447,6 +1450,7 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
       error: 'Primary MongoDB is not configured (MONGODB_URI is not set).',
       errorCode: 'PRIMARY_NOT_CONFIGURED',
       retryAfterMs: 1000,
+      activeCluster: getActiveMongoCluster(),
     };
   }
 
@@ -1468,11 +1472,11 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
       // yields `[object Object]` and made every healthy primary look foreign.
       const hostNamesOf = (raw: any): string[] =>
         (Array.isArray(raw) ? raw : [])
-          .map((h: any) => String(typeof h === 'string' ? h : (h?.host ?? h?.hostname ?? '')).toLowerCase().replace(/\.+$/, ''))
+          .map((h: any) => String(typeof h === 'string' ? h : (h?.host ?? h?.hostname ?? '')).toLowerCase().replace(/:\d+$/, '').replace(/\.+$/, ''))
           .filter(Boolean);
       const hosts = hostNamesOf(db?.client?.options?.hosts || db?.client?.s?.options?.hosts);
       if (hosts.length === 0) return true; // cannot tell — rely on the configured canonical URI
-      const primaryHosts = primaryHost.split(',').map((h) => h.toLowerCase().replace(/\.+$/, ''));
+      const primaryHosts = primaryHost.split(',').map((h) => h.toLowerCase().replace(/:\d+$/, '').replace(/\.+$/, '')).filter(Boolean);
       // an EXACT host match is enough
       if (primaryHosts.some((ph) => hosts.some((h) => h === ph))) return true;
       // An Atlas `+srv` URI names the CLUSTER LABEL (`cluster0.ww9xpcc.mongodb.net`)
@@ -1490,25 +1494,46 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
       return true;
     }
   };
-  const probeHandle = async (): Promise<any | null> => {
-    if (!isConnectionTopologyAlive(mongoose.connection)) return null;
-    const live = getLiveMongoDb(dbName) || mongoose.connection.db || null;
+  const probeDbHandle = async (live: any): Promise<any | null> => {
     if (!live) return null;
     if (!handleIsPrimaryCluster(live)) {
-      console.warn('[Server] /api/stores/update: canonical connection is NOT the primary cluster — refusing to reuse it.');
+      console.warn('[Server] Primary write guard: handle is NOT the primary cluster — refusing to reuse it.');
       return null;
     }
     try {
-      await withDeadline(live.command({ ping: 1 }), 1500, null as any);
+      const pingRes = await withDeadline(live.command({ ping: 1 }), 1500, null as any);
+      if (!pingRes) return null;
       return live;
     } catch {
       return null;
     }
   };
+  const probeHandle = async (): Promise<any | null> => {
+    if (!isConnectionTopologyAlive(mongoose.connection)) return null;
+    const live = getLiveMongoDb(dbName) || mongoose.connection.db || null;
+    return probeDbHandle(live);
+  };
 
   // 3. Fast path: the cached canonical connection is alive AND pings.
   let db = await probeHandle();
-  if (db) return { db };
+  if (db) return { db, activeCluster: 'primary' };
+
+  // 3b. If the shared pool failed over to the secondary cluster (so GET routes
+  //     stay healthy), open/reuse the dedicated primary-direct pool without
+  //     tearing down the shared pool that concurrent reads rely on.
+  let lastRetryError: any = null;
+  if (getActiveMongoCluster() === 'secondary' || isConnectionTopologyAlive(mongoose.connection)) {
+    try {
+      const primaryConn = await connectToPrimaryDatabase(dbName);
+      const primaryClient = typeof (primaryConn as any)?.getClient === 'function' ? (primaryConn as any).getClient() : null;
+      const primaryDb = primaryClient ? primaryClient.db(dbName) : (primaryConn as any)?.db || null;
+      const verifiedPrimary = await probeDbHandle(primaryDb);
+      if (verifiedPrimary) return { db: verifiedPrimary, activeCluster: 'primary' };
+    } catch (directErr: any) {
+      lastRetryError = directErr;
+      console.warn('[Server] Primary-direct write pool attempt failed:', directErr?.message || String(directErr));
+    }
+  }
 
   // 4. Cached client/topology is closed or stale: retry ONCE cleanly before
   //    failing.
@@ -1520,7 +1545,6 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
   //    `openUri()` ("different connection strings"), turning into a
   //    reset/reconnect loop that could stall past 30 s. Await the in-flight
   //    connect instead; only reset when nothing is connecting.
-  let lastRetryError: any = null;
   try {
     const connecting = Number(mongoose.connection.readyState ?? 0) === 2
       || Boolean((global as any).__mongooseCache?.promise);
@@ -1529,17 +1553,21 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
       await connectToDatabase(dbName);
     } else {
       resetConnection();
-      console.warn('[Server] /api/stores/update: cached MongoDB handle was stale — resetting and retrying once.');
+      // Disconnect any lingering default mongoose connection (e.g. a secondary
+      // failover socket still in readyState=1) so connectToDatabase() actually
+      // opens a fresh primary connection instead of reusing the old socket.
+      await mongoose.disconnect().catch(() => undefined);
+      console.warn('[Server] Primary write guard: cached MongoDB handle was stale/non-primary — resetting and retrying once.');
       // Await the real connect outcome (it bounds itself with
       // MONGO_CONNECT_DEADLINE_MS) so a genuine failure surfaces its EXACT driver
       // error/code instead of a silent deadline fallback.
       await connectToDatabase(dbName);
     }
     db = await probeHandle();
-    if (db) return { db };
+    if (db) return { db, activeCluster: 'primary' };
   } catch (retryErr: any) {
     lastRetryError = retryErr;
-    console.error('[Server] /api/stores/update MongoDB retry failed:', {
+    console.error('[Server] Primary write guard MongoDB retry failed:', {
       name: retryErr?.name,
       code: retryErr?.code ?? retryErr?.codeName,
       message: retryErr?.message || String(retryErr),
@@ -1559,6 +1587,7 @@ async function resolvePrimaryWriteDb(dbName: string = ORDERS_DB_NAME): Promise<P
     error: `Primary MongoDB is not ready after retry (readyState=${connectionMsg}): ${reasonHint}`,
     errorCode: 'PRIMARY_NOT_READY',
     retryAfterMs: 2000,
+    activeCluster: getActiveMongoCluster(),
   };
 }
 
@@ -10257,10 +10286,17 @@ app.post('/api/stores/update', async (req, res) => {
     if (!primaryWrite.db) {
       const retryAfterMs = primaryWrite.retryAfterMs ?? 2000;
       const errorCode = primaryWrite.errorCode || 'DB_UNAVAILABLE';
+      const activeCluster = primaryWrite.activeCluster !== undefined ? primaryWrite.activeCluster : getActiveMongoCluster();
+      const responseCode = errorCode === 'PRIMARY_NOT_CONFIGURED' || errorCode === 'PRIMARY_NOT_READY'
+        ? errorCode
+        : errorCode === 'MONGO_OPERATION_TIMEOUT'
+          ? 'DB_TIMEOUT'
+          : 'DB_UNAVAILABLE';
       mongoUnavailableReason = primaryWrite.error || 'Primary MongoDB is unreachable.';
       // Log the EXACT underlying driver error code for operators.
       console.error('[Server] POST /api/stores/update primary MongoDB unavailable:', {
         code: errorCode,
+        activeCluster,
         message: mongoUnavailableReason,
         store_slug: storeSlug || null,
       });
@@ -10271,16 +10307,18 @@ app.post('/api/stores/update', async (req, res) => {
         runtime: process.env.VERCEL || process.env.VERCEL_ENV ? 'serverless' : 'local',
         hasPrimaryUri: Boolean(readMongoUri('primary')),
         hasSecondaryUri: Boolean(readMongoUri('secondary')),
+        activeCluster,
         readyState: (() => { try { return Number(mongoose.connection.readyState); } catch { return -1; } })(),
       };
       return res.status(503).json({
         ok: false,
-        code: 'DB_UNAVAILABLE',
+        code: responseCode,
         error: 'Primary database unavailable. Store changes were not saved.',
         message: 'Primary database unavailable. Store changes were not saved — please retry shortly.',
         detail: mongoUnavailableReason,
         errorCode,
         retryAfterMs,
+        activeCluster,
         diagnostics: dbDiagnostics,
         store_slug: storeSlug,
       });
@@ -10537,17 +10575,17 @@ app.post('/api/stores/update', async (req, res) => {
           || resetConnectionOnError(mongoErr);
         mongoUnavailableReason = mongoErr?.message || String(mongoErr);
         const underlyingCode = String(mongoErr?.code ?? mongoErr?.codeName ?? mongoErr?.name ?? '').trim() || undefined;
+        const activeCluster = getActiveMongoCluster();
         console.error('[Server] POST /api/stores/update MongoDB write error:', {
           code: underlyingCode,
           topology: isTopologyErr,
           timeout: isOperationTimeout,
+          activeCluster,
           message: mongoUnavailableReason,
           store_slug: storeSlug || null,
         });
-        const retryAfterMs = isTopologyErr ? 2000 : undefined;
-        if (retryAfterMs) {
-          res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
-        }
+        const retryAfterMs = isTopologyErr ? 2000 : 5000;
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
         return res.status(503).json({
           ok: false,
           code: isOperationTimeout ? 'DB_TIMEOUT' : isTopologyErr ? 'DB_UNAVAILABLE' : 'DB_WRITE_FAILED',
@@ -10561,7 +10599,8 @@ app.post('/api/stores/update', async (req, res) => {
               : 'Database rejected the write. Store changes were not saved.',
           detail: mongoUnavailableReason,
           errorCode: underlyingCode,
-          ...(retryAfterMs ? { retryAfterMs } : {}),
+          retryAfterMs,
+          activeCluster,
           store_slug: storeSlug,
         });
       }
@@ -16707,33 +16746,63 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
 
       const update: Record<string, any> = { $set };
       if (Object.keys($unset).length) update.$unset = $unset;
-      const storesResult: any = await withMongoOperationDeadline((writeDb.collection('stores') as any)
-        .updateOne({ $or: orClauses }, update));
+      const runConfigWrite = async (dbHandle: any) => {
+        const storesResult: any = await withMongoOperationDeadline((dbHandle.collection('stores') as any)
+          .updateOne({ $or: orClauses }, update));
 
-      if (!storesResult?.matchedCount) {
-        const merchResult: any = await withMongoOperationDeadline((writeDb.collection('merchants') as any)
-          .updateOne({ $or: [{ store_slug: slug }, { storeSlug: slug }] }, update));
+        if (!storesResult?.matchedCount) {
+          const merchResult: any = await withMongoOperationDeadline((dbHandle.collection('merchants') as any)
+            .updateOne({ $or: [{ store_slug: slug }, { storeSlug: slug }] }, update));
 
-        // Neither collection holds this store yet (a brand-new merchant whose
-        // row is still only in Supabase / the file payload). Without an upsert
-        // the save was silently dropped — nothing matched, nothing written —
-        // and every value reverted to a default on the next load. Create the
-        // row under the canonical identity so the write always lands.
-        if (!merchResult?.matchedCount) {
-          await withMongoOperationDeadline((writeDb.collection('stores') as any).updateOne(
-            { store_slug: slug },
-            {
-              $set: { ...$set, store_slug: slug, storeSlug: slug },
-              $setOnInsert: { created_at: new Date().toISOString() },
-            },
-            { upsert: true },
-          ));
+          // Neither collection holds this store yet (a brand-new merchant whose
+          // row is still only in Supabase / the file payload). Without an upsert
+          // the save was silently dropped — nothing matched, nothing written —
+          // and every value reverted to a default on the next load. Create the
+          // row under the canonical identity so the write always lands.
+          if (!merchResult?.matchedCount) {
+            await withMongoOperationDeadline((dbHandle.collection('stores') as any).updateOne(
+              { store_slug: slug },
+              {
+                $set: { ...$set, store_slug: slug, storeSlug: slug },
+                $setOnInsert: { created_at: new Date().toISOString() },
+              },
+              { upsert: true },
+            ));
+          }
         }
+      };
+
+      try {
+        await runConfigWrite(writeDb);
+      } catch (firstErr: any) {
+        if (!isRetryableMongoWriteError(firstErr)) throw firstErr;
+        console.warn(
+          `[Server] writeStoreConfig(${name}): retryable MongoDB failure — resetting cached connection and retrying once:`,
+          firstErr?.message || String(firstErr),
+        );
+        try {
+          resetConnection();
+        } catch { /* ignore */ }
+        await delay(250);
+        const retryPrimary = await resolvePrimaryWriteDb(ORDERS_DB_NAME);
+        if (!retryPrimary.db) {
+          const retryErr: any = new Error(retryPrimary.error || firstErr?.message || 'Primary MongoDB is unreachable.');
+          retryErr.code = retryPrimary.errorCode || firstErr?.code || 'PRIMARY_NOT_READY';
+          retryErr.retryAfterMs = retryPrimary.retryAfterMs ?? 2000;
+          retryErr.activeCluster = retryPrimary.activeCluster ?? getActiveMongoCluster();
+          throw retryErr;
+        }
+        writeDb = retryPrimary.db;
+        await runConfigWrite(writeDb);
       }
       mongoOk = true;
     } else {
       mongoErr = new Error(primaryWrite.error || 'MongoDB not connected');
       (mongoErr as any).code = primaryWrite.errorCode || 'PRIMARY_NOT_READY';
+      (mongoErr as any).retryAfterMs = primaryWrite.retryAfterMs ?? 2000;
+      (mongoErr as any).activeCluster = primaryWrite.activeCluster !== undefined
+        ? primaryWrite.activeCluster
+        : getActiveMongoCluster();
     }
   } catch (err: any) {
     resetConnectionOnError(err);
@@ -16766,9 +16835,9 @@ async function writeStoreConfig(name: StoreConfigName, storeRef: string, patch: 
   //     read the connection state without having to know the store document's
   //     schema. Only configs declaring `settingsKey` are mirrored.
   const settingsKey = (storeConfigs[name] as { settingsKey?: string }).settingsKey;
-  if (settingsKey && isMongoReady() && mongoose.connection.db) {
+  if (settingsKey && writeDb) {
     try {
-      await (mongoose.connection.db.collection('store_settings') as any).updateOne(
+      await (writeDb.collection('store_settings') as any).updateOne(
         { store_slug: slug, key: settingsKey },
         {
           $set: {
@@ -17226,23 +17295,41 @@ for (const route of CONFIG_ROUTES) {
     } catch (err: any) {
       // Distinguish a genuine primary-DB outage (503 + retry hint) from an
       // invalid payload / other failure so the dashboard can react correctly.
+      const errCode = String(err?.code ?? err?.codeName ?? err?.name ?? '').trim();
+      const isOperationTimeout =
+        errCode === 'MONGO_OPERATION_TIMEOUT'
+        || /operation timed out/i.test(String(err?.message || ''));
       const isDbError = isMongoConfigured() && (
-        isMongoTopologyClosedError(err)
+        isOperationTimeout
+        || errCode === 'PRIMARY_NOT_CONFIGURED'
+        || errCode === 'PRIMARY_NOT_READY'
+        || isMongoTopologyClosedError(err)
         || /MongoDB|mongo|not connected|not ready|primary/i.test(String(err?.message || ''))
       );
+      const activeCluster = err?.activeCluster !== undefined ? err.activeCluster : getActiveMongoCluster();
       console.error(`[Server] POST /api/store/${path} error:`, {
-        code: err?.code ?? err?.codeName ?? err?.name,
+        code: errCode || undefined,
+        activeCluster,
         message: err?.message || String(err),
       });
       if (isDbError) {
-        res.setHeader('Retry-After', '2');
+        const retryAfterMs = Number(err?.retryAfterMs) > 0 ? Number(err.retryAfterMs) : 2000;
+        const responseCode = isOperationTimeout
+          ? 'DB_TIMEOUT'
+          : (errCode === 'PRIMARY_NOT_CONFIGURED' || errCode === 'PRIMARY_NOT_READY')
+            ? errCode
+            : 'DB_UNAVAILABLE';
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
         return res.status(503).json({
           ok: false,
-          code: 'DB_UNAVAILABLE',
-          message: 'Primary database unavailable. Settings were not saved — please retry shortly.',
+          code: responseCode,
+          message: isOperationTimeout
+            ? 'Primary database operation timed out. Settings were not saved — please retry shortly.'
+            : 'Primary database unavailable. Settings were not saved — please retry shortly.',
           error: err?.message || `Could not save ${label.toLowerCase()}.`,
-          errorCode: String(err?.code ?? err?.codeName ?? '').trim() || undefined,
-          retryAfterMs: 2000,
+          errorCode: errCode || undefined,
+          retryAfterMs,
+          activeCluster,
         });
       }
       return res.status(500).json({
